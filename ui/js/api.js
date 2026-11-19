@@ -117,13 +117,19 @@ const API = {
     /**
      * 上传文件 (流式)
      */
-    uploadFileStream(file, onEvent, typeId, params) {
+    uploadFileStream(file, onEvent, typeId, params, configVersions = {}) {
         return new Promise((resolve, reject) => {
             const formData = new FormData();
             formData.append('file', file);
             // 入参走 form 而非 query：值可能是长中文说明，且不必 URL 编码
             if (params && Object.keys(params).length > 0) {
                 formData.append('params', JSON.stringify(params));
+            }
+            if (configVersions.field_versions && Object.keys(configVersions.field_versions).length) {
+                formData.append('field_versions', JSON.stringify(configVersions.field_versions));
+            }
+            if (configVersions.rule_versions && Object.keys(configVersions.rule_versions).length) {
+                formData.append('rule_versions', JSON.stringify(configVersions.rule_versions));
             }
 
             const tid = encodeURIComponent(typeId || this.getCurrentTypeId());
@@ -178,13 +184,19 @@ const API = {
     /**
      * 上传文件 (异步)
      */
-    uploadFileAsync(file, typeId, onProgress, params) {
+    uploadFileAsync(file, typeId, onProgress, params, configVersions = {}) {
         return new Promise((resolve, reject) => {
             const formData = new FormData();
             formData.append('file', file);
             // 入参走 form 而非 query：值可能是长中文说明，且不必 URL 编码
             if (params && Object.keys(params).length > 0) {
                 formData.append('params', JSON.stringify(params));
+            }
+            if (configVersions.field_versions && Object.keys(configVersions.field_versions).length) {
+                formData.append('field_versions', JSON.stringify(configVersions.field_versions));
+            }
+            if (configVersions.rule_versions && Object.keys(configVersions.rule_versions).length) {
+                formData.append('rule_versions', JSON.stringify(configVersions.rule_versions));
             }
 
             const tid = encodeURIComponent(typeId || this.getCurrentTypeId());
@@ -326,10 +338,16 @@ const API = {
     /**
      * 重试处理 (流式)
      */
-    retryFileStream(fileId, stage, onEvent) {
+    retryFileStream(fileId, stage, onEvent, configVersions = {}) {
         return new Promise((resolve, reject) => {
+            const hasVersions = Object.keys(configVersions.field_versions || {}).length
+                || Object.keys(configVersions.rule_versions || {}).length;
             fetch(`${this.baseUrl}/file/${fileId}/retry/${stage}?mode=stream`, {
                 method: 'POST',
+                ...(hasVersions ? {
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(configVersions),
+                } : {}),
             }).then(response => {
                 if (!response.ok) {
                     response.json().then(data => {
@@ -378,8 +396,13 @@ const API = {
     /**
      * 重试处理 (异步)
      */
-    async retryFileAsync(fileId, stage) {
-        return this.request(`/file/${fileId}/retry/${stage}?mode=async`, { method: 'POST' });
+    async retryFileAsync(fileId, stage, configVersions = {}) {
+        const hasVersions = Object.keys(configVersions.field_versions || {}).length
+            || Object.keys(configVersions.rule_versions || {}).length;
+        return this.request(`/file/${fileId}/retry/${stage}?mode=async`, {
+            method: 'POST',
+            ...(hasVersions ? { body: JSON.stringify(configVersions) } : {}),
+        });
     },
 
     // ─── 字段提取配置 ───
@@ -391,6 +414,13 @@ const API = {
         const tid = typeId !== undefined ? typeId : this.getCurrentTypeId();
         const params = tid ? `?type_id=${encodeURIComponent(tid)}` : '';
         const result = await this.request(`/extraction/fields${params}`);
+        return result.data;
+    },
+
+    async getExtractionFieldVersion(fieldId, version) {
+        const result = await this.request(
+            `/extraction/fields/${encodeURIComponent(fieldId)}/versions/${version}`,
+        );
         return result.data;
     },
 
@@ -471,6 +501,13 @@ const API = {
         const tid = typeId !== undefined ? typeId : this.getCurrentTypeId();
         const params = tid ? `?type_id=${encodeURIComponent(tid)}` : '';
         const result = await this.request(`/analysis/rules${params}`);
+        return result.data;
+    },
+
+    async getAnalysisRuleVersion(ruleId, version) {
+        const result = await this.request(
+            `/analysis/rules/${encodeURIComponent(ruleId)}/versions/${version}`,
+        );
         return result.data;
     },
 

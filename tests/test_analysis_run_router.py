@@ -84,6 +84,47 @@ async def test_analysis_run_passes_rule_ids_to_service(
 
 
 @pytest.mark.anyio
+async def test_analysis_run_passes_selected_rule_versions(
+    client: AsyncClient,
+    monkeypatch,
+):
+    captured = {}
+
+    class SessionContext:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+    monkeypatch.setattr(analysis_router, "get_session_factory", lambda: SessionContext)
+
+    async def validate_versions(_session, type_ids, versions):
+        captured["validated"] = (type_ids, versions)
+
+    async def fake_run(
+        items, *, on_rule_done=None, source="values", persist=False, rule_versions=None
+    ):
+        captured["service"] = rule_versions
+        return {"total_items": 1, "items": []}
+
+    monkeypatch.setattr(analysis_router, "resolve_rule_configs_by_types", validate_versions)
+    monkeypatch.setattr(analysis_router, "_run_analysis_with_session", fake_run)
+    response = await client.post(
+        "/analysis/run",
+        json={
+            "mode": "sync",
+            "rule_versions": {"amount_check": 2},
+            "items": [REQUEST_ITEM],
+        },
+    )
+
+    assert response.status_code == 200
+    assert captured["validated"] == ({"contract"}, {"amount_check": 2})
+    assert captured["service"] == {"amount_check": 2}
+
+
+@pytest.mark.anyio
 async def test_analysis_run_sync_exposes_unknown_rule_ids(
     client: AsyncClient,
     monkeypatch,
@@ -332,7 +373,7 @@ async def test_task_query_preserves_nested_results(client, monkeypatch):
         "total": 1, "succeeded": 0, "failed": 1,
         "unknown_rule_ids": ["unknown"], "error": "部分规则输入缺失",
         "results": [{
-            "rule_id": "amount", "rule_name": "金额", "rule_type": "judge",
+            "rule_id": "amount", "version": 1, "rule_name": "金额", "rule_type": "judge",
             "result": "", "reason": "缺少输入", "input_values": {"amount": "100"},
             "source_refs": {"amount": [{"page_num": "3", "text": "原始金额"}]},
             "success": False, "index": 1, "total": 1,

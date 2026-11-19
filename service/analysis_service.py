@@ -49,6 +49,7 @@ class FileRuleSnapshot:
     system_prompt: str
     is_formatted: bool
     output_schema: Any | None
+    version: int = 1
 
     @classmethod
     def from_orm(cls, rule: AnalysisRule) -> "FileRuleSnapshot":
@@ -62,6 +63,7 @@ class FileRuleSnapshot:
             system_prompt=rule.system_prompt or "",
             is_formatted=bool(rule.is_formatted),
             output_schema=copy.deepcopy(rule.output_schema),
+            version=max(1, int(getattr(rule, "version", 1) or 1)),
         )
 
 
@@ -75,6 +77,7 @@ class FileRuleComputation:
     input_values: dict[str, str]
     source_refs: dict[str, Any] | None
     success: bool
+    version: int = 1
 
 
 async def _compute_file_rule(
@@ -104,6 +107,7 @@ async def _compute_file_rule(
             input_values=input_values,
             source_refs=source_refs or None,
             success=success,
+            version=rule.version,
         )
 
     try:
@@ -620,12 +624,24 @@ async def _load_file_analysis_context(
     # 提交时传入的入参快照，用于渲染规则里的 <param> 占位符
     input_params = dict(getattr(file_row, "input_params", None) or {})
 
-    result = await session.execute(
-        select(AnalysisRule)
-        .where(AnalysisRule.enabled == 1, AnalysisRule.type_id == type_id)
-        .order_by(AnalysisRule.priority, AnalysisRule.rule_id)
-    )
-    rules = [FileRuleSnapshot.from_orm(rule) for rule in result.scalars().all()]
+    config_snapshot = getattr(file_row, "config_snapshot", None) if file_row else None
+    if config_snapshot is not None and "rules" in config_snapshot:
+        from types import SimpleNamespace
+
+        selected_rules = [
+            SimpleNamespace(**item)
+            for item in config_snapshot.get("rules", [])
+            if item.get("enabled", 1) == 1
+        ]
+        selected_rules.sort(key=lambda rule: (rule.priority or 0, rule.rule_id))
+        rules = [FileRuleSnapshot.from_orm(rule) for rule in selected_rules]
+    else:
+        result = await session.execute(
+            select(AnalysisRule)
+            .where(AnalysisRule.enabled == 1, AnalysisRule.type_id == type_id)
+            .order_by(AnalysisRule.priority, AnalysisRule.rule_id)
+        )
+        rules = [FileRuleSnapshot.from_orm(rule) for rule in result.scalars().all()]
 
     extraction_result = await session.execute(
         select(ExtractionResult).where(ExtractionResult.file_id == file_id)
@@ -657,6 +673,7 @@ async def _persist_file_computation(
         )
     ).scalar_one_or_none()
     values = {
+        "rule_version": item.version,
         "result_value": item.result,
         "input_values": item.input_values,
         "reason": item.reason,
@@ -713,6 +730,7 @@ def _callback_item(
 ) -> dict[str, Any]:
     return {
         "rule_id": item.rule_id,
+        "version": item.version,
         "rule_name": item.rule_name,
         "rule_type": item.rule_type,
         "result": item.result,
@@ -732,6 +750,7 @@ def _stream_item(
 ) -> dict[str, Any]:
     return {
         "rule_id": item.rule_id,
+        "version": item.version,
         "rule_name": item.rule_name,
         "rule_type": item.rule_type,
         "result_value": item.result,

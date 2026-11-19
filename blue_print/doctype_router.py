@@ -39,8 +39,10 @@ from model.schemas import (
 from model.tables import (
     AnalysisResult,
     AnalysisRule,
+    AnalysisRuleVersion,
     DocType,
     ExtractionField,
+    ExtractionFieldVersion,
     ExtractionResult,
     File as FileModel,
     FileChunk,
@@ -280,6 +282,23 @@ async def update_doctype(
             .where(AnalysisRule.type_id == old_type_id)
             .values(type_id=new_type_id)
         )
+        field_version_rows = (await db.execute(
+            select(ExtractionFieldVersion).where(
+                ExtractionFieldVersion.type_id == old_type_id
+            )
+        )).scalars().all()
+        for version_row in field_version_rows:
+            version_row.type_id = new_type_id
+            version_row.config = {**(version_row.config or {}), "type_id": new_type_id}
+
+        rule_version_rows = (await db.execute(
+            select(AnalysisRuleVersion).where(
+                AnalysisRuleVersion.type_id == old_type_id
+            )
+        )).scalars().all()
+        for version_row in rule_version_rows:
+            version_row.type_id = new_type_id
+            version_row.config = {**(version_row.config or {}), "type_id": new_type_id}
         child_res = await db.execute(
             update(DocType)
             .where(DocType.parent_type_id == old_type_id)
@@ -534,6 +553,8 @@ async def _delete_one_type(type_id: str, force: bool, db: AsyncSession) -> dict:
             except Exception as e:
                 logger.warning("vl_client 导入失败，跳过 PDF 清理: {}", e)
 
+        await db.execute(delete(ExtractionFieldVersion).where(ExtractionFieldVersion.type_id == type_id))
+        await db.execute(delete(AnalysisRuleVersion).where(AnalysisRuleVersion.type_id == type_id))
         await db.execute(delete(ExtractionField).where(ExtractionField.type_id == type_id))
         await db.execute(delete(AnalysisRule).where(AnalysisRule.type_id == type_id))
 

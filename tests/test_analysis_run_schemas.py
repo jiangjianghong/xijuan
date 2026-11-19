@@ -45,6 +45,15 @@ def test_analysis_run_accepts_sync_batch():
     assert request.items[1].biz_id == "order-890"
 
 
+def test_rule_versions_require_positive_integer():
+    with pytest.raises(ValidationError):
+        AnalysisRunRequest(
+            mode="sync",
+            rule_versions={"amount_check": True},
+            items=[_item()],
+        )
+
+
 def test_analysis_run_response_keeps_item_order():
     response = AnalysisRunResponse(
         total_items=2,

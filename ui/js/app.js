@@ -191,16 +191,18 @@ const App = {
         // 该类型若定义了入参，先弹窗收集：一批文件共用同一份（它们都归当前类型），
         // 只弹一次。没定义入参时 promptForUpload 直接返回 {} 不打扰。
         const typeId = API.getCurrentTypeId();
-        const params = await TypeParams.promptForUpload(typeId);
-        if (params === null) {
+        const selection = await TypeParams.promptForUpload(typeId);
+        if (selection === null) {
             Toast.error('已取消上传');
             return;
         }
 
-        pdfFiles.forEach(file => this.uploadFile(file, null, typeId, params));
+        pdfFiles.forEach(file => this.uploadFile(
+            file, null, typeId, selection.params, selection,
+        ));
     },
 
-    async uploadFile(file, retryId = null, uploadTypeId = null, params = null) {
+    async uploadFile(file, retryId = null, uploadTypeId = null, params = null, configVersions = {}) {
         const tempId = retryId || Utils.generateId();
         const typeId = uploadTypeId || API.getCurrentTypeId();
         this.addToQueue(tempId, file.name, 'uploading', 0, {
@@ -209,6 +211,7 @@ const App = {
             // 入队时把参数存下来，重试上传直接复用，不再弹窗——与后端
             // files.input_params 快照「retry 沿用当时的值」的语义一致
             params: params || {},
+            configVersions,
             uploadProgress: 0,
             error: null,
         });
@@ -216,7 +219,7 @@ const App = {
         try {
             const result = await API.uploadFileAsync(file, typeId, percent => {
                 this.updateUploadProgress(tempId, percent);
-            }, params || {});
+            }, params || {}, configVersions);
             const fileId = result.data && result.data.file_id;
 
             if (fileId) {
@@ -228,6 +231,7 @@ const App = {
                     stage: 'queued',
                     progress: Utils.getStageProgress('queued'),
                     typeId,
+                    configVersions,
                 });
                 Toast.info(`${file.name} 已提交处理`);
             } else {
@@ -285,7 +289,7 @@ const App = {
         const item = this.state.queue.get(id);
         if (!item || !item.file || item.stage !== 'upload_failed') return;
         // 复用入队时存下的入参，不再弹窗——重试的是同一次上传意图
-        await this.uploadFile(item.file, id, item.typeId, item.params || {});
+        await this.uploadFile(item.file, id, item.typeId, item.params || {}, item.configVersions || {});
     },
 
     updateQueueItem(id, stage, progress) {
@@ -669,7 +673,7 @@ const App = {
     // 重试（异步接口 + 轮询）
     // ─────────────────────────────────────────────────────────
 
-    async retryFile(fileId, progress) {
+    async retryFile(fileId, progress, fileDetail = null) {
         const stage = Utils.getRetryStage(progress);
         if (!stage) {
             Toast.error(`当前状态不支持重试: ${progress || 'unknown'}`);
@@ -679,10 +683,22 @@ const App = {
         const row = this.els.fileListBody.querySelector(`tr[data-id="${fileId}"]`);
         const fileName = row ? row.querySelector('.file-name-cell').textContent : 'unknown';
 
+        try {
+            fileDetail = fileDetail || await API.getFileDetail(fileId);
+        } catch (error) {
+            Toast.error(`读取文件配置失败: ${error.message}`);
+            return;
+        }
+        const configVersions = await TypeParams.promptForVersions(
+            fileDetail.type_id,
+            { includeFields: stage !== 'analyzing' },
+        );
+        if (configVersions === null) return;
+
         this.addToQueue(fileId, fileName, stage, Utils.getStageProgress(stage));
 
         try {
-            await API.retryFileAsync(fileId, stage);
+            await API.retryFileAsync(fileId, stage, configVersions);
             Toast.info(`${fileName} 已开始重试`);
             this.loadFileList();
         } catch (error) {
@@ -697,7 +713,7 @@ const App = {
             const detail = await API.getFileDetail(this.state.currentFileId);
             if (Utils.isFailed(detail.progress)) {
                 this.closeDrawer();
-                await this.retryFile(this.state.currentFileId, detail.progress);
+                await this.retryFile(this.state.currentFileId, detail.progress, detail);
             }
         } catch (error) {
             Toast.error(`重试失败: ${error.message}`);
@@ -869,13 +885,26 @@ const App = {
             : '重新分析会清空现有「分析结果」并重新执行分析，确定继续？';
         if (!confirm(confirmMsg)) return;
 
+        let fileDetail;
+        try {
+            fileDetail = await API.getFileDetail(fileId);
+        } catch (error) {
+            Toast.error(`读取文件配置失败: ${error.message}`);
+            return;
+        }
+        const configVersions = await TypeParams.promptForVersions(
+            fileDetail.type_id,
+            { includeFields: isExtract },
+        );
+        if (configVersions === null) return;
+
         const item = this._fileItems && this._fileItems[fileId];
         const fileName = (item && item.file_name) || this.els.drawerFilename.textContent || 'unknown';
         this.closeDrawer();
         this.addToQueue(fileId, fileName, stage, Utils.getStageProgress(stage));
 
         try {
-            await API.retryFileAsync(fileId, stage);
+            await API.retryFileAsync(fileId, stage, configVersions);
             Toast.info(`${fileName} 已开始${label}`);
             this.loadFileList();
         } catch (error) {
@@ -1011,11 +1040,12 @@ const App = {
                         data.forEach((item, idx) => {
                             const title = item.field_name || item.field_id;
                             const subtitle = item.field_name ? item.field_id : '';
+                            const versionBadge = `<span class="config-version-summary">V${Number(item.version) || 1}</span>`;
                             const hasHits = Object.keys(this.collectLocateHits(item)).length > 0;
                             const locateBtn = `<button class="pdf-locate-btn" data-fidx="${idx}"${hasHits ? '' : ' disabled title="该字段无定位信息"'}>📍 定位</button>`;
                             cards += `
                                 <div class="data-card">
-                                    <div class="data-card-title">${this.escapeHtml(title)}${subtitle ? `<span class="data-card-subtitle">${this.escapeHtml(subtitle)}</span>` : ''}${locateBtn}</div>
+                                    <div class="data-card-title">${this.escapeHtml(title)}${subtitle ? `<span class="data-card-subtitle">${this.escapeHtml(subtitle)}</span>` : ''}${versionBadge}${locateBtn}</div>
                                     <div class="data-card-field">
                                         <span class="data-card-field-label">值:</span>
                                         <span class="data-card-field-value">${this.escapeHtml(item.extracted_value) || '-'}</span>
@@ -1050,9 +1080,10 @@ const App = {
                         data.forEach(item => {
                             const title = item.rule_name || item.rule_id;
                             const subtitle = item.rule_name ? item.rule_id : '';
+                            const versionBadge = `<span class="config-version-summary">V${Number(item.version) || 1}</span>`;
                             html += `
                                 <div class="data-card">
-                                    <div class="data-card-title">${this.escapeHtml(title)}${subtitle ? `<span class="data-card-subtitle">${this.escapeHtml(subtitle)}</span>` : ''}</div>
+                                    <div class="data-card-title">${this.escapeHtml(title)}${subtitle ? `<span class="data-card-subtitle">${this.escapeHtml(subtitle)}</span>` : ''}${versionBadge}</div>
                                     <div class="data-card-field">
                                         <span class="data-card-field-label">结果:</span>
                                         <span class="data-card-field-value">${this.escapeHtml(item.result_value) || '-'}</span>

@@ -13,6 +13,9 @@ const TypeParams = {
         params: [],
         loaded: false,
         editingKey: null,
+        uploadParamDefs: [],
+        uploadFieldConfigs: [],
+        uploadRuleConfigs: [],
     },
 
     // ── 数据 ────────────────────────────────────────────────
@@ -312,23 +315,57 @@ const TypeParams = {
      * 不让用户白等一次上传，后端拦是因为 API 不止 UI 一个消费者）。
      */
     async promptForUpload(typeId) {
-        await this.load(typeId, { force: true });
-        if (!this.has()) return {};
+        return this._promptForSelection({ typeId, includeParams: true, includeFields: true });
+    },
+
+    async promptForVersions(typeId, { includeFields = true } = {}) {
+        return this._promptForSelection({ typeId, includeParams: false, includeFields });
+    },
+
+    async _promptForSelection({ typeId, includeParams, includeFields }) {
+        const tid = typeId !== undefined ? typeId : API.getCurrentTypeId();
+        if (includeParams) await this.load(tid, { force: true });
+        this.state.uploadParamDefs = includeParams ? (this.state.params || []) : [];
+
+        try {
+            const [fields, rules] = await Promise.all([
+                includeFields ? API.getExtractionFields(tid) : Promise.resolve([]),
+                API.getAnalysisRules(tid),
+            ]);
+            this.state.uploadFieldConfigs = this._configsWithHistory(fields);
+            this.state.uploadRuleConfigs = this._configsWithHistory(rules);
+        } catch (error) {
+            Toast.error(`读取配置版本失败: ${error.message}`);
+            return null;
+        }
+
+        const hasParams = this.state.uploadParamDefs.length > 0;
+        const hasVersionChoices = this.state.uploadFieldConfigs.length > 0
+            || this.state.uploadRuleConfigs.length > 0;
+        const emptySelection = { params: {}, field_versions: {}, rule_versions: {} };
+        if (!hasParams && !hasVersionChoices) return emptySelection;
 
         const overlay = document.getElementById('upload-params-modal-overlay');
-        if (!overlay) return {};   // 弹窗未渲染时不阻断上传，交给后端校验
+        if (!overlay) return emptySelection;
+
+        const title = document.getElementById('upload-params-title');
+        if (title) title.textContent = includeParams ? '填写入参并选择配置版本' : '选择重试配置版本';
+        const submit = document.getElementById('upload-params-submit');
+        if (submit) submit.textContent = includeParams ? '开始上传' : '开始重试';
 
         const hint = document.getElementById('upload-params-hint');
         if (hint) {
-            hint.textContent = `文档类型「${this.state.typeId}」定义了 ${this.state.params.length} 个入参，`
-                + '它们会随本次上传一并提交，供抽取与分析的提示词引用。';
+            const parts = [];
+            if (hasParams) parts.push(`文档类型「${tid}」定义了 ${this.state.uploadParamDefs.length} 个入参`);
+            if (hasVersionChoices) parts.push('可按指标或规则选择历史版本；未选择的配置默认使用最新版本');
+            hint.textContent = parts.join('；') + (hasParams ? '。入参会供抽取与分析的提示词引用。' : '。');
         }
         const err = document.getElementById('upload-params-error');
         if (err) err.textContent = '';
 
         const wrap = document.getElementById('upload-params-fields');
         if (wrap) {
-            wrap.innerHTML = this.state.params.map(p => `
+            wrap.innerHTML = this.state.uploadParamDefs.map(p => `
                 <div class="form-group">
                     <label class="form-label">
                         ${Utils.escapeHtml(p.param_name)}
@@ -343,18 +380,59 @@ const TypeParams = {
                 </div>
             `).join('');
         }
+        const versions = document.getElementById('upload-config-versions');
+        if (versions) versions.innerHTML = this._uploadVersionControlsHtml();
 
         overlay.classList.add('active');
-        const first = overlay.querySelector('.upload-param-input');
+        const first = overlay.querySelector('.upload-param-input, .upload-config-version-select');
         if (first) first.focus();
 
         return new Promise(resolve => { this._uploadResolve = resolve; });
     },
 
+    _configsWithHistory(configs) {
+        return (configs || []).filter(config => (config.available_versions || []).length > 1);
+    },
+
+    _uploadVersionControlsHtml() {
+        const renderGroup = (kind, title, configs, idKey, nameKey) => {
+            if (!configs.length) return '';
+            return `
+                <section class="upload-version-group">
+                    <h4>${title}</h4>
+                    ${configs.map(config => {
+                        const latest = Math.max(Number(config.version) || 1, ...(config.available_versions || [1]).map(Number));
+                        const versions = [...new Set((config.available_versions || []).map(Number))]
+                            .filter(version => Number.isInteger(version) && version > 0 && version !== latest)
+                            .sort((a, b) => b - a);
+                        return `
+                            <div class="form-group">
+                                <label class="form-label" for="upload-version-${kind}-${Utils.escapeHtml(config[idKey])}">
+                                    ${Utils.escapeHtml(config[nameKey] || config[idKey])}
+                                    <code class="type-param-key">${Utils.escapeHtml(config[idKey])}</code>
+                                </label>
+                                <select class="form-select upload-config-version-select"
+                                        id="upload-version-${kind}-${Utils.escapeHtml(config[idKey])}"
+                                        data-config-kind="${kind}"
+                                        data-config-id="${Utils.escapeHtml(config[idKey])}">
+                                    <option value="">使用最新版本 V${latest}</option>
+                                    ${versions.map(version => `<option value="${version}">指定版本 V${version}</option>`).join('')}
+                                </select>
+                            </div>
+                        `;
+                    }).join('')}
+                </section>
+            `;
+        };
+
+        return renderGroup('field', '抽取指标', this.state.uploadFieldConfigs, 'field_id', 'field_name')
+            + renderGroup('rule', '分析规则', this.state.uploadRuleConfigs, 'rule_id', 'rule_name');
+    },
+
     confirmUploadDialog() {
         const values = {};
         const missing = [];
-        (this.state.params || []).forEach(p => {
+        (this.state.uploadParamDefs || []).forEach(p => {
             const input = document.querySelector(
                 `.upload-param-input[data-param-key="${p.param_key}"]`
             );
@@ -369,9 +447,22 @@ const TypeParams = {
             return;
         }
 
+        const fieldVersions = {};
+        const ruleVersions = {};
+        document.querySelectorAll('.upload-config-version-select').forEach(select => {
+            const version = Number(select.value);
+            if (!Number.isInteger(version) || version < 1) return;
+            const target = select.dataset.configKind === 'field' ? fieldVersions : ruleVersions;
+            target[select.dataset.configId] = version;
+        });
+
         this._closeUploadDialog();
         if (this._uploadResolve) {
-            this._uploadResolve(values);
+            this._uploadResolve({
+                params: values,
+                field_versions: fieldVersions,
+                rule_versions: ruleVersions,
+            });
             this._uploadResolve = null;
         }
     },

@@ -33,11 +33,14 @@ function makeEl(id) {
 
 const els = {};
 ['upload-params-modal-overlay', 'upload-params-hint',
- 'upload-params-fields', 'upload-params-error'].forEach(id => els[id] = makeEl(id));
+ 'upload-params-fields', 'upload-config-versions', 'upload-params-error',
+ 'upload-params-title', 'upload-params-submit'].forEach(id => els[id] = makeEl(id));
 
 // 输入框实际由 innerHTML 渲染，这里按 param_key 提供可写桩
 const inputs = {};
-els['upload-params-modal-overlay'].querySelector = () => inputs['current_date'] || null;
+const versionControls = [];
+els['upload-params-modal-overlay'].querySelector = () =>
+  inputs['current_date'] || versionControls[0] || null;
 
 const sandbox = {
   console, setTimeout, clearTimeout, Promise,
@@ -47,7 +50,7 @@ const sandbox = {
       const m = sel.match(/data-param-key="([^"]+)"/);
       return m ? (inputs[m[1]] || null) : null;
     },
-    querySelectorAll: () => [],
+    querySelectorAll: selector => selector === '.upload-config-version-select' ? versionControls : [],
   },
   Utils: { escapeHtml: v => String(v ?? '') },
   Toast: { error: () => {}, success: () => {} },
@@ -57,6 +60,8 @@ const sandbox = {
       { param_key: 'current_date', param_name: '当前日期', description: '系统日期',
         default_value: '', required: 1, priority: 0 },
     ]),
+    getExtractionFields: async () => [],
+    getAnalysisRules: async () => [],
   },
   RuleConfig: { closeInsertTagDropdown() {} },
 };
@@ -117,7 +122,11 @@ console.log(JSON.stringify(out));
     assert result["dialogOpened"] is True
     assert result["blockedOnMissing"] is True
     assert "当前日期" in result["errorText"]
-    assert result["resolved"] == {"current_date": "2026-09-01"}
+    assert result["resolved"] == {
+        "params": {"current_date": "2026-09-01"},
+        "field_versions": {},
+        "rule_versions": {},
+    }
     assert result["dialogClosed"] is True
 
 
@@ -149,5 +158,39 @@ console.log(JSON.stringify({
 """
     )
 
-    assert result["values"] == {}
+    assert result["values"] == {"params": {}, "field_versions": {}, "rule_versions": {}}
     assert result["dialogShown"] is False
+
+
+def test_upload_dialog_selects_field_rule_and_advanced_versions():
+    """普通指标、进阶指标与规则的历史版本分别进入请求映射。"""
+    result = _run(
+        r"""
+sandbox.API.listTypeParams = async () => [];
+sandbox.API.getExtractionFields = async () => ([
+  { field_id: 'revenue', field_name: '收入', version: 2, available_versions: [1, 2] },
+  { field_id: 'advanced_total', field_name: '进阶合计', is_advanced: 1,
+    version: 3, available_versions: [1, 2, 3] },
+]);
+sandbox.API.getAnalysisRules = async () => ([
+  { rule_id: 'validity', rule_name: '有效性', version: 2, available_versions: [1, 2] },
+]);
+versionControls.push(
+  { value: '1', dataset: { configKind: 'field', configId: 'revenue' }, focus() {} },
+  { value: '2', dataset: { configKind: 'field', configId: 'advanced_total' }, focus() {} },
+  { value: '1', dataset: { configKind: 'rule', configId: 'validity' }, focus() {} },
+);
+const p = TP.promptForUpload('demo');
+await new Promise(r => setTimeout(r, 0));
+const advancedControlRendered = els['upload-config-versions'].innerHTML.includes('advanced_total');
+TP.confirmUploadDialog();
+console.log(JSON.stringify({ selection: await p, advancedControlRendered }));
+"""
+    )
+
+    assert result["selection"] == {
+        "params": {},
+        "field_versions": {"revenue": 1, "advanced_total": 2},
+        "rule_versions": {"validity": 1},
+    }
+    assert result["advancedControlRendered"] is True

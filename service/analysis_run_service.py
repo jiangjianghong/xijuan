@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections import defaultdict
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Dict, Mapping, Optional, Sequence
 
 from sqlalchemy import select
@@ -19,6 +20,7 @@ from service.analysis_service import (
     resolve_expression,
     validate_field_values,
 )
+from service.config_version_service import resolve_rule_configs_by_types
 from service.type_param_store import (
     ParamValidationError,
     load_type_param_defs_by_types,
@@ -50,6 +52,7 @@ class AnalysisRuleSnapshot:
     is_formatted: int = 0
     output_schema: Optional[list] = None
     enabled: int = 1
+    version: int = 1
 
     @classmethod
     def from_orm(cls, rule: AnalysisRule) -> "AnalysisRuleSnapshot":
@@ -67,6 +70,7 @@ class AnalysisRuleSnapshot:
             is_formatted=int(getattr(rule, "is_formatted", 0) or 0),
             output_schema=getattr(rule, "output_schema", None),
             enabled=1 if enabled_raw is None else int(enabled_raw),
+            version=max(1, int(getattr(rule, "version", 1) or 1)),
         )
 
 
@@ -157,6 +161,7 @@ def _rule_result(
 ) -> Dict[str, Any]:
     return {
         "rule_id": rule.rule_id,
+        "version": rule.version,
         "rule_name": rule.rule_name,
         "rule_type": rule.rule_type,
         "result": value,
@@ -281,6 +286,7 @@ async def execute_rule(
 async def _load_rules_by_type(
     type_ids: set[str],
     session: AsyncSession,
+    versions: Mapping[str, int] | None = None,
 ) -> dict[str, list[AnalysisRuleSnapshot]]:
     """一次查询全部类型规则，并在启动并发前转换为快照。
 
@@ -288,22 +294,12 @@ async def _load_rules_by_type(
     `plan_rules` 的隐式路径（不传 rule_ids）里对「跑全部启用规则」生效。
     """
 
-    statement = (
-        select(AnalysisRule)
-        .where(
-            AnalysisRule.type_id.in_(sorted(type_ids)),
-        )
-        .order_by(
-            AnalysisRule.type_id,
-            AnalysisRule.priority,
-            AnalysisRule.rule_id,
-        )
-    )
-    rows = (await session.execute(statement)).scalars().all()
     grouped: dict[str, list[AnalysisRuleSnapshot]] = defaultdict(list)
-    for row in rows:
-        snapshot = AnalysisRuleSnapshot.from_orm(row)
-        grouped[snapshot.type_id].append(snapshot)
+    configs_by_type = await resolve_rule_configs_by_types(session, type_ids, versions)
+    for type_id, configs in configs_by_type.items():
+        for config in configs:
+            snapshot = AnalysisRuleSnapshot.from_orm(SimpleNamespace(**config))
+            grouped[type_id].append(snapshot)
     for rules in grouped.values():
         rules.sort(key=lambda rule: (rule.priority, rule.rule_id))
     return dict(grouped)
@@ -390,6 +386,7 @@ async def persist_analysis_results(
 
             if existing:
                 existing.result_value = row["result"]
+                existing.rule_version = row.get("version", 1)
                 existing.input_values = row["input_values"]
                 existing.reason = row["reason"]
                 existing.source_refs = row["source_refs"]
@@ -397,6 +394,7 @@ async def persist_analysis_results(
                 session.add(AnalysisResult(
                     file_id=file_id,
                     rule_id=row["rule_id"],
+                    rule_version=row.get("version", 1),
                     result_value=row["result"],
                     input_values=row["input_values"],
                     reason=row["reason"],
@@ -413,6 +411,7 @@ async def run_analysis_batch(
     on_rule_done: Optional[RuleDoneHandler] = None,
     source: str = "values",
     persist: bool = False,
+    rule_versions: Mapping[str, int] | None = None,
 ) -> Dict[str, Any]:
     """批量执行独立分析：item 与规则双层并发，闸门在规则层。
 
@@ -432,7 +431,10 @@ async def run_analysis_batch(
     else:
         type_ids = {str(item["type_id"]) for item in items}
 
-    rules_by_type = await _load_rules_by_type(type_ids, session)
+    if rule_versions:
+        rules_by_type = await _load_rules_by_type(type_ids, session, rule_versions)
+    else:
+        rules_by_type = await _load_rules_by_type(type_ids, session)
 
     # 参数定义与规则一样，全部在并发启动前读完（AsyncSession 非并发安全）。
     # 单次 IN 查询而非按 type 循环，理由同 _load_rules_by_type：避免 N+1。

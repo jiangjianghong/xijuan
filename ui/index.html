@@ -1080,17 +1080,18 @@
     <div id="upload-params-modal-overlay" class="rule-modal-overlay">
         <div class="rule-modal" style="max-width:560px;">
             <div class="rule-modal-header">
-                <h3>填写本次上传的入参</h3>
+                <h3 id="upload-params-title">填写入参并选择配置版本</h3>
                 <button class="rule-modal-close" onclick="TypeParams.cancelUploadDialog()">&times;</button>
             </div>
             <div class="rule-modal-body">
                 <div id="upload-params-hint" class="form-hint" style="margin-bottom:12px;"></div>
                 <div id="upload-params-fields"></div>
+                <div id="upload-config-versions"></div>
                 <div id="upload-params-error" class="form-hint" style="color:#c0392b; margin-top:8px;"></div>
             </div>
             <div class="rule-modal-footer">
                 <button class="btn btn-ghost" onclick="TypeParams.cancelUploadDialog()">取消</button>
-                <button class="btn btn-primary" onclick="TypeParams.confirmUploadDialog()">开始上传</button>
+                <button id="upload-params-submit" class="btn btn-primary" onclick="TypeParams.confirmUploadDialog()">开始上传</button>
             </div>
         </div>
     </div>

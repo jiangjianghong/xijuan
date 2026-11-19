@@ -8,14 +8,16 @@ from sqlalchemy import (
     BigInteger,
     DateTime,
     Enum,
+    ForeignKey,
     Index,
     Integer,
     String,
     Text,
+    event,
     func,
 )
 from sqlalchemy.dialects.mysql import JSON, LONGTEXT, TINYINT
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
 
 class Base(DeclarativeBase):
@@ -145,6 +147,8 @@ class File(Base):
     # 那一次跑用的到底是什么。代价是改了参数默认值后 retry 不会用新默认值——
     # 可复现性在这里优先于时效性。
     input_params: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # 本次执行实际使用的完整配置快照，避免排队期间配置变更影响运行。
+    config_snapshot: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     create_time: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     start_parsing_time: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     end_parsing_time: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
@@ -225,6 +229,7 @@ class ExtractionField(Base):
 
     field_id: Mapped[str] = mapped_column(String(100), primary_key=True)
     type_id: Mapped[str] = mapped_column(String(64), nullable=False, default="default")
+    latest_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     field_name: Mapped[str] = mapped_column(String(200), nullable=False)
     source_type: Mapped[str] = mapped_column(
         Enum("table", "text", "vl", name="source_type_enum"), nullable=False
@@ -285,6 +290,7 @@ class AnalysisRule(Base):
 
     rule_id: Mapped[str] = mapped_column(String(100), primary_key=True)
     type_id: Mapped[str] = mapped_column(String(64), nullable=False, default="default")
+    latest_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     rule_name: Mapped[str] = mapped_column(String(200), nullable=False)
     rule_type: Mapped[str] = mapped_column(
         Enum("judge", "calc", "custom", name="rule_type_enum"), nullable=False
@@ -308,6 +314,44 @@ class AnalysisRule(Base):
     )
 
 
+class ExtractionFieldVersion(Base):
+    """字段配置版本；extraction_field 保留稳定 ID 与当前最新配置。"""
+
+    __tablename__ = "extraction_field_version"
+
+    field_id: Mapped[str] = mapped_column(
+        String(100), ForeignKey("extraction_field.field_id", ondelete="CASCADE"), primary_key=True
+    )
+    version: Mapped[int] = mapped_column(Integer, primary_key=True)
+    type_id: Mapped[str] = mapped_column(String(64), nullable=False, default="default")
+    config: Mapped[dict] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now()
+    )
+
+    __table_args__ = (Index("ix_extraction_field_version_type_id", "type_id"),)
+
+
+class AnalysisRuleVersion(Base):
+    """分析规则版本；analysis_rule 保留稳定 ID 与当前最新配置。"""
+
+    __tablename__ = "analysis_rule_version"
+
+    rule_id: Mapped[str] = mapped_column(
+        String(100), ForeignKey("analysis_rule.rule_id", ondelete="CASCADE"), primary_key=True
+    )
+    version: Mapped[int] = mapped_column(Integer, primary_key=True)
+    type_id: Mapped[str] = mapped_column(String(64), nullable=False, default="default")
+    config: Mapped[dict] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now()
+    )
+
+    __table_args__ = (Index("ix_analysis_rule_version_type_id", "type_id"),)
+
+
 # ── 8. extraction_result 表 ─────────────────────────────────
 
 class ExtractionResult(Base):
@@ -315,6 +359,7 @@ class ExtractionResult(Base):
 
     file_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     field_id: Mapped[str] = mapped_column(String(100), primary_key=True)
+    field_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # LONGTEXT 而非 TEXT：TEXT 上限 65535 字节，utf8mb4 中文只能存约 21845 字，
     # 而 page 检索 + use_llm=0 会把整章原文直接当字段值落库（max_length 默认 30000
     # 字符即已超限）。字符与字节的单位错配曾导致 2026-07-28 线上 DataError 1406。
@@ -338,6 +383,7 @@ class AnalysisResult(Base):
 
     file_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     rule_id: Mapped[str] = mapped_column(String(100), primary_key=True)
+    rule_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # LONGTEXT：judge/calc/custom 规则通过 <field_result> 引用字段值，
     # is_formatted 的 JSON 输出会把超长字段值带进结果，TEXT 装不下。
     result_value: Mapped[str] = mapped_column(LONGTEXT, default="")
@@ -348,3 +394,61 @@ class AnalysisResult(Base):
     __table_args__ = (
         Index("ix_analysis_result_file_id", "file_id"),
     )
+
+
+@event.listens_for(Session, "before_flush")
+def _snapshot_new_config_rows(session: Session, _flush_context, _instances) -> None:
+    """确保通过复制、导入或集成代码创建的配置自动生成首个版本快照。"""
+    pending_fields = {
+        (row.field_id, row.version)
+        for row in session.new
+        if isinstance(row, ExtractionFieldVersion)
+    }
+    pending_rules = {
+        (row.rule_id, row.version)
+        for row in session.new
+        if isinstance(row, AnalysisRuleVersion)
+    }
+    for row in list(session.new):
+        if isinstance(row, ExtractionField):
+            version = max(1, int(getattr(row, "latest_version", 1) or 1))
+            key = (row.field_id, version)
+            if key not in pending_fields:
+                config = _new_row_config_snapshot(row, version)
+                session.add(ExtractionFieldVersion(
+                    field_id=row.field_id,
+                    version=version,
+                    type_id=row.type_id or "default",
+                    config=config,
+                ))
+                pending_fields.add(key)
+        elif isinstance(row, AnalysisRule):
+            version = max(1, int(getattr(row, "latest_version", 1) or 1))
+            key = (row.rule_id, version)
+            if key not in pending_rules:
+                config = _new_row_config_snapshot(row, version)
+                session.add(AnalysisRuleVersion(
+                    rule_id=row.rule_id,
+                    version=version,
+                    type_id=row.type_id or "default",
+                    config=config,
+                ))
+                pending_rules.add(key)
+
+
+def _new_row_config_snapshot(row: Any, version: int) -> dict:
+    """读取新 ORM 对象配置，同时应用尚未 flush 的 SQLAlchemy 列默认值。"""
+    excluded = {"latest_version", "created_at", "updated_at"}
+    config = {}
+    for column in row.__table__.columns:
+        if column.key in excluded:
+            continue
+        value = getattr(row, column.key, None)
+        if value is None and column.default is not None:
+            value = column.default.arg
+            if callable(value):
+                value = value()
+        config[column.key] = value
+    config["type_id"] = row.type_id or "default"
+    config["version"] = version
+    return config

@@ -6,9 +6,9 @@ import math
 import re
 from datetime import datetime
 from enum import Enum
-from typing import Any, Dict, List, Literal, Optional
+from typing import Annotated, Any, Dict, List, Literal, Optional
 
-from pydantic import AnyHttpUrl, BaseModel, Field, field_validator, model_validator
+from pydantic import AnyHttpUrl, BaseModel, Field, StrictInt, field_validator, model_validator
 from service.text_matching import compile_keyword
 from utils.model_config import ModelConfigRequest
 
@@ -19,6 +19,10 @@ class ResponseWrapper(BaseModel):
     code: int = 200
     message: str = "success"
     data: Any = None
+
+
+ConfigVersionNumber = Annotated[StrictInt, Field(ge=1)]
+ConfigVersionMap = Dict[str, ConfigVersionNumber]
 
 
 # ── 文档类型 ────────────────────────────────────────────────
@@ -344,6 +348,9 @@ def _validate_bm25_config(config: Dict[str, Any]) -> None:
 class ExtractionFieldCreate(BaseModel):
     field_id: str = Field(..., pattern=r"^[a-zA-Z0-9_]+$", max_length=100)
     type_id: str = Field("default", pattern=r"^[a-zA-Z0-9_-]+$", max_length=64)
+    version: Optional[ConfigVersionNumber] = Field(
+        None, description="缺省时新增下一版本；指定时更新该版本"
+    )
     field_name: str = Field(..., max_length=200)
     source_type: SourceTypeEnum
     enabled: int = 1
@@ -652,6 +659,8 @@ class ExtractionFieldCreate(BaseModel):
 
 
 class ExtractionFieldResponse(ExtractionFieldCreate):
+    version: int = 1
+    available_versions: list[int] = Field(default_factory=list)
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
 
@@ -667,6 +676,9 @@ class RuleTypeEnum(str, Enum):
 class AnalysisRuleCreate(BaseModel):
     rule_id: str = Field(..., pattern=r"^[a-zA-Z0-9_]+$", max_length=100)
     type_id: str = Field("default", pattern=r"^[a-zA-Z0-9_-]+$", max_length=64)
+    version: Optional[ConfigVersionNumber] = Field(
+        None, description="缺省时新增下一版本；指定时更新该版本"
+    )
     rule_name: str = Field(..., max_length=200)
     rule_type: RuleTypeEnum
     expression: str
@@ -714,6 +726,8 @@ class AnalysisRuleCreate(BaseModel):
 
 
 class AnalysisRuleResponse(AnalysisRuleCreate):
+    version: int = 1
+    available_versions: list[int] = Field(default_factory=list)
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
 
@@ -780,6 +794,7 @@ class AnalysisRunItem(BaseModel):
 
 class AnalysisRunRuleResult(BaseModel):
     rule_id: str
+    version: int = 1
     rule_name: str
     rule_type: str
     result: str = ""
@@ -835,6 +850,7 @@ class AnalysisRunRequest(ModelConfigRequest):
     persist: bool = False
     callback_url: Optional[AnyHttpUrl] = None
     callback_mode: CallbackModeEnum = CallbackModeEnum.full
+    rule_versions: ConfigVersionMap = Field(default_factory=dict)
     items: List[AnalysisRunItem] = Field(..., min_length=1)
 
     @model_validator(mode="after")
@@ -864,6 +880,7 @@ class AnalysisRunRequest(ModelConfigRequest):
 class ExtractionResultItem(BaseModel):
     file_id: str
     field_id: str
+    version: int = 1
     field_name: Optional[str] = None
     extracted_value: str
     reason: Optional[str] = None
@@ -878,6 +895,7 @@ class ExtractionResultItem(BaseModel):
 class AnalysisResultItem(BaseModel):
     file_id: str
     rule_id: str
+    version: int = 1
     rule_name: Optional[str] = None
     rule_type: Optional[str] = None
     result_value: str
@@ -892,6 +910,7 @@ class ExtractionTestRequest(ModelConfigRequest):
     """字段提取调试请求：field_id + file_id 模式 或 完整 config 模式。"""
     file_id: str
     field_id: Optional[str] = None
+    version: Optional[ConfigVersionNumber] = None
     config: Optional[Dict[str, Any]] = None
     # 调试用入参；未传的走该类型的 default_value，缺必填一律报错（与正式路径
     # 一致，避免「调试能过、正式跑不了」）
@@ -899,6 +918,7 @@ class ExtractionTestRequest(ModelConfigRequest):
 
 
 class ExtractionTestResponse(BaseModel):
+    version: int = 1
     search_results: List[Dict[str, Any]] = []
     llm_input: str = ""
     llm_output: str = ""
@@ -919,6 +939,7 @@ class AnalysisTestRequest(ModelConfigRequest):
     """逻辑分析调试请求：rule_id + file_id 模式 或 完整 config 模式。"""
     file_id: str
     rule_id: Optional[str] = None
+    version: Optional[ConfigVersionNumber] = None
     config: Optional[Dict[str, Any]] = None
     re_extract: bool = False
     # 调试用入参；语义同 ExtractionTestRequest.params
@@ -926,6 +947,7 @@ class AnalysisTestRequest(ModelConfigRequest):
 
 
 class AnalysisTestResponse(BaseModel):
+    version: int = 1
     input_values: Dict[str, str] = {}
     expression_resolved: str = ""
     result_value: str = ""
@@ -990,6 +1012,7 @@ class FileDetailResponse(BaseModel):
     # 提交解析时传入的入参快照（默认值 ← 传入值合并后的完整结果）。
     # 老文件建档时没有这一列，为 None。
     input_params: Optional[Dict[str, str]] = None
+    config_versions: Optional[Dict[str, Dict[str, int]]] = None
     error: Optional[str] = None
     create_time: Optional[datetime] = None
     updated_at: Optional[datetime] = None

@@ -6,6 +6,7 @@ import copy
 import asyncio
 import json
 import re
+from types import SimpleNamespace
 from collections.abc import Sequence
 from contextlib import aclosing
 from dataclasses import dataclass
@@ -3647,6 +3648,7 @@ def _format_field_computation(
 
     item = {
         "field_id": field.field_id,
+        "version": int(getattr(field, "version", 1) or 1),
         "field_name": field.field_name,
         "value": value,
         "reason": reason,
@@ -3695,6 +3697,7 @@ async def _persist_field_computation(
     existing = (await session.execute(stmt)).scalar_one_or_none()
 
     if existing:
+        existing.field_version = int(getattr(field, "version", 1) or 1)
         existing.extracted_value = computation.value
         existing.reason = computation.reason
         existing.source_refs = computation.source_refs
@@ -3704,6 +3707,7 @@ async def _persist_field_computation(
             ExtractionResult(
                 file_id=file_id,
                 field_id=field.field_id,
+                field_version=int(getattr(field, "version", 1) or 1),
                 extracted_value=computation.value,
                 reason=computation.reason,
                 source_refs=computation.source_refs,
@@ -3792,14 +3796,22 @@ async def run_extraction(
     type_id = (file_row.type_id if file_row else None) or "default"
     input_params = (file_row.input_params if file_row else None) or {}
 
-    # 获取全部启用字段（两层），按 priority 排序；普通字段先于进阶字段执行
-    stmt = (
-        select(ExtractionField)
-        .where(ExtractionField.enabled == 1, ExtractionField.type_id == type_id)
-        .order_by(ExtractionField.priority)
-    )
-    result = await session.execute(stmt)
-    all_fields = result.scalars().all()
+    config_snapshot = getattr(file_row, "config_snapshot", None) if file_row else None
+    if config_snapshot is not None and "fields" in config_snapshot:
+        all_fields = [
+            SimpleNamespace(**item)
+            for item in config_snapshot.get("fields", [])
+            if item.get("enabled", 1) == 1
+        ]
+        all_fields.sort(key=lambda item: (item.priority or 0, item.field_id))
+    else:
+        stmt = (
+            select(ExtractionField)
+            .where(ExtractionField.enabled == 1, ExtractionField.type_id == type_id)
+            .order_by(ExtractionField.priority)
+        )
+        result = await session.execute(stmt)
+        all_fields = result.scalars().all()
     basic_fields = [f for f in all_fields if not getattr(f, "is_advanced", 0)]
     advanced_fields = [f for f in all_fields if getattr(f, "is_advanced", 0)]
     ordered_fields = basic_fields + advanced_fields
@@ -3877,14 +3889,22 @@ async def run_extraction_stream(file_id: str, session: AsyncSession):
     type_id = (file_row.type_id if file_row else None) or "default"
     input_params = (file_row.input_params if file_row else None) or {}
 
-    # 获取全部启用字段（两层），按 priority 排序；普通字段先于进阶字段执行
-    stmt = (
-        select(ExtractionField)
-        .where(ExtractionField.enabled == 1, ExtractionField.type_id == type_id)
-        .order_by(ExtractionField.priority)
-    )
-    result = await session.execute(stmt)
-    all_fields = result.scalars().all()
+    config_snapshot = getattr(file_row, "config_snapshot", None) if file_row else None
+    if config_snapshot is not None and "fields" in config_snapshot:
+        all_fields = [
+            SimpleNamespace(**item)
+            for item in config_snapshot.get("fields", [])
+            if item.get("enabled", 1) == 1
+        ]
+        all_fields.sort(key=lambda item: (item.priority or 0, item.field_id))
+    else:
+        stmt = (
+            select(ExtractionField)
+            .where(ExtractionField.enabled == 1, ExtractionField.type_id == type_id)
+            .order_by(ExtractionField.priority)
+        )
+        result = await session.execute(stmt)
+        all_fields = result.scalars().all()
     basic_fields = [f for f in all_fields if not getattr(f, "is_advanced", 0)]
     advanced_fields = [f for f in all_fields if getattr(f, "is_advanced", 0)]
     ordered_fields = basic_fields + advanced_fields
@@ -3911,6 +3931,7 @@ async def run_extraction_stream(file_id: str, session: AsyncSession):
         # value / index 不同，此处做键名映射，不改变语义
         yield {
             "field_id": item["field_id"],
+            "version": item["version"],
             "field_name": item["field_name"],
             "extracted_value": item["value"],
             "reason": item["reason"],

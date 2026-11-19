@@ -20,6 +20,7 @@ from model.schemas import (
     BatchDeleteRequest,
     BatchDeleteResponse,
     CallbackModeEnum,
+    ConfigVersionMap,
     ExtractionResultItem,
     FileChunkItem,
     FileContextQueryRequest,
@@ -41,6 +42,7 @@ from model.schemas import (
 from model.tables import (
     AnalysisResult,
     AnalysisRule,
+    AnalysisRuleVersion,
     DocType,
     ExtractionField,
     ExtractionResult,
@@ -53,6 +55,14 @@ from model.tables import (
 from service.invocation_log_service import new_log_id, track_file_call
 from service.file_context_service import query_file_context
 from service.pipeline_service import run_from_stage, run_from_stage_stream, run_pipeline, run_pipeline_stream
+from service.config_version_service import (
+    ConfigVersionError,
+    parse_version_map_json,
+    resolve_file_config_snapshot,
+    resolve_field_configs,
+    resolve_rule_configs,
+    version_map_from_snapshot,
+)
 from service.pipeline_gate import pipeline_slot
 from service.stage_status import mark_file_failed_with_retry
 from service.extraction_service import (
@@ -600,6 +610,14 @@ async def parse_file(
             "未知 key、缺少必填项或 JSON 非法时返回 HTTP 400。"
         ),
     ),
+    field_versions_json: Optional[str] = Form(
+        None, alias="field_versions",
+        description="指标版本映射 JSON，如 {\"revenue\":2}；未指定的指标使用最新版本。",
+    ),
+    rule_versions_json: Optional[str] = Form(
+        None, alias="rule_versions",
+        description="分析规则版本映射 JSON，如 {\"validity_check\":1}；未指定的规则使用最新版本。",
+    ),
     db: AsyncSession = Depends(get_db),
     request: Request = None,
 ):
@@ -661,6 +679,15 @@ async def parse_file(
     except ParamValidationError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 
+    try:
+        field_versions = parse_version_map_json(field_versions_json, "field_versions")
+        rule_versions = parse_version_map_json(rule_versions_json, "rule_versions")
+        config_snapshot = await resolve_file_config_snapshot(
+            db, type_id, field_versions, rule_versions
+        )
+    except ConfigVersionError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     file_id = generate_file_id(type_id, file_name)
 
     # 持久化原始 PDF 字节，VL 抽取依赖（写盘失败不阻断主流程）
@@ -680,6 +707,7 @@ async def parse_file(
         file_name=file_name,
         file_size=len(file_content_bytes),
         input_params=input_params,
+        config_snapshot=config_snapshot,
         # 初始即排队态：拿到 global_pipeline 令牌后由 parse_service 改写为 parsing，
         # 排队时长因此不计入解析耗时
         progress="queued",
@@ -690,6 +718,8 @@ async def parse_file(
         "file": "xxx", "mode": mode, "type_id": type_id, "callback_url": callback_url,
         "callback_mode": callback_mode.value, "params": params,
         "model_config": redact_model_config(model_config_json),
+        "field_versions": field_versions_json,
+        "rule_versions": rule_versions_json,
     }
     await db.commit()
     from service.invocation_log_service import create_log
@@ -699,6 +729,7 @@ async def parse_file(
         request_input=raw_input, parameters={"mode": mode, "type_id": type_id,
             "callback_url": callback_url, "callback_mode": callback_mode.value,
             "input_params": input_params,
+            "config_versions": version_map_from_snapshot(config_snapshot),
             "model_config": redact_model_config(request_model_config)}, created_at=datetime.now(),
     )
 
@@ -718,7 +749,7 @@ async def parse_file(
         )
         return ResponseWrapper(
             message="文件已提交处理（异步）",
-            data={"file_id": file_id},
+            data={"file_id": file_id, "config_versions": version_map_from_snapshot(config_snapshot)},
         )
     elif mode == "stream":
         return StreamingResponse(
@@ -741,7 +772,7 @@ async def parse_file(
                     )
         return ResponseWrapper(
             message="文件处理完成",
-            data={"file_id": file_id},
+            data={"file_id": file_id, "config_versions": version_map_from_snapshot(config_snapshot)},
         )
 
 
@@ -869,6 +900,14 @@ async def retry_file(
     ),
     db: AsyncSession = Depends(get_db),
     request: Request = None,
+    field_versions_body: Optional[ConfigVersionMap] = Body(
+        None, embed=True, alias="field_versions",
+        description="指标版本映射；未指定的指标使用最新版本。",
+    ),
+    rule_versions_body: Optional[ConfigVersionMap] = Body(
+        None, embed=True, alias="rule_versions",
+        description="分析规则版本映射；未指定的规则使用最新版本。",
+    ),
 ):
     """从指定阶段重试（支持 async/stream/sync）。
 
@@ -904,6 +943,24 @@ async def retry_file(
             detail=f"无效的阶段: {stage}，有效值: {valid_stages}",
         )
 
+    try:
+        if stage == "analyzing":
+            if field_versions_body:
+                raise ConfigVersionError("重试 analyzing 阶段不能指定 field_versions；字段抽取结果不会重跑")
+            fields = (getattr(file_record, "config_snapshot", None) or {}).get("fields")
+            if fields is None:
+                fields = await resolve_field_configs(db, type_id)
+            rules = await resolve_rule_configs(db, type_id, rule_versions_body)
+            config_snapshot = {"fields": fields, "rules": rules}
+        else:
+            config_snapshot = await resolve_file_config_snapshot(
+                db, type_id, field_versions_body, rule_versions_body
+            )
+    except ConfigVersionError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    file_record.config_snapshot = config_snapshot
+    await db.commit()
+
     log_id = new_log_id()
     from service.invocation_log_service import create_log
     await create_log(
@@ -914,6 +971,7 @@ async def retry_file(
         parameters={"mode": mode, "type_id": type_id, "stage": stage,
             "callback_url": callback_url, "callback_mode": callback_mode.value,
             "input_params": getattr(file_record, "input_params", {}) or {},
+            "config_versions": version_map_from_snapshot(config_snapshot),
             "model_config": redact_model_config(model_config_body)}, created_at=datetime.now(),
     )
 
@@ -947,7 +1005,10 @@ async def retry_file(
                         callback_mode=callback_mode.value,
                         **({"model_config": request_model_config} if request_model_config is not None else {}),
                     )
-        return ResponseWrapper(message=f"已从 {stage} 阶段重试完成")
+        return ResponseWrapper(
+            message=f"已从 {stage} 阶段重试完成",
+            data={"config_versions": version_map_from_snapshot(config_snapshot)},
+        )
     else:
         # async 模式（默认）
         async def _run_from_stage_background():
@@ -985,7 +1046,10 @@ async def retry_file(
                     )
 
         background_tasks.add_task(_run_from_stage_background)
-        return ResponseWrapper(message=f"已从 {stage} 阶段开始重试")
+        return ResponseWrapper(
+            message=f"已从 {stage} 阶段开始重试",
+            data={"config_versions": version_map_from_snapshot(config_snapshot)},
+        )
 
 
 @router.post("/{file_id}/retry/extracting")
@@ -1000,10 +1064,13 @@ async def retry_extracting(
     model_config_body: Optional[Dict[str, Any]] = Body(
         None, embed=True, alias="model_config", description=MODEL_CONFIG_DESCRIPTION,
     ),
+    field_versions_body: Optional[ConfigVersionMap] = Body(None, embed=True, alias="field_versions"),
+    rule_versions_body: Optional[ConfigVersionMap] = Body(None, embed=True, alias="rule_versions"),
 ):
     """重试字段提取（支持 async/stream/sync）。"""
     return await retry_file(
-        file_id, "extracting", background_tasks, mode, callback_url, callback_mode, model_config_body, db, request
+        file_id, "extracting", background_tasks, mode, callback_url, callback_mode,
+        model_config_body, db, request, field_versions_body, rule_versions_body,
     )
 
 
@@ -1019,10 +1086,13 @@ async def retry_analyzing(
     model_config_body: Optional[Dict[str, Any]] = Body(
         None, embed=True, alias="model_config", description=MODEL_CONFIG_DESCRIPTION,
     ),
+    field_versions_body: Optional[ConfigVersionMap] = Body(None, embed=True, alias="field_versions"),
+    rule_versions_body: Optional[ConfigVersionMap] = Body(None, embed=True, alias="rule_versions"),
 ):
     """重试逻辑分析（支持 async/stream/sync）。"""
     return await retry_file(
-        file_id, "analyzing", background_tasks, mode, callback_url, callback_mode, model_config_body, db, request
+        file_id, "analyzing", background_tasks, mode, callback_url, callback_mode,
+        model_config_body, db, request, field_versions_body, rule_versions_body,
     )
 
 
@@ -1156,6 +1226,13 @@ async def get_file_content_by_page(file_id: str, db: AsyncSession = Depends(get_
 @router.get("/{file_id}/extraction", response_model=ResponseWrapper)
 async def get_extraction_results(file_id: str, db: AsyncSession = Depends(get_db)):
     """获取文件字段提取结果（含字段名称）。"""
+    file_record = (await db.execute(
+        select(FileModel).where(FileModel.file_id == file_id)
+    )).scalar_one_or_none()
+    selected_configs = {
+        item.get("field_id"): item
+        for item in ((file_record.config_snapshot or {}).get("fields", []) if file_record else [])
+    }
     stmt = (
         select(ExtractionResult, ExtractionField.field_name)
         .outerjoin(
@@ -1167,15 +1244,21 @@ async def get_extraction_results(file_id: str, db: AsyncSession = Depends(get_db
     )
     result = await db.execute(stmt)
     rows = result.all()
+    rows.sort(key=lambda pair: (
+        selected_configs.get(pair[0].field_id, {}).get("priority", 0) or 0,
+        pair[0].field_id,
+    ))
 
     items = []
     for r, field_name in rows:
         model_pages = read_model_pages(r)
+        selected_config = selected_configs.get(r.field_id, {})
         items.append(
             ExtractionResultItem(
                 file_id=r.file_id,
                 field_id=r.field_id,
-                field_name=field_name,
+                version=int(r.field_version or selected_config.get("version") or 1),
+                field_name=selected_config.get("field_name") or field_name,
                 extracted_value=r.extracted_value,
                 reason=r.reason,
                 pages=model_pages,
@@ -1189,6 +1272,13 @@ async def get_extraction_results(file_id: str, db: AsyncSession = Depends(get_db
 @router.get("/{file_id}/analysis", response_model=ResponseWrapper)
 async def get_analysis_results(file_id: str, db: AsyncSession = Depends(get_db)):
     """获取文件逻辑分析结果（含规则名称与类型）。"""
+    file_record = (await db.execute(
+        select(FileModel).where(FileModel.file_id == file_id)
+    )).scalar_one_or_none()
+    selected_configs = {
+        item.get("rule_id"): item
+        for item in ((file_record.config_snapshot or {}).get("rules", []) if file_record else [])
+    }
     stmt = (
         select(AnalysisResult, AnalysisRule.rule_name, AnalysisRule.rule_type)
         .outerjoin(
@@ -1199,22 +1289,50 @@ async def get_analysis_results(file_id: str, db: AsyncSession = Depends(get_db))
     )
     result = await db.execute(stmt)
     rows = result.all()
+    rule_ids = {row.rule_id for row, _name, _type in rows}
+    history_rows = (await db.execute(
+        select(
+            AnalysisRuleVersion.rule_id,
+            AnalysisRuleVersion.version,
+            AnalysisRuleVersion.config,
+        ).where(AnalysisRuleVersion.rule_id.in_(rule_ids))
+    )).all() if rule_ids else []
+    history_configs = {
+        (rule_id, version): config
+        for rule_id, version, config in history_rows
+    }
 
-    return ResponseWrapper(
-        data=[
-            AnalysisResultItem(
-                file_id=r.file_id,
-                rule_id=r.rule_id,
-                rule_name=rule_name,
-                rule_type=rule_type,
-                result_value=r.result_value,
-                input_values=r.input_values,
-                reason=r.reason,
-                source_refs=r.source_refs,
-            ).model_dump()
-            for r, rule_name, rule_type in rows
-        ]
-    )
+    items = []
+    for r, rule_name, rule_type in rows:
+        selected_config = selected_configs.get(r.rule_id)
+        display_config = _analysis_result_display_config(
+            r, selected_config, history_configs
+        )
+        items.append(AnalysisResultItem(
+            file_id=r.file_id,
+            rule_id=r.rule_id,
+            version=int(r.rule_version or (selected_config or {}).get("version") or 1),
+            rule_name=display_config.get("rule_name") or rule_name,
+            rule_type=display_config.get("rule_type") or rule_type,
+            result_value=r.result_value,
+            input_values=r.input_values,
+            reason=r.reason,
+            source_refs=r.source_refs,
+        ).model_dump())
+    return ResponseWrapper(data=items)
+
+
+def _analysis_result_display_config(
+    result: AnalysisResult,
+    selected_config: Dict[str, Any] | None,
+    history_configs: Dict[tuple[str, int], Dict[str, Any]],
+) -> Dict[str, Any]:
+    """优先使用与结果版本一致的文件快照，否则查对应版本配置。"""
+    selected_config = selected_config or {}
+    version = int(result.rule_version or selected_config.get("version") or 1)
+    if selected_config and int(selected_config.get("version") or 1) == version:
+        return selected_config
+    return history_configs.get((result.rule_id, version)) or selected_config
 
 
 @router.get("/{file_id}/detail", response_model=ResponseWrapper)
@@ -1235,6 +1353,7 @@ async def get_file_detail(file_id: str, db: AsyncSession = Depends(get_db)):
             progress=file_record.progress,
             type_id=file_record.type_id or "default",
             input_params=file_record.input_params or None,
+            config_versions=version_map_from_snapshot(file_record.config_snapshot),
             error=file_record.error,
             create_time=file_record.create_time,
             updated_at=file_record.updated_at,

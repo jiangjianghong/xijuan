@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime
+from types import SimpleNamespace
 from typing import Any, Dict, List
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from utils.model_config import with_model_config, model_config_stream
 from loguru import logger
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from model.database import get_db
@@ -20,7 +23,20 @@ from model.schemas import (
     ExtractionTestResponse,
     ResponseWrapper,
 )
-from model.tables import ExtractionField, ExtractionResult, File as FileModel, FileContent, FileTable
+from model.tables import (
+    ExtractionField,
+    ExtractionFieldVersion,
+    ExtractionResult,
+    File as FileModel,
+    FileContent,
+    FileTable,
+)
+from service.config_version_service import (
+    apply_config_to_row,
+    config_from_request,
+    config_from_row,
+    get_field_config,
+)
 from service.extraction_service import (
     JSON_OUTPUT_INSTRUCTION,
     collect_depend_fields,
@@ -107,6 +123,15 @@ async def list_fields(type_id: str = "", db: AsyncSession = Depends(get_db)):
         stmt = stmt.where(ExtractionField.type_id == type_id)
     result = await db.execute(stmt)
     fields = result.scalars().all()
+    field_ids = [field.field_id for field in fields]
+    version_rows = (await db.execute(
+        select(ExtractionFieldVersion.field_id, ExtractionFieldVersion.version)
+        .where(ExtractionFieldVersion.field_id.in_(field_ids))
+        .order_by(ExtractionFieldVersion.version)
+    )).all() if field_ids else []
+    versions_by_field: Dict[str, List[int]] = {}
+    for field_id, version in version_rows:
+        versions_by_field.setdefault(field_id, []).append(version)
 
     return ResponseWrapper(
         data=[
@@ -139,6 +164,10 @@ async def list_fields(type_id: str = "", db: AsyncSession = Depends(get_db)):
                 depend_fields=f.depend_fields,
                 created_at=f.created_at,
                 updated_at=f.updated_at,
+                version=max(1, int(f.latest_version or 1)),
+                available_versions=versions_by_field.get(
+                    f.field_id, [max(1, int(f.latest_version or 1))]
+                ),
             ).model_dump()
             for f in fields
         ]
@@ -148,20 +177,35 @@ async def list_fields(type_id: str = "", db: AsyncSession = Depends(get_db)):
 async def _referencing_advanced_fields(
     db: AsyncSession, type_id: str, field_id: str
 ) -> List[ExtractionField]:
-    """反查同类型下有哪些进阶字段引用了 field_id（读 depend_fields）。
+    """反查同类型下当前或历史配置中引用 field_id 的进阶字段。
 
     depend_fields 是 JSON 数组，跨库的 JSON 查询语法不统一，且单个类型下字段量很小，
-    因此拉回来在 Python 里过滤。
+    因此拉回来在 Python 里过滤。历史版本仍可被文件选用，不能因当前版本已解除引用
+    就允许删除其依赖字段。
     """
     rows = (
         await db.execute(
-            select(ExtractionField).where(
-                ExtractionField.type_id == type_id,
-                ExtractionField.is_advanced == 1,
-            )
+            select(ExtractionField).where(ExtractionField.type_id == type_id)
         )
     ).scalars().all()
-    return [f for f in rows if field_id in (f.depend_fields or [])]
+    referencing_ids = {
+        f.field_id
+        for f in rows
+        if f.is_advanced and field_id in (f.depend_fields or [])
+    }
+
+    version_rows = (await db.execute(
+        select(ExtractionFieldVersion.field_id, ExtractionFieldVersion.config).where(
+            ExtractionFieldVersion.type_id == type_id
+        )
+    )).all()
+    for advanced_id, config in version_rows:
+        if not isinstance(config, dict):
+            continue
+        if config.get("is_advanced") and field_id in (config.get("depend_fields") or []):
+            referencing_ids.add(advanced_id)
+
+    return [f for f in rows if f.field_id in referencing_ids]
 
 
 def _describe_fields(fields: List[ExtractionField]) -> str:
@@ -176,11 +220,13 @@ async def upsert_field(
 
     field_id 全局唯一；若已存在记录归属于其他 type_id，返回 409。
     """
-    stmt = select(ExtractionField).where(ExtractionField.field_id == field.field_id)
+    stmt = select(ExtractionField).where(ExtractionField.field_id == field.field_id).with_for_update()
     result = await db.execute(stmt)
     existing = result.scalar_one_or_none()
 
     target_type_id = field.type_id or "default"
+    if field.version is not None and existing is None:
+        raise HTTPException(404, f"指标 {field.field_id} 不存在，无法修改版本 V{field.version}")
 
     # 进阶字段：扫描实际配置算出依赖，并校验引用必须是同类型的普通字段
     computed_depend: List[str] = []
@@ -232,76 +278,145 @@ async def upsert_field(
                 "禁用了被引用的普通字段 {}，引用方: {}", field.field_id, _describe_fields(referrers)
             )
 
-    if existing:
-        if (existing.type_id or "default") != target_type_id:
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    f"field_id={field.field_id} 已被 type_id={existing.type_id} 占用，"
-                    "请换一个 field_id 或先删除原记录"
-                ),
-            )
-        # 更新
-        existing.type_id = target_type_id
-        existing.field_name = field.field_name
-        existing.source_type = field.source_type
-        existing.enabled = field.enabled
-        existing.priority = field.priority
-        existing.use_llm = field.use_llm
-        existing.empty_retry_enabled = field.empty_retry_enabled
-        existing.empty_retry_count = field.empty_retry_count
-        existing.table_name_pattern = field.table_name_pattern
-        existing.table_match_type = field.table_match_type
-        existing.table_match_keywords = field.table_match_keywords
-        existing.table_match_max_results = field.table_match_max_results
-        existing.table_system_prompt = field.table_system_prompt
-        existing.table_match_prompt = field.table_match_prompt
-        existing.table_extract_prompt = field.table_extract_prompt
-        existing.search_type = field.search_type
-        existing.search_config = field.search_config
-        existing.text_system_prompt = field.text_system_prompt
-        existing.text_extract_prompt = field.text_extract_prompt
-        existing.vl_method = field.vl_method
-        existing.vl_config = field.vl_config
-        existing.vl_system_prompt = field.vl_system_prompt
-        existing.vl_extract_prompt = field.vl_extract_prompt
-        existing.is_advanced = field.is_advanced
-        existing.depend_fields = computed_depend if field.is_advanced else None
-        await db.commit()
-        return ResponseWrapper(message="字段配置已更新" + warn_msg, data={"field_id": field.field_id})
-    else:
-        # 新增
-        new_field = ExtractionField(
-            field_id=field.field_id,
-            type_id=target_type_id,
-            field_name=field.field_name,
-            source_type=field.source_type,
-            enabled=field.enabled,
-            priority=field.priority,
-            use_llm=field.use_llm,
-            empty_retry_enabled=bool(getattr(field, "empty_retry_enabled", False)),
-            empty_retry_count=getattr(field, "empty_retry_count", None) or 2,
-            table_name_pattern=field.table_name_pattern,
-            table_match_type=field.table_match_type,
-            table_match_keywords=field.table_match_keywords,
-            table_match_max_results=field.table_match_max_results,
-            table_system_prompt=field.table_system_prompt,
-            table_match_prompt=field.table_match_prompt,
-            table_extract_prompt=field.table_extract_prompt,
-            search_type=field.search_type,
-            search_config=field.search_config,
-            text_system_prompt=field.text_system_prompt,
-            text_extract_prompt=field.text_extract_prompt,
-            vl_method=field.vl_method,
-            vl_config=field.vl_config,
-            vl_system_prompt=field.vl_system_prompt,
-            vl_extract_prompt=field.vl_extract_prompt,
-            is_advanced=field.is_advanced,
-            depend_fields=computed_depend if field.is_advanced else None,
+    if existing and (existing.type_id or "default") != target_type_id:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"field_id={field.field_id} 已被 type_id={existing.type_id} 占用，"
+                "请换一个 field_id 或先删除原记录"
+            ),
         )
-        db.add(new_field)
+
+    config = config_from_request(field, depend_fields=computed_depend)
+    created = existing is None or field.version is None
+    if existing is None:
+        version = 1
+        existing = ExtractionField(
+            field_id=field.field_id, type_id=target_type_id, latest_version=version
+        )
+        apply_config_to_row(existing, config, ExtractionFieldCreate)
+        db.add(existing)
+        db.add(ExtractionFieldVersion(
+            field_id=field.field_id,
+            version=version,
+            type_id=target_type_id,
+            config=config,
+        ))
+    else:
+        latest = max(1, int(existing.latest_version or 1))
+        version = field.version if field.version is not None else latest + 1
+        version_row = (await db.execute(
+            select(ExtractionFieldVersion).where(
+                ExtractionFieldVersion.field_id == field.field_id,
+                ExtractionFieldVersion.version == version,
+            ).with_for_update()
+        )).scalar_one_or_none()
+        if field.version is not None and version_row is None and version != latest:
+            raise HTTPException(404, f"指标 {field.field_id} 的版本 V{version} 不存在")
+        if version_row is None and version > latest:
+            latest_row = (await db.execute(
+                select(ExtractionFieldVersion).where(
+                    ExtractionFieldVersion.field_id == field.field_id,
+                    ExtractionFieldVersion.version == latest,
+                )
+            )).scalar_one_or_none()
+            if latest_row is None:
+                db.add(ExtractionFieldVersion(
+                    field_id=field.field_id,
+                    version=latest,
+                    type_id=target_type_id,
+                    config=config_from_row(existing, ExtractionFieldCreate, latest),
+                ))
+        if version_row is None:
+            version_row = ExtractionFieldVersion(
+                field_id=field.field_id,
+                version=version,
+                type_id=target_type_id,
+                config=config,
+            )
+            db.add(version_row)
+        else:
+            version_row.config = config
+            version_row.type_id = target_type_id
+        if version == latest or field.version is None:
+            apply_config_to_row(existing, config, ExtractionFieldCreate)
+            existing.latest_version = version
+        existing.updated_at = datetime.now()
+
+    try:
         await db.commit()
-        return ResponseWrapper(message="字段配置已创建", data={"field_id": field.field_id})
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(409, f"指标 {field.field_id} 版本冲突，请重新提交") from exc
+
+    action = "新增" if created else "修改"
+    message = f"指标 {field.field_name}{action}版本 V{version} 成功{warn_msg}"
+    return ResponseWrapper(
+        message=message,
+        data={
+            "field_id": field.field_id,
+            "version": version,
+            "latest_version": existing.latest_version or version,
+        },
+    )
+
+
+@router.get("/fields/{field_id}/versions", response_model=ResponseWrapper)
+async def list_field_versions(field_id: str, db: AsyncSession = Depends(get_db)):
+    parent = (await db.execute(
+        select(ExtractionField).where(ExtractionField.field_id == field_id)
+    )).scalar_one_or_none()
+    if parent is None:
+        raise HTTPException(404, "字段配置不存在")
+    rows = (await db.execute(
+        select(ExtractionFieldVersion)
+        .where(ExtractionFieldVersion.field_id == field_id)
+        .order_by(ExtractionFieldVersion.version.desc())
+    )).scalars().all()
+    versions = [
+        {
+            "version": row.version,
+            "config": row.config,
+            "created_at": row.created_at,
+            "updated_at": row.updated_at,
+        }
+        for row in rows
+    ]
+    if not versions:
+        current = max(1, int(parent.latest_version or 1))
+        versions = [{
+            "version": current,
+            "config": config_from_row(parent, ExtractionFieldCreate, current),
+            "created_at": parent.created_at,
+            "updated_at": parent.updated_at,
+        }]
+    return ResponseWrapper(data={
+        "field_id": field_id,
+        "latest_version": max(1, int(parent.latest_version or 1)),
+        "versions": versions,
+    })
+
+
+@router.get("/fields/{field_id}/versions/{version}", response_model=ResponseWrapper)
+async def get_field_version(field_id: str, version: int, db: AsyncSession = Depends(get_db)):
+    row = (await db.execute(
+        select(ExtractionFieldVersion).where(
+            ExtractionFieldVersion.field_id == field_id,
+            ExtractionFieldVersion.version == version,
+        )
+    )).scalar_one_or_none()
+    if row is not None:
+        return ResponseWrapper(data={"field_id": field_id, "version": version, "config": row.config})
+    parent = (await db.execute(
+        select(ExtractionField).where(ExtractionField.field_id == field_id)
+    )).scalar_one_or_none()
+    if parent is None or version != max(1, int(parent.latest_version or 1)):
+        raise HTTPException(404, f"指标 {field_id} 的版本 V{version} 不存在")
+    return ResponseWrapper(data={
+        "field_id": field_id,
+        "version": version,
+        "config": config_from_row(parent, ExtractionFieldCreate, version),
+    })
 
 
 @router.delete("/fields/{field_id}", response_model=ResponseWrapper)
@@ -336,6 +451,9 @@ async def delete_field(
             "强制删除被引用的字段 {}，引用方将解析为空: {}", field_id, _describe_fields(referrers)
         )
 
+    await db.execute(
+        delete(ExtractionFieldVersion).where(ExtractionFieldVersion.field_id == field_id)
+    )
     await db.delete(existing)
     await db.commit()
     return ResponseWrapper(message="字段配置已删除")
@@ -390,6 +508,30 @@ def _build_temp_field(config: Dict[str, Any]) -> ExtractionField:
     )
 
 
+async def _load_debug_field(req: ExtractionTestRequest, db: AsyncSession):
+    if req.field_id:
+        file_row = (await db.execute(
+            select(FileModel).where(FileModel.file_id == req.file_id)
+        )).scalar_one_or_none()
+        if file_row is None:
+            raise HTTPException(404, f"文件不存在: {req.file_id}")
+        try:
+            config = await get_field_config(
+                db,
+                req.field_id,
+                req.version,
+                type_id=file_row.type_id or "default",
+            )
+        except ValueError as exc:
+            raise HTTPException(404, detail=str(exc)) from exc
+        return SimpleNamespace(**config)
+    if req.config:
+        if req.version is not None:
+            raise HTTPException(400, "临时 config 不能指定已保存的 version")
+        return _build_temp_field(req.config)
+    raise HTTPException(status_code=400, detail="必须提供 field_id 或 config")
+
+
 async def resolve_debug_params(
     file_id: str, raw_params: Any, db: AsyncSession
 ) -> Dict[str, str]:
@@ -436,21 +578,7 @@ async def test_extraction(
     reason = ""
     hybrid_debug_events = None
 
-    # 构建临时 ExtractionField 对象
-    if req.field_id:
-        # 模式 1: 从数据库加载配置
-        stmt = select(ExtractionField).where(ExtractionField.field_id == req.field_id)
-        result = await db.execute(stmt)
-        field = result.scalar_one_or_none()
-
-        if not field:
-            raise HTTPException(status_code=404, detail="字段配置不存在")
-    elif req.config:
-        # 模式 2: 使用临时配置
-        config = req.config
-        field = _build_temp_field(config)
-    else:
-        raise HTTPException(status_code=400, detail="必须提供 field_id 或 config")
+    field = await _load_debug_field(req, db)
 
     # 参数渲染先于字段引用渲染，与 _extract_field_result 的顺序一致
     from service.type_params import render_field_params
@@ -560,6 +688,7 @@ async def test_extraction(
 
     return ResponseWrapper(
         data=ExtractionTestResponse(
+            version=int(getattr(field, "version", 1) or 1),
             search_results=search_results,
             llm_input=llm_input,
             llm_output=llm_output,
@@ -586,28 +715,18 @@ async def test_extraction_stream(
     """字段提取调试流式接口，分步返回检索结果、提示词、LLM 响应和提取结果。"""
     file_id = req.file_id
 
-    # 构建临时 ExtractionField 对象（复用 /test 端点的逻辑）
-    if req.field_id:
-        stmt = select(ExtractionField).where(ExtractionField.field_id == req.field_id)
-        result = await db.execute(stmt)
-        field = result.scalar_one_or_none()
-        if not field:
-            raise HTTPException(status_code=404, detail="字段配置不存在")
-    elif req.config:
-        config = req.config
-        field = _build_temp_field(config)
-    else:
-        raise HTTPException(status_code=400, detail="必须提供 field_id 或 config")
+    field = await _load_debug_field(req, db)
 
     # 参数渲染先于字段引用渲染（进阶字段的引用解析在 stream 生成器内部做）
     from service.type_params import render_field_params
 
     debug_params = await resolve_debug_params(file_id, req.params, db)
     field, _ = render_field_params(field, debug_params)
+    version = int(getattr(field, "version", 1) or 1)
 
     async def event_generator():
         async for item in model_config_stream(test_field_extraction_stream(file_id, field, db), req.model_overrides):
-            yield _sse_event(item["event"], item["data"])
+            yield _sse_event(item["event"], {**item["data"], "version": version})
 
     return StreamingResponse(
         event_generator(),

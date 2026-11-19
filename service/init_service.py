@@ -43,6 +43,84 @@ async def ensure_database_exists() -> None:
     await temp_engine.dispose()
 
 
+async def _ensure_config_identity_unique_index(
+    conn,
+    *,
+    table_name: str,
+    column_name: str,
+    index_name: str,
+) -> None:
+    """为旧配置表补齐单列唯一索引，供版本表外键引用。"""
+    table_exists = await conn.execute(
+        text(
+            "SELECT COUNT(*) FROM information_schema.TABLES "
+            "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :table_name"
+        ),
+        {"table_name": table_name},
+    )
+    if not table_exists.scalar():
+        return
+
+    column_exists = await conn.execute(
+        text(
+            "SELECT COUNT(*) FROM information_schema.COLUMNS "
+            "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :table_name "
+            "AND COLUMN_NAME = :column_name"
+        ),
+        {"table_name": table_name, "column_name": column_name},
+    )
+    if not column_exists.scalar():
+        raise RuntimeError(
+            f"旧表 {table_name} 缺少必要列 {column_name}，无法创建配置版本外键"
+        )
+
+    index_result = await conn.execute(
+        text(
+            "SELECT INDEX_NAME, NON_UNIQUE, SEQ_IN_INDEX, COLUMN_NAME "
+            "FROM information_schema.STATISTICS "
+            "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :table_name "
+            "ORDER BY INDEX_NAME, SEQ_IN_INDEX"
+        ),
+        {"table_name": table_name},
+    )
+    indexes: dict[str, dict[str, object]] = {}
+    for row in index_result.fetchall():
+        name, non_unique, sequence, indexed_column = row
+        index = indexes.setdefault(
+            name, {"non_unique": non_unique, "columns": []}
+        )
+        index["columns"].append((sequence, indexed_column))
+    if any(
+        index["non_unique"] == 0
+        and [name for _, name in sorted(index["columns"])] == [column_name]
+        for index in indexes.values()
+    ):
+        return
+
+    duplicate_result = await conn.execute(
+        text(
+            f"SELECT `{column_name}`, COUNT(*) AS duplicate_count "
+            f"FROM `{table_name}` GROUP BY `{column_name}` "
+            "HAVING COUNT(*) > 1 LIMIT 5"
+        )
+    )
+    duplicates = duplicate_result.fetchall()
+    if duplicates:
+        samples = ", ".join(str(row[0]) for row in duplicates)
+        raise RuntimeError(
+            f"旧表 {table_name}.{column_name} 存在重复值（例如：{samples}），"
+            "为避免错误关联配置版本，已停止初始化；请先人工处理重复 ID 后重试"
+        )
+
+    await conn.execute(
+        text(
+            f"CREATE UNIQUE INDEX `{index_name}` "
+            f"ON `{table_name}` (`{column_name}`)"
+        )
+    )
+    logger.info("已为旧表 {}.{} 添加唯一索引 {}", table_name, column_name, index_name)
+
+
 async def init_database() -> None:
     """检查并创建所有数据库表。"""
     # 先确保数据库存在
@@ -51,6 +129,19 @@ async def init_database() -> None:
     logger.info("正在检查并创建数据库表...")
     engine = get_engine()
     async with engine.begin() as conn:
+        # 旧库的配置表曾使用 (project_id, config_id) 复合主键；版本表按稳定
+        # 配置 ID 建立外键前，必须先确保该 ID 全局唯一且有单列唯一索引。
+        for table_name, column_name, index_name in (
+            ("extraction_field", "field_id", "uq_extraction_field_field_id"),
+            ("analysis_rule", "rule_id", "uq_analysis_rule_rule_id"),
+        ):
+            await _ensure_config_identity_unique_index(
+                conn,
+                table_name=table_name,
+                column_name=column_name,
+                index_name=index_name,
+            )
+
         await conn.run_sync(Base.metadata.create_all)
 
         # 自动补充新列（仅当列不存在时添加）
@@ -77,11 +168,16 @@ async def init_database() -> None:
             ("files", "start_analyzing_time", "DATETIME NULL"),
             ("analysis_rule", "is_formatted", "TINYINT NOT NULL DEFAULT 0"),
             ("analysis_rule", "output_schema", "JSON NULL"),
+            ("extraction_field", "latest_version", "INT NOT NULL DEFAULT 1"),
+            ("analysis_rule", "latest_version", "INT NOT NULL DEFAULT 1"),
             ("extraction_field", "is_advanced", "TINYINT NOT NULL DEFAULT 0"),
             ("extraction_field", "depend_fields", "JSON NULL"),
             ("extraction_result", "model_pages", "JSON NULL"),
             ("extraction_field", "table_match_prompt", "TEXT NULL"),
             ("files", "input_params", "JSON NULL"),
+            ("files", "config_snapshot", "JSON NULL"),
+            ("extraction_result", "field_version", "INT NULL"),
+            ("analysis_result", "rule_version", "INT NULL"),
         ]
         for table_name, column_name, column_type in migrations:
             result = await conn.execute(
@@ -215,6 +311,12 @@ async def init_database() -> None:
                 "VALUES ('default', '默认类型', '系统默认文档类型，不可删除', 1, 1, 1)"
             )
         )
+
+    from service.config_version_service import backfill_config_versions
+
+    session_factory = get_session_factory()
+    async with session_factory() as session:
+        await backfill_config_versions(session)
 
     logger.info("数据库表检查完成")
 

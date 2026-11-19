@@ -9,6 +9,10 @@ const RuleConfig = {
         rules: [],
         editingField: null,
         editingRule: null,
+        editingLatestField: null,
+        editingLatestRule: null,
+        fieldVersionTarget: 'new',
+        ruleVersionTarget: 'new',
         modalType: null, // 'field' | 'rule'
         loaded: { fields: false, rules: false },
         debugMode: false,
@@ -216,10 +220,11 @@ const RuleConfig = {
             const dependCell = (f.depend_fields && f.depend_fields.length)
                 ? `<div class="form-hint">引用: ${Utils.escapeHtml(f.depend_fields.map(d => nameById[d] || d).join('、'))}</div>`
                 : '';
+            const versionSummary = `<span class="config-version-summary" title="${(f.available_versions || []).length} 个配置版本">V${f.version || 1}${(f.available_versions || []).length > 1 ? ` · ${(f.available_versions || []).length} 版` : ''}</span>`;
             return `
                 <tr class="${f.enabled ? '' : 'row-disabled'}">
                     <td>${Utils.escapeHtml(f.field_id)}</td>
-                    <td>${Utils.escapeHtml(f.field_name)}${dependCell}</td>
+                    <td>${Utils.escapeHtml(f.field_name)} ${versionSummary}${dependCell}</td>
                     <td>${sourceTypeCell}</td>
                     <td>${f.priority}</td>
                     <td>
@@ -271,10 +276,11 @@ const RuleConfig = {
         const ruleTypeText = { judge: '判断', calc: '计算', custom: '自定义' };
         let html = '';
         rules.forEach(r => {
+            const versionSummary = `<span class="config-version-summary" title="${(r.available_versions || []).length} 个配置版本">V${r.version || 1}${(r.available_versions || []).length > 1 ? ` · ${(r.available_versions || []).length} 版` : ''}</span>`;
             html += `
                 <tr class="${r.enabled ? '' : 'row-disabled'}">
                     <td>${Utils.escapeHtml(r.rule_id)}</td>
-                    <td>${Utils.escapeHtml(r.rule_name)}</td>
+                    <td>${Utils.escapeHtml(r.rule_name)} ${versionSummary}</td>
                     <td>${ruleTypeText[r.rule_type] || r.rule_type}</td>
                     <td>${r.priority}</td>
                     <td>
@@ -448,6 +454,10 @@ const RuleConfig = {
         if (this.els.debugBtn) this.els.debugBtn.style.display = 'none';
         this.state.editingField = null;
         this.state.editingRule = null;
+        this.state.editingLatestField = null;
+        this.state.editingLatestRule = null;
+        this.state.fieldVersionTarget = 'new';
+        this.state.ruleVersionTarget = 'new';
         this.state.modalType = null;
         this.hideStaleBanner();
         // 表单开着期间探到的他人改动，关表单后补做刷新
@@ -856,9 +866,14 @@ const RuleConfig = {
         dropdown._closeHandler = closeHandler;
     },
 
-    async openFieldForm(field, forceAdvanced) {
+    async openFieldForm(field, forceAdvanced, options = {}) {
         this.state.modalType = 'field';
+        if (!options.preserveLatest) {
+            this.state.editingLatestField = field || null;
+            this.state.fieldVersionTarget = 'new';
+        }
         this.state.editingField = field || null;
+        if (options.targetVersion !== undefined) this.state.fieldVersionTarget = options.targetVersion;
         this.state.formIsAdvanced = field ? !!field.is_advanced : !!forceAdvanced;
         // 每次打开表单都建立独立草稿空间，避免上一个字段的切换状态串入当前字段。
         this._fieldSearchDrafts = {};
@@ -893,6 +908,60 @@ const RuleConfig = {
         }
     },
 
+    buildVersionTargetControl(kind, latestConfig, targetVersion) {
+        const latest = Math.max(1, Number(latestConfig.version) || 1);
+        const versions = [...new Set([
+            ...(latestConfig.available_versions || []).map(Number),
+            latest,
+        ])].filter(version => Number.isInteger(version) && version > 0).sort((a, b) => b - a);
+        const controlId = kind === 'field' ? 'fm-field-version-target' : 'fm-rule-version-target';
+        const options = [
+            `<option value="new" ${targetVersion === 'new' ? 'selected' : ''}>新增版本 V${latest + 1}</option>`,
+            ...versions.map(version =>
+                `<option value="${version}" ${String(targetVersion) === String(version) ? 'selected' : ''}>覆盖版本 V${version}${version === latest ? '（当前最新）' : ''}</option>`
+            ),
+        ].join('');
+        return `
+            <div class="form-group config-version-target">
+                <label class="form-label" for="${controlId}">保存版本</label>
+                <select class="form-select" id="${controlId}"
+                        onchange="RuleConfig.onVersionTargetChange('${kind}', this.value)">
+                    ${options}
+                </select>
+                <div class="form-hint">新增版本会保留旧版本；覆盖历史版本不会保留本次覆盖前的内容。</div>
+            </div>
+        `;
+    },
+
+    async onVersionTargetChange(kind, target) {
+        const isField = kind === 'field';
+        const latest = isField ? this.state.editingLatestField : this.state.editingLatestRule;
+        if (!latest) return;
+
+        let config = latest;
+        if (target !== 'new') {
+            const version = Number(target);
+            if (!Number.isInteger(version) || version < 1) return;
+            try {
+                const result = isField
+                    ? await API.getExtractionFieldVersion(latest.field_id, version)
+                    : await API.getAnalysisRuleVersion(latest.rule_id, version);
+                config = result.config;
+            } catch (error) {
+                Toast.error(`加载历史版本失败: ${error.message}`);
+                target = 'new';
+            }
+        }
+
+        if (isField) {
+            this.state.fieldVersionTarget = target;
+            await this.openFieldForm(config, undefined, { preserveLatest: true, targetVersion: target });
+        } else {
+            this.state.ruleVersionTarget = target;
+            await this.openRuleForm(config, { preserveLatest: true, targetVersion: target });
+        }
+    },
+
     // 进阶表单里「引用字段」按钮的 HTML（普通表单返回空串）
     fieldRefBtnHtml(mode, targetId) {
         if (!this.state.formIsAdvanced) return '';
@@ -919,8 +988,13 @@ const RuleConfig = {
                 进阶字段：在全部普通字段抽取完成后执行，可用 K 按钮引用普通字段的提取结果（仅能引用普通字段）
             </div>
         ` : '';
+        const versionControl = isEdit
+            && this.state.editingLatestField
+            && field.field_id === this.state.editingLatestField.field_id
+            ? this.buildVersionTargetControl('field', this.state.editingLatestField, this.state.fieldVersionTarget)
+            : '';
 
-        return advancedBanner + `
+        return advancedBanner + versionControl + `
             <div class="form-row">
                 <div class="form-group">
                     <label class="form-label">字段 ID</label>
@@ -2079,9 +2153,14 @@ const RuleConfig = {
     // 规则表单
     // ─────────────────────────────────────────────────────────
 
-    async openRuleForm(rule) {
+    async openRuleForm(rule, options = {}) {
         this.state.modalType = 'rule';
+        if (!options.preserveLatest) {
+            this.state.editingLatestRule = rule || null;
+            this.state.ruleVersionTarget = 'new';
+        }
         this.state.editingRule = rule || null;
+        if (options.targetVersion !== undefined) this.state.ruleVersionTarget = options.targetVersion;
         const isEdit = !!rule;
 
         // 依赖字段下拉需要字段列表，未加载时先拉取
@@ -2111,8 +2190,13 @@ const RuleConfig = {
         (rule.depend_fields || []).forEach(fid => {
             dependTagsHtml += this.buildDependFieldTag(fid, fieldNameMap[fid]);
         });
+        const versionControl = isEdit
+            && this.state.editingLatestRule
+            && rule.rule_id === this.state.editingLatestRule.rule_id
+            ? this.buildVersionTargetControl('rule', this.state.editingLatestRule, this.state.ruleVersionTarget)
+            : '';
 
-        return `
+        return versionControl + `
             <div class="form-row">
                 <div class="form-group">
                     <label class="form-label">规则 ID</label>
@@ -2737,10 +2821,13 @@ const RuleConfig = {
         if (this.state.modalType === 'field') {
             const data = this.collectFieldFormData();
             if (!this.validateFieldForm(data)) return;
+            if (this.state.editingField && this.state.fieldVersionTarget !== 'new') {
+                data.version = Number(this.state.fieldVersionTarget);
+            }
 
             try {
-                await API.saveExtractionField(data);
-                Toast.success(this.state.editingField ? '字段配置已更新' : '字段配置已创建');
+                const result = await API.saveExtractionField(data);
+                Toast.success(result.message || (this.state.editingField ? '字段配置已更新' : '字段配置已创建'));
                 this.closeModal();
                 await this.loadFields();
             } catch (error) {
@@ -2749,10 +2836,13 @@ const RuleConfig = {
         } else if (this.state.modalType === 'rule') {
             const data = this.collectRuleFormData();
             if (!this.validateRuleForm(data)) return;
+            if (this.state.editingRule && this.state.ruleVersionTarget !== 'new') {
+                data.version = Number(this.state.ruleVersionTarget);
+            }
 
             try {
-                await API.saveAnalysisRule(data);
-                Toast.success(this.state.editingRule ? '规则配置已更新' : '规则配置已创建');
+                const result = await API.saveAnalysisRule(data);
+                Toast.success(result.message || (this.state.editingRule ? '规则配置已更新' : '规则配置已创建'));
                 this.closeModal();
                 await this.loadRules();
             } catch (error) {
@@ -2770,9 +2860,11 @@ const RuleConfig = {
         if (!field) return;
 
         const data = Object.assign({}, field, { enabled: enabled ? 1 : 0 });
+        delete data.version;
+        delete data.available_versions;
         try {
-            await API.saveExtractionField(data);
-            Toast.success(enabled ? '字段已启用' : '字段已禁用');
+            const result = await API.saveExtractionField(data);
+            Toast.success(result.message || (enabled ? '字段已启用' : '字段已禁用'));
             await this.loadFields();
         } catch (error) {
             Toast.error('操作失败: ' + error.message);
@@ -2785,9 +2877,11 @@ const RuleConfig = {
         if (!rule) return;
 
         const data = Object.assign({}, rule, { enabled: enabled ? 1 : 0 });
+        delete data.version;
+        delete data.available_versions;
         try {
-            await API.saveAnalysisRule(data);
-            Toast.success(enabled ? '规则已启用' : '规则已禁用');
+            const result = await API.saveAnalysisRule(data);
+            Toast.success(result.message || (enabled ? '规则已启用' : '规则已禁用'));
             await this.loadRules();
         } catch (error) {
             Toast.error('操作失败: ' + error.message);

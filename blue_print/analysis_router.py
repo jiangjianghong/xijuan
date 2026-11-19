@@ -13,7 +13,8 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from utils.model_config import with_model_config
 from loguru import logger
-from sqlalchemy import select
+from sqlalchemy import delete, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from model.database import get_db, get_session_factory
@@ -28,7 +29,14 @@ from model.schemas import (
     AnalysisTestResponse,
     ResponseWrapper,
 )
-from model.tables import AnalysisRule
+from model.tables import AnalysisRule, AnalysisRuleVersion, File
+from service.config_version_service import (
+    apply_config_to_row,
+    config_from_request,
+    config_from_row,
+    get_rule_config,
+    resolve_rule_configs_by_types,
+)
 from service.analysis_service import test_rule_analysis_stream
 from service.analysis_run_service import run_analysis_batch
 from service import analysis_task_store
@@ -50,6 +58,15 @@ async def list_rules(type_id: str = "", db: AsyncSession = Depends(get_db)):
         stmt = stmt.where(AnalysisRule.type_id == type_id)
     result = await db.execute(stmt)
     rules = result.scalars().all()
+    rule_ids = [rule.rule_id for rule in rules]
+    version_rows = (await db.execute(
+        select(AnalysisRuleVersion.rule_id, AnalysisRuleVersion.version)
+        .where(AnalysisRuleVersion.rule_id.in_(rule_ids))
+        .order_by(AnalysisRuleVersion.version)
+    )).all() if rule_ids else []
+    versions_by_rule: Dict[str, list[int]] = {}
+    for rule_id, version in version_rows:
+        versions_by_rule.setdefault(rule_id, []).append(version)
 
     return ResponseWrapper(
         data=[
@@ -68,6 +85,10 @@ async def list_rules(type_id: str = "", db: AsyncSession = Depends(get_db)):
                 priority=r.priority,
                 created_at=r.created_at,
                 updated_at=r.updated_at,
+                version=max(1, int(r.latest_version or 1)),
+                available_versions=versions_by_rule.get(
+                    r.rule_id, [max(1, int(r.latest_version or 1))]
+                ),
             ).model_dump()
             for r in rules
         ]
@@ -82,54 +103,126 @@ async def upsert_rule(
 
     rule_id 全局唯一；若已存在记录归属于其他 type_id，返回 409。
     """
-    stmt = select(AnalysisRule).where(AnalysisRule.rule_id == rule.rule_id)
+    stmt = select(AnalysisRule).where(AnalysisRule.rule_id == rule.rule_id).with_for_update()
     result = await db.execute(stmt)
     existing = result.scalar_one_or_none()
 
     target_type_id = rule.type_id or "default"
 
-    if existing:
-        if (existing.type_id or "default") != target_type_id:
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    f"rule_id={rule.rule_id} 已被 type_id={existing.type_id} 占用，"
-                    "请换一个 rule_id 或先删除原记录"
-                ),
-            )
-        # 更新
-        existing.type_id = target_type_id
-        existing.rule_name = rule.rule_name
-        existing.rule_type = rule.rule_type
-        existing.expression = rule.expression
-        existing.system_prompt = rule.system_prompt
-        existing.depend_fields = rule.depend_fields
-        existing.web_search = rule.web_search
-        existing.is_formatted = rule.is_formatted
-        existing.output_schema = rule.output_schema
-        existing.enabled = rule.enabled
-        existing.priority = rule.priority
-        await db.commit()
-        return ResponseWrapper(message="规则配置已更新", data={"rule_id": rule.rule_id})
-    else:
-        # 新增
-        new_rule = AnalysisRule(
-            rule_id=rule.rule_id,
-            type_id=target_type_id,
-            rule_name=rule.rule_name,
-            rule_type=rule.rule_type,
-            expression=rule.expression,
-            system_prompt=rule.system_prompt,
-            depend_fields=rule.depend_fields,
-            web_search=rule.web_search,
-            is_formatted=rule.is_formatted,
-            output_schema=rule.output_schema,
-            enabled=rule.enabled,
-            priority=rule.priority,
+    if rule.version is not None and existing is None:
+        raise HTTPException(404, f"规则 {rule.rule_id} 不存在，无法修改版本 V{rule.version}")
+
+    if existing and (existing.type_id or "default") != target_type_id:
+        raise HTTPException(
+            409,
+            f"rule_id={rule.rule_id} 已被 type_id={existing.type_id} 占用，请换一个 rule_id 或先删除原记录",
         )
-        db.add(new_rule)
+
+    config = config_from_request(rule)
+    created = existing is None or rule.version is None
+    if existing is None:
+        version = 1
+        existing = AnalysisRule(rule_id=rule.rule_id, type_id=target_type_id, latest_version=version)
+        apply_config_to_row(existing, config, AnalysisRuleCreate)
+        db.add(existing)
+        db.add(AnalysisRuleVersion(
+            rule_id=rule.rule_id, version=version, type_id=target_type_id, config=config
+        ))
+    else:
+        latest = max(1, int(existing.latest_version or 1))
+        version = rule.version if rule.version is not None else latest + 1
+        version_row = (await db.execute(
+            select(AnalysisRuleVersion).where(
+                AnalysisRuleVersion.rule_id == rule.rule_id,
+                AnalysisRuleVersion.version == version,
+            ).with_for_update()
+        )).scalar_one_or_none()
+        if rule.version is not None and version_row is None and version != latest:
+            raise HTTPException(404, f"规则 {rule.rule_id} 的版本 V{version} 不存在")
+        if version_row is None and version > latest:
+            latest_row = (await db.execute(
+                select(AnalysisRuleVersion).where(
+                    AnalysisRuleVersion.rule_id == rule.rule_id,
+                    AnalysisRuleVersion.version == latest,
+                )
+            )).scalar_one_or_none()
+            if latest_row is None:
+                db.add(AnalysisRuleVersion(
+                    rule_id=rule.rule_id,
+                    version=latest,
+                    type_id=target_type_id,
+                    config=config_from_row(existing, AnalysisRuleCreate, latest),
+                ))
+        if version_row is None:
+            db.add(AnalysisRuleVersion(
+                rule_id=rule.rule_id, version=version, type_id=target_type_id, config=config
+            ))
+        else:
+            version_row.type_id = target_type_id
+            version_row.config = config
+        if version == latest or rule.version is None:
+            apply_config_to_row(existing, config, AnalysisRuleCreate)
+            existing.latest_version = version
+        existing.updated_at = datetime.now()
+
+    try:
         await db.commit()
-        return ResponseWrapper(message="规则配置已创建", data={"rule_id": rule.rule_id})
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(409, f"规则 {rule.rule_id} 版本冲突，请重新提交") from exc
+
+    action = "新增" if created else "修改"
+    return ResponseWrapper(
+        message=f"规则 {rule.rule_name}{action}版本 V{version} 成功",
+        data={"rule_id": rule.rule_id, "version": version, "latest_version": existing.latest_version or version},
+    )
+
+
+@router.get("/rules/{rule_id}/versions", response_model=ResponseWrapper)
+async def list_rule_versions(rule_id: str, db: AsyncSession = Depends(get_db)):
+    parent = (await db.execute(
+        select(AnalysisRule).where(AnalysisRule.rule_id == rule_id)
+    )).scalar_one_or_none()
+    if parent is None:
+        raise HTTPException(404, "规则配置不存在")
+    rows = (await db.execute(
+        select(AnalysisRuleVersion)
+        .where(AnalysisRuleVersion.rule_id == rule_id)
+        .order_by(AnalysisRuleVersion.version.desc())
+    )).scalars().all()
+    versions = [
+        {"version": row.version, "config": row.config, "created_at": row.created_at, "updated_at": row.updated_at}
+        for row in rows
+    ]
+    if not versions:
+        current = max(1, int(parent.latest_version or 1))
+        versions = [{"version": current, "config": config_from_row(parent, AnalysisRuleCreate, current),
+                     "created_at": parent.created_at, "updated_at": parent.updated_at}]
+    return ResponseWrapper(data={
+        "rule_id": rule_id,
+        "latest_version": max(1, int(parent.latest_version or 1)),
+        "versions": versions,
+    })
+
+
+@router.get("/rules/{rule_id}/versions/{version}", response_model=ResponseWrapper)
+async def get_rule_version(rule_id: str, version: int, db: AsyncSession = Depends(get_db)):
+    row = (await db.execute(
+        select(AnalysisRuleVersion).where(
+            AnalysisRuleVersion.rule_id == rule_id,
+            AnalysisRuleVersion.version == version,
+        )
+    )).scalar_one_or_none()
+    if row is not None:
+        return ResponseWrapper(data={"rule_id": rule_id, "version": version, "config": row.config})
+    parent = (await db.execute(select(AnalysisRule).where(AnalysisRule.rule_id == rule_id))).scalar_one_or_none()
+    if parent is None or version != max(1, int(parent.latest_version or 1)):
+        raise HTTPException(404, f"规则 {rule_id} 的版本 V{version} 不存在")
+    return ResponseWrapper(data={
+        "rule_id": rule_id,
+        "version": version,
+        "config": config_from_row(parent, AnalysisRuleCreate, version),
+    })
 
 
 @router.delete("/rules/{rule_id}", response_model=ResponseWrapper)
@@ -142,6 +235,9 @@ async def delete_rule(rule_id: str, db: AsyncSession = Depends(get_db)):
     if not existing:
         raise HTTPException(status_code=404, detail="规则配置不存在")
 
+    await db.execute(
+        delete(AnalysisRuleVersion).where(AnalysisRuleVersion.rule_id == rule_id)
+    )
     await db.delete(existing)
     await db.commit()
     return ResponseWrapper(message="规则配置已删除")
@@ -155,6 +251,32 @@ async def check_rule(rule_id: str, db: AsyncSession = Depends(get_db)):
     existing = result.scalar_one_or_none()
 
     return ResponseWrapper(data={"exists": existing is not None})
+
+
+async def _load_debug_rule(req: AnalysisTestRequest, db: AsyncSession):
+    if req.rule_id:
+        file_row = (await db.execute(
+            select(File).where(File.file_id == req.file_id)
+        )).scalar_one_or_none()
+        if file_row is None:
+            raise HTTPException(404, f"文件不存在: {req.file_id}")
+        try:
+            config = await get_rule_config(
+                db,
+                req.rule_id,
+                req.version,
+                type_id=file_row.type_id or "default",
+            )
+        except ValueError as exc:
+            raise HTTPException(404, detail=str(exc)) from exc
+        return SimpleNamespace(**config)
+    if req.config:
+        if req.version is not None:
+            raise HTTPException(400, "临时 config 不能指定已保存的 version")
+        config = dict(req.config)
+        version = config.pop("version", 1)
+        return SimpleNamespace(**config, version=version)
+    raise HTTPException(status_code=400, detail="必须提供 rule_id 或 config")
 
 
 @router.post("/test", response_model=ResponseWrapper)
@@ -173,34 +295,14 @@ async def test_analysis(
     result_value = ""
     reason = ""
 
-    if req.rule_id:
-        # 模式 1: 从数据库加载配置
-        stmt = select(AnalysisRule).where(AnalysisRule.rule_id == req.rule_id)
-        result = await db.execute(stmt)
-        rule = result.scalar_one_or_none()
-
-        if not rule:
-            raise HTTPException(status_code=404, detail="规则配置不存在")
-
-        rule_type = rule.rule_type
-        expression = rule.expression
-        system_prompt = rule.system_prompt or ""
-        depend_fields = rule.depend_fields or []
-        web_search = rule.web_search
-        is_formatted = rule.is_formatted
-        output_schema = rule.output_schema
-    elif req.config:
-        # 模式 2: 使用临时配置
-        config = req.config
-        rule_type = config.get("rule_type", "judge")
-        expression = config.get("expression", "")
-        system_prompt = config.get("system_prompt", "")
-        depend_fields = config.get("depend_fields", [])
-        web_search = config.get("web_search")
-        is_formatted = config.get("is_formatted", 0)
-        output_schema = config.get("output_schema")
-    else:
-        raise HTTPException(status_code=400, detail="必须提供 rule_id 或 config")
+    rule = await _load_debug_rule(req, db)
+    rule_type = rule.rule_type
+    expression = rule.expression
+    system_prompt = rule.system_prompt or ""
+    depend_fields = rule.depend_fields or []
+    web_search = rule.web_search
+    is_formatted = rule.is_formatted
+    output_schema = rule.output_schema
 
     # 参数渲染先于 <field_result> 渲染（后者在 test_rule_analysis_stream 内部做）
     from blue_print.extraction_router import resolve_debug_params
@@ -248,6 +350,7 @@ async def test_analysis(
 
     return ResponseWrapper(
         data=AnalysisTestResponse(
+            version=int(getattr(rule, "version", 1) or 1),
             input_values=input_values,
             expression_resolved=expression_resolved,
             result_value=result_value,
@@ -275,6 +378,7 @@ async def _run_analysis_with_session(
     on_rule_done=None,
     source: str = "values",
     persist: bool = False,
+    rule_versions: Dict[str, int] | None = None,
 ) -> Dict[str, Any]:
     session_factory = get_session_factory()
     async with session_factory() as session:
@@ -284,6 +388,7 @@ async def _run_analysis_with_session(
             on_rule_done=on_rule_done,
             source=source,
             persist=persist,
+            rule_versions=rule_versions,
         )
 
 
@@ -297,6 +402,7 @@ async def _run_analysis_task_background(
     callback_mode: str = "full",
     log_id: str | None = None,
     model_config: dict | None = None,
+    rule_versions: Dict[str, int] | None = None,
 ) -> None:
     """运行 async 模式任务并推送开始、逐规则和任务终态。
 
@@ -319,9 +425,11 @@ async def _run_analysis_task_background(
                     data=data,
                 )
 
+        version_kwargs = {"rule_versions": rule_versions} if rule_versions else {}
         async with track_analysis_call(log_id):
             result = await _run_analysis_with_session(
                 items, on_rule_done=on_rule_done, source=source, persist=persist,
+                **version_kwargs,
             )
             await complete_analysis_log(log_id, result)
         await analysis_task_store.set_task_state(task_id, "complete", result=result)
@@ -363,6 +471,7 @@ async def _analysis_run_stream(
     persist: bool = False,
     log_id: str | None = None,
     model_config: dict | None = None,
+    rule_versions: Dict[str, int] | None = None,
 ):
     """把批量执行的异步回调桥接为 SSE 事件。"""
 
@@ -387,9 +496,11 @@ async def _analysis_run_stream(
                     ),
                 ))
 
+            version_kwargs = {"rule_versions": rule_versions} if rule_versions else {}
             async with track_analysis_call(log_id):
                 result = await _run_analysis_with_session(
                     items, on_rule_done=on_rule_done, source=source, persist=persist,
+                    **version_kwargs,
                 )
                 await complete_analysis_log(log_id, result)
             await queue.put((
@@ -454,6 +565,24 @@ async def run_independent_analysis(
     items = _dump_run_items(req)
     source = req.source.value
     persist = req.persist
+    version_kwargs = {"rule_versions": req.rule_versions} if req.rule_versions else {}
+    if req.rule_versions:
+        try:
+            if source == "file":
+                file_ids = [item["file_id"] for item in items if item.get("file_id")]
+                session_factory = get_session_factory()
+                async with session_factory() as session:
+                    type_ids = set((await session.execute(
+                        select(File.type_id).where(File.file_id.in_(file_ids))
+                    )).scalars().all()) if file_ids else set()
+                    await resolve_rule_configs_by_types(session, type_ids, req.rule_versions)
+            else:
+                type_ids = {str(item["type_id"]) for item in items}
+                session_factory = get_session_factory()
+                async with session_factory() as session:
+                    await resolve_rule_configs_by_types(session, type_ids, req.rule_versions)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     task_id = _new_analysis_task_id()
     raw_body = (await request.body()).decode("utf-8") if request else None
     log_id = await create_log(
@@ -467,7 +596,9 @@ async def run_independent_analysis(
     if req.mode == AnalysisRunModeEnum.sync:
         try:
             async with track_analysis_call(log_id):
-                data = await _run_analysis_with_session(items, source=source, persist=persist)
+                data = await _run_analysis_with_session(
+                    items, source=source, persist=persist, **version_kwargs
+                )
                 await complete_analysis_log(log_id, data)
         except Exception as exc:
             logger.exception(
@@ -491,6 +622,7 @@ async def run_independent_analysis(
             source,
             persist,
             req.callback_mode.value,
+            **version_kwargs,
             **({"model_config": req.model_overrides} if req.model_overrides is not None else {}),
         )
         return ResponseWrapper(
@@ -499,7 +631,10 @@ async def run_independent_analysis(
         )
 
     return StreamingResponse(
-        _analysis_run_stream(task_id, items, source, persist, **({"model_config": req.model_overrides} if req.model_overrides is not None else {})),
+        _analysis_run_stream(
+            task_id, items, source, persist, **version_kwargs,
+            **({"model_config": req.model_overrides} if req.model_overrides is not None else {}),
+        ),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -520,30 +655,14 @@ async def test_analysis_stream(
     """
     file_id = req.file_id
 
-    if req.rule_id:
-        stmt = select(AnalysisRule).where(AnalysisRule.rule_id == req.rule_id)
-        result = await db.execute(stmt)
-        rule = result.scalar_one_or_none()
-        if not rule:
-            raise HTTPException(status_code=404, detail="规则配置不存在")
-        rule_type = rule.rule_type
-        expression = rule.expression
-        system_prompt = rule.system_prompt or ""
-        depend_fields = rule.depend_fields or []
-        web_search = rule.web_search
-        is_formatted = rule.is_formatted
-        output_schema = rule.output_schema
-    elif req.config:
-        config = req.config
-        rule_type = config.get("rule_type", "judge")
-        expression = config.get("expression", "")
-        system_prompt = config.get("system_prompt", "")
-        depend_fields = config.get("depend_fields", [])
-        web_search = config.get("web_search")
-        is_formatted = config.get("is_formatted", 0)
-        output_schema = config.get("output_schema")
-    else:
-        raise HTTPException(status_code=400, detail="必须提供 rule_id 或 config")
+    rule = await _load_debug_rule(req, db)
+    rule_type = rule.rule_type
+    expression = rule.expression
+    system_prompt = rule.system_prompt or ""
+    depend_fields = rule.depend_fields or []
+    web_search = rule.web_search
+    is_formatted = rule.is_formatted
+    output_schema = rule.output_schema
 
     # 参数渲染先于 <field_result> 渲染（后者在 test_rule_analysis_stream 内部做）
     from blue_print.extraction_router import resolve_debug_params
@@ -569,7 +688,7 @@ async def test_analysis_stream(
             re_extract=req.re_extract,
             **({"model_config": req.model_overrides} if req.model_overrides is not None else {}),
         ):
-            yield _sse_event(item["event"], item["data"])
+            yield _sse_event(item["event"], {**item["data"], "version": int(getattr(rule, "version", 1) or 1)})
 
     return StreamingResponse(
         event_generator(),
