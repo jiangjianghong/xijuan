@@ -8,11 +8,11 @@ from contextlib import contextmanager, aclosing
 from contextvars import ContextVar
 from functools import wraps
 from inspect import isasyncgenfunction
-from typing import Any, Mapping
+from typing import Any, AsyncIterator, Mapping
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from utils.config import AppConfig, get_config
+from utils.config import AppConfig, get_config, merge_extra_params
 
 GROUPS = ("extraction", "analysis", "table_name_validation", "rerank", "vl_model", "embedding")
 MODEL_CONFIG_DESCRIPTION = (
@@ -46,6 +46,9 @@ MODEL_CONFIG_DESCRIPTION = (
     "管理员会话、API Key 和 IP 白名单调用者均可按相同字段规则覆盖模型连接与参数。"
 )
 _overrides: ContextVar[dict[str, dict[str, Any]] | None] = ContextVar("request_model_config", default=None)
+_metric_extra_params: ContextVar[dict[str, dict[str, Any]] | None] = ContextVar(
+    "metric_extra_params", default=None
+)
 _ALIASES = {
     "llm_base_url": "base_url", "llm_model": "model", "llm_api_key": "api_key",
     "llm_timeout": "timeout", "llm_retry_count": "retry_count",
@@ -146,6 +149,72 @@ def model_override(group: str, field: str, fallback: Any = None) -> Any:
     overrides = _overrides.get() or {}
     values = overrides.get(group) or {}
     return values[field] if field in values else fallback
+
+
+def metric_extra_params(group: str) -> dict[str, Any]:
+    """读取当前字段/规则的额外参数，供模型客户端叠加到总设置之上。"""
+    return (_metric_extra_params.get() or {}).get(group, {})
+
+
+@contextmanager
+def metric_extra_params_context(group: str, params: Mapping[str, Any] | None):
+    """为当前异步任务绑定单个指标的参数，不影响并发中的其它指标。"""
+    if params is None:
+        yield
+        return
+    current = copy.deepcopy(_metric_extra_params.get() or {})
+    current[group] = merge_extra_params(current.get(group), params)
+    token = _metric_extra_params.set(current)
+    try:
+        yield
+    finally:
+        _metric_extra_params.reset(token)
+
+
+async def metric_extra_params_stream(
+    stream: AsyncIterator[Any], group: str, params: Mapping[str, Any] | None
+):
+    """逐次推进 async generator 时绑定指标参数，避免 yield 时污染消费者上下文。"""
+    try:
+        while True:
+            with metric_extra_params_context(group, params):
+                try:
+                    item = await anext(stream)
+                except StopAsyncIteration:
+                    return
+            yield item
+    finally:
+        with metric_extra_params_context(group, params):
+            await stream.aclose()
+
+
+def with_field_extra_params(group: str):
+    """在字段执行及其嵌套模型调用期间绑定字段级参数。"""
+    def decorator(function):
+        def field_from_call(args, kwargs):
+            return kwargs.get("field") if "field" in kwargs else (args[1] if len(args) > 1 else None)
+
+        if isasyncgenfunction(function):
+            @wraps(function)
+            async def stream_wrapper(*args, **kwargs):
+                field = field_from_call(args, kwargs)
+                stream = function(*args, **kwargs)
+                async with aclosing(metric_extra_params_stream(
+                    stream, group, getattr(field, "extra_params", None)
+                )) as wrapped_stream:
+                    async for item in wrapped_stream:
+                        yield item
+            return stream_wrapper
+
+        @wraps(function)
+        async def wrapper(*args, **kwargs):
+            field = field_from_call(args, kwargs)
+            with metric_extra_params_context(
+                group, getattr(field, "extra_params", None)
+            ):
+                return await function(*args, **kwargs)
+        return wrapper
+    return decorator
 
 
 async def model_config_stream(stream, overrides):

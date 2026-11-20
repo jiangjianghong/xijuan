@@ -15,7 +15,7 @@ from PIL import Image
 
 from utils.concurrency import get_limiter
 from utils.config import get_config, merge_extra_params
-from utils.model_config import resolve_model_config
+from utils.model_config import metric_extra_params, model_override, resolve_model_config
 from utils.empty_retry import is_empty_retry_active, retry_temperature
 
 
@@ -48,9 +48,16 @@ async def vl_chat(
     重试：max_retries 次指数退避（1s/2s/4s）；4xx（除 429）直接抛 VLAPIError。
     全局并发限：concurrency.global_vl。
     """
-    cfg = resolve_model_config(get_config()).vl_model
+    base_config = get_config()
+    cfg = resolve_model_config(base_config).vl_model
 
-    params = merge_extra_params(cfg.extra_params, extra_params)
+    params = merge_extra_params(
+        base_config.vl_model.extra_params,
+        model_override("vl_model", "extra_params"),
+        metric_extra_params("extraction"),
+        metric_extra_params("vl_model"),
+        extra_params,
+    )
 
     payload: dict[str, Any] = {
         "model": cfg.model,

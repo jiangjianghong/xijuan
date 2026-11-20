@@ -792,6 +792,7 @@ async def copy_configs(
             vl_extract_prompt=src.vl_extract_prompt,
             is_advanced=getattr(src, "is_advanced", 0) or 0,
             depend_fields=getattr(src, "depend_fields", None),
+            extra_params=getattr(src, "extra_params", None),
         )
         db.add(new_field)
         target_field_ids.add(new_field_id)
@@ -866,6 +867,7 @@ async def copy_configs(
             expression=new_expression,
             system_prompt=src.system_prompt,
             web_search=new_web_search,
+            extra_params=getattr(src, "extra_params", None),
             is_formatted=getattr(src, "is_formatted", 0) or 0,
             output_schema=getattr(src, "output_schema", None),
             depend_fields=new_depend_fields if new_depend_fields else None,
@@ -1001,6 +1003,7 @@ async def export_configs(type_id: str, db: AsyncSession = Depends(get_db)):
                 vl_config=f.vl_config,
                 vl_system_prompt=f.vl_system_prompt,
                 vl_extract_prompt=f.vl_extract_prompt,
+                extra_params=getattr(f, "extra_params", None),
                 is_advanced=f.is_advanced if f.is_advanced is not None else 0,
                 depend_fields=f.depend_fields,
             )
@@ -1014,6 +1017,7 @@ async def export_configs(type_id: str, db: AsyncSession = Depends(get_db)):
                 expression=r.expression,
                 system_prompt=r.system_prompt,
                 web_search=r.web_search,
+                extra_params=getattr(r, "extra_params", None),
                 is_formatted=r.is_formatted if r.is_formatted is not None else 0,
                 output_schema=r.output_schema,
                 depend_field_names=[
@@ -1194,6 +1198,7 @@ async def import_configs(req: ImportConfigsRequest, db: AsyncSession = Depends(g
             vl_extract_prompt=src.vl_extract_prompt,
             is_advanced=getattr(src, "is_advanced", 0) or 0,
             depend_fields=getattr(src, "depend_fields", None),
+            extra_params=src.extra_params,
         )
         db.add(new_field)
         target_field_names.add(new_name)
@@ -1292,6 +1297,7 @@ async def import_configs(req: ImportConfigsRequest, db: AsyncSession = Depends(g
             expression=new_expression,
             system_prompt=src.system_prompt,
             web_search=new_web_search,
+            extra_params=src.extra_params,
             is_formatted=getattr(src, "is_formatted", 0) or 0,
             output_schema=getattr(src, "output_schema", None),
             depend_fields=new_depend_fields if new_depend_fields else None,

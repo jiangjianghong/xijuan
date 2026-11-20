@@ -17,13 +17,16 @@ from utils.concurrency import (
     work_item,
 )
 from utils.config import get_config, merge_extra_params
-from utils.model_config import model_override, resolve_model_config
+from utils.model_config import metric_extra_params, model_override, resolve_model_config
 from utils.empty_retry import is_empty_retry_active, retry_temperature
 
 
-def _resolve_extra_params(config_group, cfg, fallback_cfg, call_extra_params):
+def _resolve_extra_params(config_group, fallback_cfg, call_extra_params):
+    global_cfg = getattr(get_config(), config_group)
     params = merge_extra_params(
-        model_override(config_group, "extra_params", cfg.extra_params)
+        global_cfg.extra_params,
+        model_override(config_group, "extra_params"),
+        metric_extra_params(config_group),
     )
     if config_group == "table_name_validation" and "enable_thinking" not in params:
         inherited_thinking = fallback_cfg.extra_params.get("enable_thinking")
@@ -105,9 +108,7 @@ async def chat_completion(
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
-    merged_extra = _resolve_extra_params(
-        config_group, cfg, fallback_cfg, extra_params
-    )
+    merged_extra = _resolve_extra_params(config_group, fallback_cfg, extra_params)
     payload = _build_chat_payload(model, messages, temperature, top_p, merged_extra)
 
     url = f"{base_url.rstrip('/')}/chat/completions"
@@ -209,9 +210,7 @@ async def chat_completion_stream_events(
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
-    merged_extra = _resolve_extra_params(
-        config_group, cfg, fallback_cfg, extra_params
-    )
+    merged_extra = _resolve_extra_params(config_group, fallback_cfg, extra_params)
     payload = _build_chat_payload(
         model, messages, temperature, top_p, merged_extra, stream=True
     )

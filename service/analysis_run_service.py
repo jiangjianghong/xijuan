@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 from collections import defaultdict
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -53,6 +54,7 @@ class AnalysisRuleSnapshot:
     output_schema: Optional[list] = None
     enabled: int = 1
     version: int = 1
+    extra_params: Optional[dict[str, Any]] = None
 
     @classmethod
     def from_orm(cls, rule: AnalysisRule) -> "AnalysisRuleSnapshot":
@@ -64,6 +66,7 @@ class AnalysisRuleSnapshot:
             rule_type=rule.rule_type,
             expression=rule.expression,
             system_prompt=rule.system_prompt or "",
+            extra_params=copy.deepcopy(getattr(rule, "extra_params", None)),
             depend_fields=list(rule.depend_fields or []),
             web_search=rule.web_search,
             priority=int(rule.priority or 0),
@@ -237,6 +240,7 @@ async def execute_rule(
             value, reason = await execute_judge(
                 resolved,
                 system_prompt=rendered.system_prompt,
+                **({"extra_params": rule.extra_params} if rule.extra_params is not None else {}),
             )
         elif rule.rule_type == "calc":
             value, reason = await execute_calc(
@@ -256,6 +260,7 @@ async def execute_rule(
                 is_formatted=bool(rule.is_formatted),
                 output_schema=rule.output_schema,
                 system_prompt=rendered.system_prompt,
+                **({"extra_params": rule.extra_params} if rule.extra_params is not None else {}),
             )
         else:
             raise ValueError(f"未知规则类型: {rule.rule_type}")

@@ -982,6 +982,9 @@ const RuleConfig = {
         const sourceType = field.search_type === 'hybrid' ? 'hybrid' : (field.source_type || 'table');
         const searchType = field.search_type || 'context';
         const skipLlmChecked = field.use_llm === 0 ? 'checked' : '';
+        const extraParamsJson = field.extra_params
+            ? JSON.stringify(field.extra_params, null, 2)
+            : '';
         // 进阶字段：在普通字段全部抽完后执行，可引用普通字段结果
         const advancedBanner = this.state.formIsAdvanced ? `
             <div class="advanced-form-banner">
@@ -1019,6 +1022,20 @@ const RuleConfig = {
                 <div class="form-group">
                     <label class="form-label">优先级</label>
                     <input class="form-input" id="fm-priority" type="number" value="${field.priority ?? 0}" min="0">
+                </div>
+            </div>
+
+            <div class="model-advanced">
+                <button type="button" class="model-advanced-toggle" id="fm-field-model-advanced-toggle"
+                        aria-expanded="false" aria-controls="fm-field-model-advanced"
+                        onclick="RuleConfig.toggleModelAdvanced('field')">模型高级设置</button>
+                <div class="model-advanced-panel" id="fm-field-model-advanced" hidden>
+                    <div class="form-group">
+                        <label class="form-label" for="fm-field-extra-params">模型额外参数（JSON）</label>
+                        <textarea class="form-textarea" id="fm-field-extra-params" rows="5"
+                                  placeholder='{"enable_thinking": true}'>${Utils.escapeHtml(extraParamsJson)}</textarea>
+                        <div class="form-hint">同名参数以本指标为准；extra_body 冲突时整体替换总设置。</div>
+                    </div>
                 </div>
             </div>
 
@@ -2183,6 +2200,9 @@ const RuleConfig = {
         const ws = rule.web_search || {};
         const fmtChecked = rule.is_formatted ? 'checked' : '';
         const schemaJson = rule.output_schema ? Utils.escapeHtml(JSON.stringify(rule.output_schema)) : '[]';
+        const extraParamsJson = rule.extra_params
+            ? JSON.stringify(rule.extra_params, null, 2)
+            : '';
 
         const fieldNameMap = {};
         (this.state.fields || []).forEach(f => { fieldNameMap[f.field_id] = f.field_name; });
@@ -2220,6 +2240,19 @@ const RuleConfig = {
                 <div class="form-group">
                     <label class="form-label">优先级</label>
                     <input class="form-input" id="fm-rule-priority" type="number" value="${rule.priority ?? 0}" min="0">
+                </div>
+            </div>
+            <div class="model-advanced" id="fm-rule-model-advanced-group">
+                <button type="button" class="model-advanced-toggle" id="fm-rule-model-advanced-toggle"
+                        aria-expanded="false" aria-controls="fm-rule-model-advanced"
+                        onclick="RuleConfig.toggleModelAdvanced('rule')">模型高级设置</button>
+                <div class="model-advanced-panel" id="fm-rule-model-advanced" hidden>
+                    <div class="form-group">
+                        <label class="form-label" for="fm-rule-extra-params">模型额外参数（JSON）</label>
+                        <textarea class="form-textarea" id="fm-rule-extra-params" rows="5"
+                                  placeholder='{"enable_thinking": true}'>${Utils.escapeHtml(extraParamsJson)}</textarea>
+                        <div class="form-hint">同名参数以本规则为准；extra_body 冲突时整体替换总设置。</div>
+                    </div>
                 </div>
             </div>
             <div class="form-group">
@@ -2358,12 +2391,14 @@ const RuleConfig = {
         const calcSection = document.getElementById('fm-calc-section');
         const customSection = document.getElementById('fm-custom-section');
         const wsSection = document.getElementById('fm-websearch-section');
+        const modelAdvancedGroup = document.getElementById('fm-rule-model-advanced-group');
         if (!judgeSection || !calcSection) return;
 
         judgeSection.style.display = type === 'judge' ? 'block' : 'none';
         calcSection.style.display = type === 'calc' ? 'block' : 'none';
         if (customSection) customSection.style.display = type === 'custom' ? 'block' : 'none';
         if (wsSection) wsSection.style.display = (type === 'judge' || type === 'custom') ? 'block' : 'none';
+        if (modelAdvancedGroup) modelAdvancedGroup.style.display = type === 'calc' ? 'none' : '';
         if (type === 'custom') this.onCustomFormattedToggle();
     },
 
@@ -2411,6 +2446,7 @@ const RuleConfig = {
             priority: this.parseIntOrDefault('fm-priority', 0),
             empty_retry_enabled: isChecked('fm-empty-retry-enabled'),
             empty_retry_count: Number(getVal('fm-empty-retry-count', '2')) || 2,
+            extra_params: this.collectModelExtraParams('fm-field-extra-params'),
             use_llm: (sourceType === 'vl' || !isChecked('fm-skip-llm')) ? 1 : 0,
             // 进阶字段标志（depend_fields 由服务端扫描配置算出，前端不传）
             is_advanced: this.state.formIsAdvanced ? 1 : 0,
@@ -2628,11 +2664,44 @@ const RuleConfig = {
             system_prompt: systemPrompt,
             depend_fields: this.getDependFields(),
             web_search: webSearch,
+            extra_params: this.collectModelExtraParams('fm-rule-extra-params'),
             is_formatted: isFormatted,
             output_schema: outputSchema,
             enabled: existingRule ? existingRule.enabled : 1,
             priority: this.parseIntOrDefault('fm-rule-priority', 0),
         };
+    },
+
+    collectModelExtraParams(id) {
+        const input = document.getElementById(id);
+        const raw = input ? input.value.trim() : '';
+        if (!raw) return null;
+
+        let value;
+        try {
+            value = JSON.parse(raw);
+        } catch (error) {
+            throw new Error(`模型额外参数不是有效 JSON：${error.message}`);
+        }
+        if (!value || typeof value !== 'object' || Array.isArray(value)) {
+            throw new Error('模型额外参数必须是 JSON 对象');
+        }
+        const reserved = ['model', 'messages', 'stream'].filter(key =>
+            Object.prototype.hasOwnProperty.call(value, key)
+        );
+        if (reserved.length) {
+            throw new Error(`模型额外参数不能包含请求结构字段：${reserved.join(', ')}`);
+        }
+        return value;
+    },
+
+    toggleModelAdvanced(kind) {
+        const button = document.getElementById(`fm-${kind}-model-advanced-toggle`);
+        const panel = document.getElementById(`fm-${kind}-model-advanced`);
+        if (!button || !panel) return;
+        const expanded = button.getAttribute('aria-expanded') === 'true';
+        button.setAttribute('aria-expanded', String(!expanded));
+        panel.hidden = expanded;
     },
 
     // ─────────────────────────────────────────────────────────
@@ -2819,7 +2888,13 @@ const RuleConfig = {
 
     async saveForm() {
         if (this.state.modalType === 'field') {
-            const data = this.collectFieldFormData();
+            let data;
+            try {
+                data = this.collectFieldFormData();
+            } catch (error) {
+                Toast.error(error.message);
+                return;
+            }
             if (!this.validateFieldForm(data)) return;
             if (this.state.editingField && this.state.fieldVersionTarget !== 'new') {
                 data.version = Number(this.state.fieldVersionTarget);
@@ -2834,7 +2909,13 @@ const RuleConfig = {
                 Toast.error('保存失败: ' + error.message);
             }
         } else if (this.state.modalType === 'rule') {
-            const data = this.collectRuleFormData();
+            let data;
+            try {
+                data = this.collectRuleFormData();
+            } catch (error) {
+                Toast.error(error.message);
+                return;
+            }
             if (!this.validateRuleForm(data)) return;
             if (this.state.editingRule && this.state.ruleVersionTarget !== 'new') {
                 data.version = Number(this.state.ruleVersionTarget);
@@ -3404,6 +3485,7 @@ const RuleConfig = {
         displayConfig.source_type = config.source_type;
         displayConfig.empty_retry_enabled = !!config.empty_retry_enabled;
         displayConfig.empty_retry_count = config.empty_retry_count ?? 2;
+        if (config.extra_params) displayConfig.extra_params = config.extra_params;
         if (config.source_type !== 'vl') {
             displayConfig.use_llm = config.use_llm === 0 ? 0 : 1;
         }
@@ -4005,6 +4087,7 @@ const RuleConfig = {
             depend_fields: config.depend_fields,
             expression: config.expression,
         };
+        if (config.extra_params) displayConfig.extra_params = config.extra_params;
 
         preview.textContent = JSON.stringify(displayConfig, null, 2);
         section.style.display = '';

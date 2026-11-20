@@ -50,6 +50,7 @@ class FileRuleSnapshot:
     is_formatted: bool
     output_schema: Any | None
     version: int = 1
+    extra_params: dict[str, Any] | None = None
 
     @classmethod
     def from_orm(cls, rule: AnalysisRule) -> "FileRuleSnapshot":
@@ -60,6 +61,7 @@ class FileRuleSnapshot:
             depend_fields=tuple(rule.depend_fields or ()),
             expression=rule.expression or "",
             web_search=copy.deepcopy(rule.web_search),
+            extra_params=copy.deepcopy(getattr(rule, "extra_params", None)),
             system_prompt=rule.system_prompt or "",
             is_formatted=bool(rule.is_formatted),
             output_schema=copy.deepcopy(rule.output_schema),
@@ -141,6 +143,7 @@ async def _compute_file_rule(
             result, reason = await execute_judge(
                 resolved_expression,
                 system_prompt=rendered.system_prompt,
+                **({"extra_params": rule.extra_params} if rule.extra_params is not None else {}),
             )
         elif rule.rule_type == "calc":
             result, reason = await execute_calc(resolved_expression, calc_precision)
@@ -150,6 +153,7 @@ async def _compute_file_rule(
                 is_formatted=rule.is_formatted,
                 output_schema=rule.output_schema,
                 system_prompt=rendered.system_prompt,
+                **({"extra_params": rule.extra_params} if rule.extra_params is not None else {}),
             )
         else:
             return finish("", f"未知规则类型: {rule.rule_type}", False)
@@ -397,7 +401,12 @@ def _salvage_judge_result(response: str) -> tuple[str, str]:
     return response_lower, reason
 
 
-async def execute_judge(resolved_expression: str, *, system_prompt: str = "") -> Tuple[str, str]:
+async def execute_judge(
+    resolved_expression: str,
+    *,
+    system_prompt: str = "",
+    extra_params: Optional[dict[str, Any]] = None,
+) -> Tuple[str, str]:
     """执行判断类规则：将表达式发送给 LLM，返回 true/false 及理由。
 
     Args:
@@ -409,6 +418,7 @@ async def execute_judge(resolved_expression: str, *, system_prompt: str = "") ->
     """
     prompt = build_judge_prompt(resolved_expression)
 
+    extra_param_kwargs = {"extra_params": extra_params} if extra_params is not None else {}
     try:
         sys_prompt = (system_prompt or "").strip()
         timeout = resolve_model_config(get_config()).analysis.judge_timeout
@@ -417,9 +427,15 @@ async def execute_judge(resolved_expression: str, *, system_prompt: str = "") ->
                 {"role": "system", "content": sys_prompt},
                 {"role": "user", "content": prompt},
             ]
-            response = await chat_completion("", messages=messages, timeout=timeout, config_group="analysis")
+            response = await chat_completion(
+                "", messages=messages, timeout=timeout,
+                config_group="analysis", **extra_param_kwargs,
+            )
         else:
-            response = await chat_completion(prompt, timeout=timeout, config_group="analysis")
+            response = await chat_completion(
+                prompt, timeout=timeout, config_group="analysis",
+                **extra_param_kwargs,
+            )
         response = response.strip()
 
         # 尝试提取 JSON 块
@@ -593,6 +609,7 @@ async def execute_custom(
     is_formatted: bool = False,
     output_schema: Optional[list] = None,
     system_prompt: str = "",
+    extra_params: Optional[dict[str, Any]] = None,
 ) -> Tuple[str, str]:
     """执行自定义规则：LLM 自由生成，返回 (value, reason)。
 
@@ -602,14 +619,21 @@ async def execute_custom(
     prompt = _build_custom_prompt(resolved_expression, is_formatted, output_schema)
     sys_prompt = (system_prompt or "").strip()
     timeout = resolve_model_config(get_config()).analysis.judge_timeout
+    extra_param_kwargs = {"extra_params": extra_params} if extra_params is not None else {}
     if sys_prompt:
         messages = [
             {"role": "system", "content": sys_prompt},
             {"role": "user", "content": prompt},
         ]
-        response = await chat_completion("", messages=messages, timeout=timeout, config_group="analysis")
+        response = await chat_completion(
+            "", messages=messages, timeout=timeout,
+            config_group="analysis", **extra_param_kwargs,
+        )
     else:
-        response = await chat_completion(prompt, timeout=timeout, config_group="analysis")
+        response = await chat_completion(
+            prompt, timeout=timeout, config_group="analysis",
+            **extra_param_kwargs,
+        )
     return parse_custom_json_response(response)
 
 
@@ -869,6 +893,7 @@ async def test_rule_analysis_stream(
     is_formatted: int = 0,
     output_schema: Optional[list] = None,
     re_extract: bool = False,
+    extra_params: Optional[dict[str, Any]] = None,
 ) -> AsyncIterator[Dict[str, Any]]:
     """单条规则调试流式接口，分步 yield 各阶段结果。
 
@@ -893,6 +918,7 @@ async def test_rule_analysis_stream(
     logger.info("开始规则调试流: file_id={}, rule_type={}", file_id, rule_type)
 
     cfg = resolve_model_config(get_config()).analysis
+    extra_param_kwargs = {"extra_params": extra_params} if extra_params is not None else {}
 
     # ── Step 1: 获取依赖字段值 ──
     try:
@@ -1010,6 +1036,7 @@ async def test_rule_analysis_stream(
                 messages=messages,
                 timeout=cfg.judge_timeout,
                 config_group="analysis",
+                **extra_param_kwargs,
             ):
                 if part["type"] == "reasoning":
                     yield {"event": "llm_reasoning_delta", "data": {"content": part["content"]}}
@@ -1133,6 +1160,7 @@ async def test_rule_analysis_stream(
                 messages=messages,
                 timeout=cfg.judge_timeout,
                 config_group="analysis",
+                **extra_param_kwargs,
             ):
                 if part["type"] == "reasoning":
                     yield {"event": "llm_reasoning_delta", "data": {"content": part["content"]}}

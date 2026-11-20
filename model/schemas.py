@@ -10,6 +10,7 @@ from typing import Annotated, Any, Dict, List, Literal, Optional
 
 from pydantic import AnyHttpUrl, BaseModel, Field, StrictInt, field_validator, model_validator
 from service.text_matching import compile_keyword
+from utils.config import merge_extra_params
 from utils.model_config import ModelConfigRequest
 
 
@@ -88,6 +89,7 @@ class ExportFieldItem(BaseModel):
     empty_retry_count: int = Field(2, ge=1, le=10)
     is_advanced: int = 0
     depend_fields: Optional[List[str]] = None
+    extra_params: Optional[Dict[str, Any]] = None
     table_name_pattern: Optional[str] = None
     table_match_type: Optional[str] = None
     table_match_keywords: Optional[List[str]] = None
@@ -104,6 +106,13 @@ class ExportFieldItem(BaseModel):
     vl_system_prompt: Optional[str] = None
     vl_extract_prompt: Optional[str] = None
 
+    @field_validator("extra_params", mode="before")
+    @classmethod
+    def validate_extra_params(cls, value):
+        if value is not None:
+            merge_extra_params(value)
+        return value
+
 
 class ExportRuleItem(BaseModel):
     """导出格式的规则项。depend_fields 用 field_name 列表，便于跨环境恢复。"""
@@ -113,11 +122,19 @@ class ExportRuleItem(BaseModel):
     expression: str
     system_prompt: Optional[str] = None
     web_search: Optional[Dict[str, Any]] = None
+    extra_params: Optional[Dict[str, Any]] = None
     is_formatted: int = 0
     output_schema: Optional[List[Dict[str, Any]]] = None
     depend_field_names: List[str] = []
     enabled: int = 1
     priority: int = 0
+
+    @field_validator("extra_params", mode="before")
+    @classmethod
+    def validate_extra_params(cls, value):
+        if value is not None:
+            merge_extra_params(value)
+        return value
 
 
 class TypeParamItem(BaseModel):
@@ -381,6 +398,14 @@ class ExtractionFieldCreate(BaseModel):
     # 进阶字段标志与依赖（depend_fields 服务端会按实际配置重算覆盖）
     is_advanced: int = 0
     depend_fields: Optional[List[str]] = None
+    extra_params: Optional[Dict[str, Any]] = None
+
+    @field_validator("extra_params", mode="before")
+    @classmethod
+    def validate_extra_params(cls, value):
+        if value is not None:
+            merge_extra_params(value)
+        return value
 
     @field_validator("table_match_keywords")
     @classmethod
@@ -684,12 +709,20 @@ class AnalysisRuleCreate(BaseModel):
     expression: str
     system_prompt: Optional[str] = None
     depend_fields: Optional[List[str]] = None
+    extra_params: Optional[Dict[str, Any]] = None
     web_search: Optional[Dict[str, Any]] = None
     # 自定义规则：格式化输出开关 + 字段树
     is_formatted: int = Field(0, ge=0, le=1)
     output_schema: Optional[List[Dict[str, Any]]] = None
     enabled: int = 1
     priority: int = 0
+
+    @field_validator("extra_params", mode="before")
+    @classmethod
+    def validate_extra_params(cls, value):
+        if value is not None:
+            merge_extra_params(value)
+        return value
 
     @field_validator("expression")
     @classmethod

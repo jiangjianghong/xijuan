@@ -38,7 +38,11 @@ from service.text_matching import TextProjection, matches_text
 from utils import vl_client
 from utils.callback import is_simple_callback, notify_callback
 from utils.config import get_config
-from utils.model_config import resolve_model_config, with_model_config
+from utils.model_config import (
+    resolve_model_config,
+    with_field_extra_params,
+    with_model_config,
+)
 from utils.concurrency import (
     get_limiter,
     register_task_limiter,
@@ -2361,6 +2365,7 @@ async def _rerank_text_candidates(
     )
 
 
+@with_field_extra_params("extraction")
 @retry_empty
 async def extract_table_field(
     file_id: str, field: ExtractionField, snapshot: "FileExtractionSnapshot"
@@ -2577,6 +2582,7 @@ def _build_text_source_refs(
     return source_refs, results_text_by_label
 
 
+@with_field_extra_params("extraction")
 @retry_empty
 async def extract_text_field(
     file_id: str, field: ExtractionField, snapshot: "FileExtractionSnapshot"
@@ -2680,6 +2686,7 @@ async def extract_text_field(
         return "", "", None, []
 
 
+@with_field_extra_params("extraction")
 @retry_empty
 async def extract_vl_field(
     file_id: str,
@@ -3095,6 +3102,7 @@ async def _hybrid_run_search_item(
     return await extract_text_field(file_id, run, snapshot)
 
 
+@with_field_extra_params("extraction")
 @retry_empty
 async def extract_hybrid_field(
     file_id: str, field: ExtractionField, snapshot: "FileExtractionSnapshot",
@@ -3946,6 +3954,7 @@ async def run_extraction_stream(file_id: str, session: AsyncSession):
     logger.info("流式字段提取完成: {}", file_id)
 
 
+@with_field_extra_params("extraction")
 @retry_empty_stream
 @with_model_config
 async def test_field_extraction_stream(

@@ -2427,6 +2427,45 @@ h1, h2, h3, h4, h5, h6,
     margin-bottom: 12px;
 }
 
+.model-advanced {
+    margin: 4px 0 14px;
+}
+
+.model-advanced-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 5px 0;
+    border: 0;
+    background: transparent;
+    color: var(--bio-med);
+    font: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.model-advanced-toggle::before {
+    content: "▸";
+    display: inline-block;
+    width: 12px;
+    transition: transform 0.15s ease;
+}
+
+.model-advanced-toggle[aria-expanded="true"]::before {
+    transform: rotate(90deg);
+}
+
+.model-advanced-panel {
+    margin: 5px 0 0 4px;
+    padding-left: 12px;
+    border-left: 2px solid var(--border);
+}
+
+.model-advanced-panel[hidden] {
+    display: none;
+}
+
 /* ── Keyword Tag Input ── */
 .keyword-tags-container {
     border: 1px solid var(--border);

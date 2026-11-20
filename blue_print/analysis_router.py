@@ -12,6 +12,7 @@ from typing import Any, Dict
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from utils.model_config import with_model_config
+from utils.config import merge_extra_params
 from loguru import logger
 from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
@@ -274,6 +275,10 @@ async def _load_debug_rule(req: AnalysisTestRequest, db: AsyncSession):
         if req.version is not None:
             raise HTTPException(400, "临时 config 不能指定已保存的 version")
         config = dict(req.config)
+        try:
+            config["extra_params"] = merge_extra_params(config.get("extra_params")) or None
+        except ValueError as exc:
+            raise HTTPException(422, detail=str(exc)) from exc
         version = config.pop("version", 1)
         return SimpleNamespace(**config, version=version)
     raise HTTPException(status_code=400, detail="必须提供 rule_id 或 config")
@@ -298,11 +303,12 @@ async def test_analysis(
     rule = await _load_debug_rule(req, db)
     rule_type = rule.rule_type
     expression = rule.expression
-    system_prompt = rule.system_prompt or ""
-    depend_fields = rule.depend_fields or []
-    web_search = rule.web_search
-    is_formatted = rule.is_formatted
-    output_schema = rule.output_schema
+    system_prompt = getattr(rule, "system_prompt", None) or ""
+    depend_fields = getattr(rule, "depend_fields", None) or []
+    web_search = getattr(rule, "web_search", None)
+    is_formatted = getattr(rule, "is_formatted", 0)
+    output_schema = getattr(rule, "output_schema", None)
+    extra_params = getattr(rule, "extra_params", None)
 
     # 参数渲染先于 <field_result> 渲染（后者在 test_rule_analysis_stream 内部做）
     from blue_print.extraction_router import resolve_debug_params
@@ -332,6 +338,7 @@ async def test_analysis(
         is_formatted=is_formatted,
         output_schema=output_schema,
         re_extract=req.re_extract,
+        **({"extra_params": extra_params} if extra_params is not None else {}),
     ):
         event = item["event"]
         data = item["data"]
@@ -658,11 +665,12 @@ async def test_analysis_stream(
     rule = await _load_debug_rule(req, db)
     rule_type = rule.rule_type
     expression = rule.expression
-    system_prompt = rule.system_prompt or ""
-    depend_fields = rule.depend_fields or []
-    web_search = rule.web_search
-    is_formatted = rule.is_formatted
-    output_schema = rule.output_schema
+    system_prompt = getattr(rule, "system_prompt", None) or ""
+    depend_fields = getattr(rule, "depend_fields", None) or []
+    web_search = getattr(rule, "web_search", None)
+    is_formatted = getattr(rule, "is_formatted", 0)
+    output_schema = getattr(rule, "output_schema", None)
+    extra_params = getattr(rule, "extra_params", None)
 
     # 参数渲染先于 <field_result> 渲染（后者在 test_rule_analysis_stream 内部做）
     from blue_print.extraction_router import resolve_debug_params
@@ -686,6 +694,7 @@ async def test_analysis_stream(
             file_id, rule_type, expression, depend_fields, system_prompt, db,
             web_search=web_search, is_formatted=is_formatted, output_schema=output_schema,
             re_extract=req.re_extract,
+            **({"extra_params": extra_params} if extra_params is not None else {}),
             **({"model_config": req.model_overrides} if req.model_overrides is not None else {}),
         ):
             yield _sse_event(item["event"], {**item["data"], "version": int(getattr(rule, "version", 1) or 1)})

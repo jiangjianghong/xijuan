@@ -9,7 +9,12 @@ from typing import Any, Dict, List
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
-from utils.model_config import with_model_config, model_config_stream
+from utils.model_config import (
+    metric_extra_params_context,
+    model_config_stream,
+    with_model_config,
+)
+from utils.config import merge_extra_params
 from loguru import logger
 from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
@@ -480,12 +485,16 @@ def _build_temp_field(config: Dict[str, Any]) -> ExtractionField:
 
     try:
         retry_config = EmptyRetryConfig.model_validate(config)
+        extra_params = merge_extra_params(config.get("extra_params")) or None
     except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return ExtractionField(
         field_id=config.get("field_id") or "__test__",
         field_name=config.get("field_name", "测试字段"),
         source_type=config.get("source_type", "text"),
+        extra_params=extra_params,
         use_llm=config.get("use_llm", 1),
         empty_retry_enabled=retry_config.empty_retry_enabled,
         empty_retry_count=retry_config.empty_retry_count,
@@ -667,7 +676,10 @@ async def test_extraction(
             if search_type == "context":
                 search_results = await search_context(content, search_config)
             elif search_type == "section":
-                search_results = await search_section(content, search_config)
+                with metric_extra_params_context(
+                    "extraction", getattr(field, "extra_params", None)
+                ):
+                    search_results = await search_section(content, search_config)
             elif search_type == "rule":
                 search_results = await search_rule(content, search_config)
             elif search_type == "chunk_db":

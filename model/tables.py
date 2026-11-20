@@ -240,6 +240,8 @@ class ExtractionField(Base):
     is_advanced: Mapped[int] = mapped_column(TINYINT, nullable=False, default=0)
     # 进阶字段引用的普通字段 ID 列表（服务端由占位符/page_source_field 扫描汇总）
     depend_fields: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    # 该字段调用模型时覆盖全局 extra_params
+    extra_params: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     # 是否走 LLM 二次抽取；0 表示跳过 LLM 直接返回检索原文（仅 text/table 生效，NULL/1 视为启用）
     use_llm: Mapped[int] = mapped_column(TINYINT, default=1)
     # 空值重试次数为首次之外的追加次数。
@@ -298,6 +300,8 @@ class AnalysisRule(Base):
     expression: Mapped[str] = mapped_column(Text, nullable=False)
     system_prompt: Mapped[str | None] = mapped_column(Text, nullable=True)
     depend_fields: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    # 该规则调用模型时覆盖全局 analysis.extra_params
+    extra_params: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     web_search: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     # 自定义规则专用：格式化输出开关 + 字段树
     is_formatted: Mapped[int] = mapped_column(TINYINT, nullable=False, default=0)

@@ -172,6 +172,8 @@ async def init_database() -> None:
             ("analysis_rule", "latest_version", "INT NOT NULL DEFAULT 1"),
             ("extraction_field", "is_advanced", "TINYINT NOT NULL DEFAULT 0"),
             ("extraction_field", "depend_fields", "JSON NULL"),
+            ("extraction_field", "extra_params", "JSON NULL"),
+            ("analysis_rule", "extra_params", "JSON NULL"),
             ("extraction_result", "model_pages", "JSON NULL"),
             ("extraction_field", "table_match_prompt", "TEXT NULL"),
             ("files", "input_params", "JSON NULL"),
