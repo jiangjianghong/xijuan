@@ -125,6 +125,10 @@ async def test_config_response_never_contains_secrets(settings_client: AsyncClie
     assert response.json()["data"]["config"]["embedding"]["api_key"] == {
         "configured": True
     }
+    assert "o200k_base" in {
+        item["value"]
+        for item in response.json()["data"]["options"]["tokenizer"]["encoding"]
+    }
 
 
 async def test_patch_updates_config_and_rejects_stale_version(

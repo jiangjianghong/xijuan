@@ -157,6 +157,146 @@ def test_build_text_source_refs_attaches_bboxes():
     ]
 
 
+def test_prompt_evidence_is_limited_by_final_token_budget():
+    from service.extraction_service import (
+        JSON_OUTPUT_INSTRUCTION,
+        _fit_prompt_result_texts,
+        replace_search_result_placeholders,
+    )
+    from utils.tokenizer import count_tokens
+
+    template = "请核对资料：<search_result>合同</search_result>。"
+    system_prompt = "你是严谨的合同审查助手。"
+    limited = _fit_prompt_result_texts(
+        template,
+        {"合同": "合同金额与履约条款内容。" * 2000},
+        system_prompt=system_prompt,
+        max_chars=100_000,
+        max_tokens=1200,
+        encoding_name="o200k_base",
+    )
+    user_prompt = replace_search_result_placeholders(template, limited) + JSON_OUTPUT_INSTRUCTION
+
+    assert limited["合同"]
+    assert count_tokens(user_prompt, "o200k_base") + count_tokens(
+        system_prompt, "o200k_base"
+    ) <= 1200
+
+
+def test_prompt_evidence_keeps_legacy_character_ceiling():
+    from service.extraction_service import _fit_prompt_result_texts
+
+    limited = _fit_prompt_result_texts(
+        "<search_result>甲</search_result><search_result>乙</search_result>",
+        {"甲": "A" * 30, "乙": "B" * 30},
+        max_chars=17,
+        max_tokens=100_000,
+        encoding_name="o200k_base",
+    )
+
+    assert sum(map(len, limited.values())) == 17
+
+
+def test_prompt_fails_instead_of_sending_over_budget_static_instructions():
+    import pytest
+
+    from service.extraction_service import _fit_prompt_result_texts
+
+    with pytest.raises(ValueError, match="已停止发送请求"):
+        _fit_prompt_result_texts(
+            "固定指令。<search_result>合同</search_result>",
+            {"合同": "证据" * 100},
+            max_tokens=100,
+            encoding_name="o200k_base",
+        )
+
+
+def test_table_match_prompt_fails_instead_of_returning_over_budget_prompt():
+    import pytest
+
+    from service.extraction_service import _fit_table_match_prompt
+
+    with pytest.raises(ValueError, match="已停止发送请求"):
+        _fit_table_match_prompt(
+            [], "合同", 0, "固定规则" * 100, 20, "o200k_base"
+        )
+
+
+def test_section_match_prompt_preserves_the_token_budget():
+    from service.extraction_service import (
+        _estimate_prompt_message_tokens,
+        _fit_section_match_prompt,
+    )
+
+    prompt = _fit_section_match_prompt(
+        [f"{index}. 第{index}章 项目背景与实施方案" for index in range(1, 200)],
+        "项目背景",
+        5,
+        None,
+        180,
+        "o200k_base",
+    )
+
+    assert _estimate_prompt_message_tokens(
+        {"role": "user", "content": prompt}, "o200k_base"
+    ) <= 180
+    assert "1. 第1章" in prompt
+
+
+async def test_extract_text_field_applies_configured_token_budget(monkeypatch):
+    from types import SimpleNamespace
+
+    from service import extraction_service
+    from utils.config import AppConfig, get_config, replace_config
+    from utils.tokenizer import count_tokens
+
+    previous = get_config()
+    replace_config(AppConfig(
+        extraction={"max_context_length": 50_000, "max_context_tokens": 600},
+        tokenizer={"encoding": "o200k_base"},
+    ))
+    captured = {}
+
+    async def search_context(*_args, **_kwargs):
+        return [{
+            "keyword": "合同", "context": "合同履约和金额约定。" * 1000,
+            "start_pos": 0, "end_pos": 10,
+        }]
+
+    async def keep_candidates(_field, _search_type, _config, candidates):
+        return candidates
+
+    async def fake_chat_completion(prompt, **kwargs):
+        captured["prompt"] = prompt
+        captured["messages"] = kwargs.get("messages")
+        return '{"reason":"已核对","value":"有效","pages":[]}'
+
+    monkeypatch.setattr(extraction_service, "search_context", search_context)
+    monkeypatch.setattr(extraction_service, "_rerank_text_candidates", keep_candidates)
+    monkeypatch.setattr(extraction_service, "chat_completion", fake_chat_completion)
+    field = SimpleNamespace(
+        field_id="field-token-budget",
+        search_type="context",
+        search_config={},
+        use_llm=1,
+        text_extract_prompt="依据：<search_result>合同</search_result>",
+        text_system_prompt="",
+        extra_params=None,
+    )
+    snapshot = SimpleNamespace(content="原文", page_mapping=[], chunks=[], vector_index=None)
+
+    try:
+        value, _reason, refs, _pages = await extraction_service.extract_text_field(
+            "file-token-budget", field, snapshot
+        )
+    finally:
+        replace_config(previous)
+
+    assert value == "有效"
+    assert count_tokens(captured["prompt"], "o200k_base") <= 600
+    assert len(refs["_texts"]["合同"]) < len("合同履约和金额约定。" * 1000)
+
+
 def test_build_text_source_refs_legacy_mapping_no_bboxes_key():
     """老 mapping 无 bbox → ref 不带 bboxes 键。"""
     from service.extraction_service import _build_text_source_refs

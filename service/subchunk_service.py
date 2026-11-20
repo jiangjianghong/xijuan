@@ -14,6 +14,7 @@ from __future__ import annotations
 from typing import Dict, List
 
 from service.chunk_service import split_text_with_positions
+from utils.tokenizer import count_tokens
 
 # 子块目标长度。取父块 512 的 1/4：足够让单个语义单元独占一个向量，
 # 又不至于短到只剩孤立词组。
@@ -33,7 +34,12 @@ def _is_table_chunk(chunk_content: str) -> bool:
     return "<table>" in chunk_content.lower()
 
 
-def split_into_subchunks(parent_chunks: List[Dict]) -> List[Dict]:
+def split_into_subchunks(
+    parent_chunks: List[Dict],
+    *,
+    length_unit: str = "characters",
+    encoding_name: str | None = None,
+) -> List[Dict]:
     """把父块切成子块，供向量化使用。
 
     Args:
@@ -55,13 +61,15 @@ def split_into_subchunks(parent_chunks: List[Dict]) -> List[Dict]:
 
         parent_id = parent["chunk_id"]
 
-        if _is_table_chunk(text) or len(text) <= SUBCHUNK_SIZE:
+        text_size = count_tokens(text, encoding_name) if length_unit == "tokens" else len(text)
+        if _is_table_chunk(text) or text_size <= SUBCHUNK_SIZE:
             pieces = [text]
         else:
             pieces = [
                 piece
                 for piece, _start, _end in split_text_with_positions(
-                    text, SUBCHUNK_SIZE, 0, SUBCHUNK_SEPARATORS
+                    text, SUBCHUNK_SIZE, 0, SUBCHUNK_SEPARATORS,
+                    length_unit=length_unit, encoding_name=encoding_name,
                 )
                 if piece.strip()
             ]

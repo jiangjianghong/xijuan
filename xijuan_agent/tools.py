@@ -21,6 +21,7 @@ from service.extraction_service import (
 from service.extraction_snapshot import FileExtractionSnapshot
 from service.file_vector_index import FileVectorIndex, load_file_vector_index
 from utils.config import get_config
+from utils.tokenizer import count_tokens
 from utils.vl_client import pdf_path, render_pages_to_b64
 from utils.web_search import bocha_web_search
 
@@ -62,6 +63,8 @@ class AgentToolContext:
     file_name: str = ""
     files: dict[str, AgentFileContext] = dataclass_field(default_factory=dict)
     tool_result_max_chars: int = DEFAULT_RESULT_MAX_CHARS
+    tool_result_max_tokens: int | None = None
+    encoding_name: str | None = None
     vector_index: FileVectorIndex | None = None
     vector_index_loaded: bool = False
     vector_index_error: str | None = None
@@ -216,15 +219,29 @@ def _keywords(value: Any) -> list[str]:
     return result
 
 
-def _json_result(value: Any, max_chars: int = DEFAULT_RESULT_MAX_CHARS) -> str:
-    """限制最终 JSON 字符数，保留来源与截断标记，避免重复包装长正文。"""
+def _json_result(
+    value: Any,
+    max_chars: int = DEFAULT_RESULT_MAX_CHARS,
+    max_tokens: int | None = None,
+    *,
+    encoding_name: str | None = None,
+) -> str:
+    """限制最终 JSON 的字符数和可选 Token 数，保留来源与截断标记。"""
     def encode(item: Any) -> str:
         return json.dumps(item, ensure_ascii=False, default=str, separators=(",", ":"))
 
     serialized = encode(value)
-    if len(serialized) <= max_chars:
+    def within_limits(text: str) -> bool:
+        return len(text) <= max_chars and (
+            max_tokens is None or count_tokens(text, encoding_name) <= max_tokens
+        )
+
+    if within_limits(serialized):
         return serialized
-    message = f"工具结果超过 {max_chars} 字符，已截断；可缩小检索范围或调高 Agent 设置中的单次工具结果上限。"
+    limits = [f"{max_chars} 字符"]
+    if max_tokens is not None:
+        limits.append(f"{max_tokens} Token")
+    message = f"工具结果超过 {' / '.join(limits)} 上限，已截断；可缩小检索范围或调整 Agent 工具结果上限。"
     text_key = next((key for key in ("content", "table_content", "error") if isinstance(value, dict) and isinstance(value.get(key), str)), None)
     if text_key:
         result = {**value, "truncated": True, "message": message}
@@ -247,14 +264,14 @@ def _json_result(value: Any, max_chars: int = DEFAULT_RESULT_MAX_CHARS) -> str:
         text, key = serialized, "preview"
     result[key] = ""
     # 极小预算或超长来源名称时退化为有明确标记的预览，保证 JSON 始终有效。
-    if len(encode(result)) > max_chars:
+    if not within_limits(encode(result)):
         result = {"truncated": True, "message": message}
         text, key = serialized, "preview"
     low, high = 0, min(len(text), max_chars)
     while low < high:
         middle = (low + high + 1) // 2
         result[key] = text[:middle]
-        if len(encode(result)) <= max_chars:
+        if within_limits(encode(result)):
             low = middle
         else:
             high = middle - 1
@@ -262,15 +279,26 @@ def _json_result(value: Any, max_chars: int = DEFAULT_RESULT_MAX_CHARS) -> str:
     return encode(result)
 
 
-def limit_tool_output(output: ToolOutput, max_chars: int) -> ToolOutput:
+def limit_tool_output(
+    output: ToolOutput,
+    max_chars: int,
+    max_tokens: int | None = None,
+    *,
+    encoding_name: str | None = None,
+) -> ToolOutput:
     """统一约束普通结果、异常结果及 PDF 文本说明；图片单独保留。"""
-    if len(output.content) <= max_chars:
+    if len(output.content) <= max_chars and (
+        max_tokens is None or count_tokens(output.content, encoding_name) <= max_tokens
+    ):
         return output
     try:
         value = json.loads(output.content)
     except (TypeError, ValueError):
         value = {"content": output.content}
-    return ToolOutput(_json_result(value, max_chars), output.images)
+    return ToolOutput(
+        _json_result(value, max_chars, max_tokens, encoding_name=encoding_name),
+        output.images,
+    )
 
 
 def _parse_page_selection(raw: str, available: list[int]) -> list[int]:
@@ -399,7 +427,10 @@ async def _vector_index(file_context: AgentFileContext, context: AgentToolContex
 
 async def execute_tool(name: str, args: dict[str, Any], context: AgentToolContext) -> ToolOutput:
     def result_json(value: Any) -> str:
-        return _json_result(value, context.tool_result_max_chars)
+        return _json_result(
+            value, context.tool_result_max_chars, context.tool_result_max_tokens,
+            encoding_name=context.encoding_name,
+        )
 
     available_files = context.iter_files()
     if not available_files:
@@ -561,7 +592,12 @@ async def execute_tool(name: str, args: dict[str, Any], context: AgentToolContex
 
     if name == "pdf_reader":
         item = _selected_file(args, context)
-        return limit_tool_output(await _execute_pdf_reader(item, args), context.tool_result_max_chars)
+        return limit_tool_output(
+            await _execute_pdf_reader(item, args),
+            context.tool_result_max_chars,
+            context.tool_result_max_tokens,
+            encoding_name=context.encoding_name,
+        )
 
     raise ValueError(f"未知工具: {name}")
 

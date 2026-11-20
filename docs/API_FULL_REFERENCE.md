@@ -316,7 +316,8 @@ parsing -> tableing -> chunking -> embedding -> extracting -> analyzing -> compl
 |  | `api_key` | string | API Key；传 `""` 表示本次不发送 `Authorization` |
 |  | `timeout` | integer >= 1 | 单次文本模型请求超时秒数 |
 |  | `retry_count` | integer >= 1 | 最大请求尝试次数，包含首次调用；`1` 表示不重试 |
-|  | `max_context_length` | integer >= 1 | 表名识别未独立配置长度时使用的前文字符上限；不会统一截断所有字段抽取提示词 |
+|  | `max_context_length` | integer >= 1 | 检索证据兼容字符上限；同时作为表名上文的字符上限 |
+|  | `max_context_tokens` | integer >= 1 | 使用设置页当前 `tokenizer.encoding` 估算完整抽取提示词预算，超限时裁剪证据；固定提示词已超限则停止请求 |
 |  | `temperature` | number >= 0 | 采样温度 |
 |  | `top_p` | number 0..1 或 null | nucleus sampling；`null` 表示不发送该参数 |
 |  | `extra_params` | object | 按键合并到请求顶层；可按供应商要求包含嵌套的 `extra_body` |
@@ -324,6 +325,7 @@ parsing -> tableing -> chunking -> embedding -> extracting -> analyzing -> compl
 |  | `model` | string | judge/custom 模型 |
 |  | `api_key` | string | API Key；空字符串不发送鉴权头 |
 |  | `retry_count` | integer >= 1 | 最大请求尝试次数，包含首次调用；`1` 表示不重试 |
+|  | `max_context_tokens` | integer >= 1 | judge/custom 最终提示词 Token 上限；超限时拒绝发送，不截断依赖字段值 |
 |  | `temperature` | number >= 0 | 采样温度 |
 |  | `top_p` | number 0..1 或 null | nucleus sampling；`null` 表示不发送该参数 |
 |  | `extra_params` | object | 按键合并到请求顶层；可按供应商要求包含嵌套的 `extra_body` |
@@ -339,6 +341,7 @@ parsing -> tableing -> chunking -> embedding -> extracting -> analyzing -> compl
 |  | `timeout` | integer >= 1 或 null | 单次请求超时秒数；`null` 时继承 extraction.timeout |
 |  | `retry_count` | integer >= 1 或 null | 包含首次调用的最大尝试次数；`null` 时继承 extraction.retry_count |
 |  | `max_context_length` | integer >= 1 或 null | 表名前文字符上限；`null` 时继承 extraction.max_context_length |
+|  | `max_context_tokens` | integer >= 1 或 null | 表名校验上下文 Token 上限；`null` 时继承 extraction.max_context_tokens |
 |  | `max_context_lines` | integer >= 1 或 null | 表名前文行数上限；`null` 时使用 3 行 |
 |  | `temperature` | number >= 0 或 null | `null` 时继承本次调用的 extraction.temperature |
 |  | `top_p` | number 0..1 或 null | `null` 时继承本次调用的 extraction.top_p；继承结果仍为 `null` 时不发送 |
@@ -3436,7 +3439,7 @@ curl "http://localhost:5019/settings/session"   --cookie "session=<session_token
 
 ### 8.3 `GET /settings/config` 读取运行时配置
 
-读取当前运行时配置，敏感字段（如 API key）只返回是否已配置。
+读取当前运行时配置，敏感字段（如 API key）只返回是否已配置。设置响应中的 `options.tokenizer.encoding` 由本地可加载的编码文件动态生成。
 
 | 项 | 说明 |
 |---|---|
@@ -3455,7 +3458,7 @@ curl "http://localhost:5019/settings/session"   --cookie "session=<session_token
 
 **说明：**
 
-- 允许读取的节：`mineru`, `chunking`, `embedding`, `extraction`, `table_name_validation`, `analysis`, `vl_model`, `web_search`, `storage`
+- 允许读取的节包括 `tokenizer`；本地可用编码通过 `options.tokenizer.encoding` 返回，编码目录和元数据格式见 `tokenizers/tiktoken/README.md`
 - 敏感字段（`api_key`, `password` 等）返回 `{"configured": true/false}`
 - `embedding` 只返回 `base_url`, `api_key`, `model_name`
 - 未登录返回 401
@@ -3519,6 +3522,7 @@ curl "http://localhost:5019/settings/config?sections=embedding,vl_model"   --coo
 - 使用 `ruamel.yaml` 保留 YAML 注释和顺序
 - 先验证完整配置（Pydantic），再原子替换文件
 - 更新后立即生效，正在执行的任务不受影响
+- 更新 `tokenizer.encoding` 时校验词表和元数据；设置页可从本地可用选项中切换，新请求立即使用新编码
 - 配置错误返回 400，未登录返回 401
 
 请求示例：
@@ -4824,10 +4828,19 @@ calc 更短：`input_values → resolved_expression → result → done`。事�
 
 | 配置项 | 类型 | 默认值 | 含义 |
 |---|---|---|---|
-| `chunk_size` | 整数 | `512` | 目标分块大小（字符） |
-| `chunk_overlap` | 整数 | `50` | 相邻分块的重叠字符数 |
-| `max_chunk_size` | 整数 | `2048` | 分块最大字符数；超长表格另按 `</tr>`/`</td>`/`\n` 边界再切 |
+| `chunk_size` | 整数 | `512` | 目标分块大小，单位由 `length_unit` 决定 |
+| `chunk_overlap` | 整数 | `50` | 相邻分块的重叠大小，单位由 `length_unit` 决定 |
+| `max_chunk_size` | 整数 | `2048` | 分块最大大小，单位由 `length_unit` 决定 |
+| `length_unit` | 字符串 | `characters` | `characters` 保持旧行为；`tokens` 按当前本地 Token 编码分块 |
 | `separators` | 字符串数组 | `["\n\n", "\n", "。", " "]` | 递归切分时按优先级依次尝试的分隔符 |
+
+#### tokenizer — 本地 Token 计数
+
+| 配置项 | 类型 | 默认值 | 含义 |
+|---|---|---|---|
+| `encoding` | 字符串 | `o200k_base` | 设置页从 `tokenizers/tiktoken/` 中可加载的编码动态生成选项；保存后新请求即时生效 |
+
+每种编码需要同名 `.tiktoken` 词表和 `.json` 元数据。运行时只从本地加载，不联网下载。该估算不保证等同于远端模型 tokenizer、消息封装或多模态图片计费；目录格式见 `tokenizers/tiktoken/README.md`。
 
 #### embedding — 向量化（OpenAI 兼容 Embedding API）
 
@@ -4841,7 +4854,7 @@ calc 更短：`input_values → resolved_expression → result → done`。事�
 | `timeout` | 整数 | `60` | 请求超时（秒） |
 | `retry_count` | 整数 | `3` | 失败重试次数 |
 
-> 单条文本超过 **8192 字符**会在向量化前截断。
+> 单条文本超过 **8192 Token**会在向量化前按当前本地编码截断；远端 Embedding 模型的 tokenizer 可能不同。
 
 #### milvus — 向量数据库
 
@@ -4879,7 +4892,8 @@ calc 更短：`input_values → resolved_expression → result → done`。事�
 | `llm_api_key` | 字符串 | `""` | API 密钥 |
 | `llm_timeout` | 整数 | `60` | 请求超时（秒） |
 | `llm_retry_count` | 整数 | `3` | 失败重试次数；指数退避，4xx（除 429）不重试 |
-| `max_context_length` | 整数 | `4096` | 注入 prompt 的检索文本字符上限，超长从末尾截断 |
+| `max_context_length` | 整数 | `4096` | 注入 prompt 的检索证据字符硬上限 |
+| `max_context_tokens` | 整数 | `4096` | 最终抽取提示词的本地 Token 估算上限，按当前编码计数并裁剪证据 |
 | `extra_params` | 对象 | `{}` | 按键合并到请求顶层。示例: `{"enable_thinking":true}`；供应商需要嵌套时可写 `{"extra_body":{"chat_template_kwargs":{"enable_thinking":false}}}` |
 
 #### table_name_validation — 表名校验 LLM（tableing 阶段，独立且可回退）
@@ -4894,6 +4908,7 @@ calc 更短：`input_values → resolved_expression → result → done`。事�
 | `llm_timeout` | 整数 / null | `null` | 为空回退 `extraction.llm_timeout` |
 | `llm_retry_count` | 整数 / null | `null` | 为空回退 `extraction.llm_retry_count` |
 | `max_context_length` | 整数 / null | `null` | 表名上文取样的字符上限；为空回退 `extraction.max_context_length` |
+| `max_context_tokens` | 整数 / null | `null` | 表名校验上下文 Token 上限；为空回退 `extraction.max_context_tokens` |
 | `max_context_lines` | 整数 / null | `null` | 表格前用于推断表名的上文行数；为空按 `3` |
 | `max_concurrency` | 整数 / null | `null` | 表名校验的并发上限；为空按 `1` |
 | `extra_params` | 对象 / null | `null` | 按键合并到请求顶层；只有未设置 `enable_thinking` 时会继承 extraction 中该键，其它参数不继承 |
@@ -4902,6 +4917,7 @@ calc 更短：`input_values → resolved_expression → result → done`。事�
 
 | 配置项 | 类型 | 默认值 | 含义 |
 |---|---|---|---|
+| `max_context_tokens` | 整数 | `20000` | judge/custom 最终提示词的本地 Token 估算上限；超限时停止请求，不截断依赖字段证据 |
 | `calc_precision` | 整数 | `2` | `calc` 规则 numexpr 计算结果保留的小数位 |
 | `judge_timeout` | 整数 | `60` | 分析阶段单次 LLM 请求超时（秒）。覆盖 `judge` 与 `custom` 两种规则，正式与调试路径共用；`calc` 走 numexpr 不调模型，不受影响 |
 
@@ -4942,6 +4958,7 @@ calc 更短：`input_values → resolved_expression → result → done`。事�
 | `timeout` | 整数 | `10` | 请求超时（秒） |
 | `retry_count` | 整数 | `2` | 失败重试次数 |
 | `max_result_length` | 整数 | `4000` | 注入 prompt 的搜索文本字符上限，超长从末尾截断 |
+| `max_result_tokens` | 整数 | `4000` | 注入 prompt 的搜索文本 Token 上限，按当前 `tokenizer.encoding` 截断 |
 
 > 搜索失败不致命：占位符替换为失败提示后继续判断。溯源存 `source_refs._web_search`。
 

@@ -64,6 +64,12 @@ from utils.page_mapping import (
 )
 from utils.text_utils import normalize_cjk_quotes, salvage_value_reason
 from utils.prompt_contract import REASON_FIRST_VALUE_CONSTRAINT
+from utils.tokenizer import (
+    count_tokens,
+    encoding_name_for,
+    estimate_message_tokens,
+    truncate_text_to_tokens,
+)
 
 
 # ── JSON 解析辅助 ────────────────────────────────────────────
@@ -1545,17 +1551,21 @@ async def search_section(
 
     # LLM 匹配：一次性给出所有章节标题列表，让模型返回匹配的序号
     if match_type == "llm" and section_pattern:
-        section_list = "\n".join(
+        section_lines = [
             f"{i + 1}. {section.number} {section.title}"
             for i, section in enumerate(sections)
-        )
-        prompt = build_section_match_prompt(
-            section_list,
-            section_pattern,
-            len(sections) if candidate_only else max_results,
-            config.get("section_match_prompt"),
-        )
+        ]
         try:
+            runtime_config = get_config()
+            extraction_config = resolve_model_config(runtime_config).extraction
+            prompt = _fit_section_match_prompt(
+                section_lines,
+                section_pattern,
+                len(sections) if candidate_only else max_results,
+                config.get("section_match_prompt"),
+                extraction_config.max_context_tokens,
+                encoding_name_for(runtime_config),
+            )
             response = await chat_completion(prompt)
             indices = [int(x) for x in re.findall(r"\d+", response)]
             for idx in indices:
@@ -2024,6 +2034,128 @@ pages 为你得出该值时实际参考的页码列表（整数数组）。检�
 """
 
 
+def _fit_prompt_result_texts(
+    prompt_template: str,
+    results_by_label: Dict[str, str],
+    *,
+    system_prompt: str = "",
+    max_chars: int | None = None,
+    max_tokens: int | None = None,
+    encoding_name: str | None = None,
+) -> Dict[str, str]:
+    """裁剪注入证据；字符上限保持兼容，Token 上限按完整提示词核算。"""
+    source = {label: text for label, text in results_by_label.items() if text}
+    total_chars = sum(map(len, source.values()))
+    if max_chars and total_chars > max_chars:
+        remaining = max_chars
+        bounded: Dict[str, str] = {}
+        for index, (label, text) in enumerate(source.items()):
+            allocation = (
+                remaining if index == len(source) - 1
+                else min(remaining, max_chars * len(text) // total_chars)
+            )
+            bounded[label] = text[:allocation]
+            remaining -= allocation
+        source = bounded
+
+    def request_tokens(candidate: Dict[str, str]) -> int:
+        user_prompt = replace_search_result_placeholders(
+            prompt_template, candidate
+        ) + JSON_OUTPUT_INSTRUCTION
+        messages = ([{"role": "system", "content": system_prompt}] if system_prompt else [])
+        messages.append({"role": "user", "content": user_prompt})
+        return sum(_estimate_prompt_message_tokens(message, encoding_name) for message in messages)
+
+    if not max_tokens or request_tokens(source) <= max_tokens:
+        return source
+
+    token_counts = {label: count_tokens(text, encoding_name) for label, text in source.items()}
+
+    def scaled(ratio: int) -> Dict[str, str]:
+        return {
+            label: truncate_text_to_tokens(
+                text, token_counts[label] * ratio // 1000, encoding_name=encoding_name
+            )
+            for label, text in source.items()
+        }
+
+    low, high = 0, 1000
+    best = scaled(0)
+    if request_tokens(best) > max_tokens:
+        raise ValueError("字段提示词固定内容已超过 max_context_tokens，已停止发送请求")
+    while low < high:
+        middle = (low + high + 1) // 2
+        candidate = scaled(middle)
+        if request_tokens(candidate) <= max_tokens:
+            low, best = middle, candidate
+        else:
+            high = middle - 1
+    return best
+
+
+def _estimate_prompt_message_tokens(message: Dict[str, str], encoding_name: str) -> int:
+    return estimate_message_tokens(message, encoding_name)
+
+
+def _fit_table_match_prompt(
+    table_lines: List[str],
+    query_desc: str,
+    total_tables: int,
+    custom_prompt: str | None,
+    max_tokens: int,
+    encoding_name: str,
+) -> str:
+    """按完整提示词预算保留尽可能多的完整表名行。"""
+    low, high = 0, len(table_lines)
+    best = build_table_match_prompt("", query_desc, total_tables, custom_prompt)
+    if _estimate_prompt_message_tokens({"role": "user", "content": best}, encoding_name) > max_tokens:
+        raise ValueError("表格匹配提示词固定内容超过 max_context_tokens，已停止发送请求")
+    while low < high:
+        middle = (low + high + 1) // 2
+        candidate = build_table_match_prompt(
+            "\n".join(table_lines[:middle]), query_desc, total_tables, custom_prompt
+        )
+        if _estimate_prompt_message_tokens(
+            {"role": "user", "content": candidate}, encoding_name
+        ) <= max_tokens:
+            low, best = middle, candidate
+        else:
+            high = middle - 1
+    if low < len(table_lines):
+        logger.warning("表格匹配候选过多，按 max_context_tokens 保留前 {} / {} 项", low, len(table_lines))
+    return best
+
+
+def _fit_section_match_prompt(
+    section_lines: List[str],
+    query: str,
+    max_results: int,
+    custom_prompt: str | None,
+    max_tokens: int,
+    encoding_name: str,
+) -> str:
+    """在 Token 预算内保留尽可能多的章节标题。"""
+    best = build_section_match_prompt("", query, max_results, custom_prompt)
+    if _estimate_prompt_message_tokens({"role": "user", "content": best}, encoding_name) > max_tokens:
+        raise ValueError("章节匹配提示词固定内容超过 max_context_tokens，已停止发送请求")
+
+    low, high = 0, len(section_lines)
+    while low < high:
+        middle = (low + high + 1) // 2
+        candidate = build_section_match_prompt(
+            "\n".join(section_lines[:middle]), query, max_results, custom_prompt
+        )
+        if _estimate_prompt_message_tokens(
+            {"role": "user", "content": candidate}, encoding_name
+        ) <= max_tokens:
+            low, best = middle, candidate
+        else:
+            high = middle - 1
+    if low < len(section_lines):
+        logger.warning("章节匹配候选过多，按 max_context_tokens 保留前 {} / {} 项", low, len(section_lines))
+    return best
+
+
 async def _extract_page_field(
     content: str,
     page_mapping: List[Dict[str, Any]],
@@ -2168,11 +2300,22 @@ async def _extract_page_field(
         logger.warning("字段 {} 的 text_extract_prompt 缺少占位符", field.field_id)
         return "", "", None, []
 
+    system_prompt = (field.text_system_prompt or "").strip()
+    runtime_config = get_config()
+    extraction_config = resolve_model_config(runtime_config).extraction
+    results_text_by_label = _fit_prompt_result_texts(
+        prompt_template,
+        results_text_by_label,
+        system_prompt=system_prompt,
+        max_chars=extraction_config.max_context_length,
+        max_tokens=extraction_config.max_context_tokens,
+        encoding_name=encoding_name_for(runtime_config),
+    )
+    source_refs["_texts"] = results_text_by_label
     llm_input = replace_search_result_placeholders(prompt_template, results_text_by_label)
     llm_input += JSON_OUTPUT_INSTRUCTION
 
     try:
-        system_prompt = (field.text_system_prompt or "").strip()
         if system_prompt:
             messages = [
                 {"role": "system", "content": system_prompt},
@@ -2398,17 +2541,22 @@ async def extract_table_field(
     # LLM 匹配：一次性给出所有表格名列表，让模型返回匹配的序号
     if match_type == "llm" and keywords:
         query_desc = "、".join(keywords)
-        table_list = "\n".join(
+        table_lines = [
             f"{i + 1}. {table.table_name or f'表格{table.table_index}'}"
             for i, table in enumerate(tables)
-        )
-        prompt = build_table_match_prompt(
-            table_list,
-            query_desc,
-            len(tables),
-            getattr(field, "table_match_prompt", None),
-        )
+        ]
+        runtime_config = get_config()
+        extraction_config = resolve_model_config(runtime_config).extraction
+        custom_prompt = getattr(field, "table_match_prompt", None)
         try:
+            prompt = _fit_table_match_prompt(
+                table_lines,
+                query_desc,
+                len(tables),
+                custom_prompt,
+                extraction_config.max_context_tokens,
+                encoding_name_for(runtime_config),
+            )
             response = await chat_completion(prompt)
             # 解析序号：提取所有整数
             indices = [int(x) for x in re.findall(r"\d+", response)]
@@ -2466,12 +2614,23 @@ async def extract_table_field(
         logger.warning("字段 {} 的 table_extract_prompt 缺少占位符", field.field_id)
         return "", "", None, []
 
+    system_prompt = (field.table_system_prompt or "").strip()
+    runtime_config = get_config()
+    extraction_config = resolve_model_config(runtime_config).extraction
+    results_text_by_label = _fit_prompt_result_texts(
+        prompt_template,
+        results_text_by_label,
+        system_prompt=system_prompt,
+        max_chars=extraction_config.max_context_length,
+        max_tokens=extraction_config.max_context_tokens,
+        encoding_name=encoding_name_for(runtime_config),
+    )
+    source_refs["_texts"] = results_text_by_label
     llm_input = replace_search_result_placeholders(prompt_template, results_text_by_label)
     llm_input += JSON_OUTPUT_INSTRUCTION
 
     # 调用 LLM 提取
     try:
-        system_prompt = (field.table_system_prompt or "").strip()
         if system_prompt:
             messages = [
                 {"role": "system", "content": system_prompt},
@@ -2664,12 +2823,23 @@ async def extract_text_field(
         logger.warning("字段 {} 的 text_extract_prompt 缺少占位符", field.field_id)
         return "", "", None, []
 
+    system_prompt = (field.text_system_prompt or "").strip()
+    runtime_config = get_config()
+    extraction_config = resolve_model_config(runtime_config).extraction
+    results_text_by_label = _fit_prompt_result_texts(
+        prompt_template,
+        results_text_by_label,
+        system_prompt=system_prompt,
+        max_chars=extraction_config.max_context_length,
+        max_tokens=extraction_config.max_context_tokens,
+        encoding_name=encoding_name_for(runtime_config),
+    )
+    source_refs["_texts"] = results_text_by_label
     llm_input = replace_search_result_placeholders(prompt_template, results_text_by_label)
     llm_input += JSON_OUTPUT_INSTRUCTION
 
     # 调用 LLM 提取
     try:
-        system_prompt = (field.text_system_prompt or "").strip()
         if system_prompt:
             messages = [
                 {"role": "system", "content": system_prompt},
@@ -3147,14 +3317,26 @@ async def _hybrid_extract_evidence(
     field: ExtractionField, evidence: str, refs: Dict[str, Any], *, capture_debug: bool = False,
 ) -> AsyncIterator[Dict[str, Any]]:
     """统一证据注入和模型请求，事件中的提示词就是实际请求内容。"""
-    refs["_texts"] = {"混合检索结果": evidence} if evidence else {}
-    yield _hybrid_search_event(refs)
     if not evidence or _is_llm_disabled(field):
+        refs["_texts"] = {"混合检索结果": evidence} if evidence else {}
+        yield _hybrid_search_event(refs)
         yield _hybrid_result_event(evidence, NO_LLM_REASON if evidence else "", refs, [])
         return
     prompt = field.text_extract_prompt or field.table_extract_prompt or ""
-    user_prompt = replace_search_result_placeholders(prompt, refs["_texts"]) + JSON_OUTPUT_INSTRUCTION
     system_prompt = (field.text_system_prompt or field.table_system_prompt or "").strip()
+    runtime_config = get_config()
+    extraction_config = resolve_model_config(runtime_config).extraction
+    refs["_texts"] = _fit_prompt_result_texts(
+        prompt,
+        {"混合检索结果": evidence},
+        system_prompt=system_prompt,
+        max_chars=extraction_config.max_context_length,
+        max_tokens=extraction_config.max_context_tokens,
+        encoding_name=encoding_name_for(runtime_config),
+    )
+    evidence = refs["_texts"].get("混合检索结果", "")
+    yield _hybrid_search_event(refs)
+    user_prompt = replace_search_result_placeholders(prompt, refs["_texts"]) + JSON_OUTPUT_INSTRUCTION
     yield {"event": "prompt", "data": {"system_prompt": system_prompt, "user_prompt": user_prompt}}
     try:
         parts = []
@@ -4021,24 +4203,28 @@ async def test_field_extraction_stream(
                 # LLM 匹配：一次性给出所有表格名列表，让模型返回匹配的序号
                 if match_type == "llm" and keywords:
                     query_desc = "、".join(keywords)
-                    table_list = "\n".join(
+                    table_lines = [
                         f"{i + 1}. {table.table_name or f'表格{table.table_index}'}"
                         for i, table in enumerate(tables)
-                    )
-                    llm_match_prompt = build_table_match_prompt(
-                        table_list,
-                        query_desc,
-                        len(tables),
-                        getattr(field, "table_match_prompt", None),
-                    )
-                    yield {
-                        "event": "match_llm",
-                        "data": {
-                            "step": "prompt",
-                            "prompt": llm_match_prompt,
-                        },
-                    }
+                    ]
+                    runtime_config = get_config()
+                    extraction_config = resolve_model_config(runtime_config).extraction
                     try:
+                        llm_match_prompt = _fit_table_match_prompt(
+                            table_lines,
+                            query_desc,
+                            len(tables),
+                            getattr(field, "table_match_prompt", None),
+                            extraction_config.max_context_tokens,
+                            encoding_name_for(runtime_config),
+                        )
+                        yield {
+                            "event": "match_llm",
+                            "data": {
+                                "step": "prompt",
+                                "prompt": llm_match_prompt,
+                            },
+                        }
                         match_parts = []
                         async for part in chat_completion_stream_events(llm_match_prompt):
                             step = "reasoning_delta" if part["type"] == "reasoning" else "delta"
@@ -4299,6 +4485,16 @@ async def test_field_extraction_stream(
                 yield {"event": "error", "data": {"message": "提示词模板缺少 <search_result>...</search_result> 占位符"}}
                 return
 
+            runtime_config = get_config()
+            extraction_config = resolve_model_config(runtime_config).extraction
+            results_by_label = _fit_prompt_result_texts(
+                prompt_template,
+                results_by_label,
+                system_prompt=system_prompt,
+                max_chars=extraction_config.max_context_length,
+                max_tokens=extraction_config.max_context_tokens,
+                encoding_name=encoding_name_for(runtime_config),
+            )
             user_prompt = replace_search_result_placeholders(prompt_template, results_by_label)
             user_prompt += JSON_OUTPUT_INSTRUCTION
 

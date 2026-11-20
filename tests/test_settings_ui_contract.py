@@ -32,6 +32,7 @@ def test_settings_script_defines_all_groups_and_secret_actions():
     for group in (
         "mineru",
         "chunking",
+        "tokenizer",
         "embedding",
         "extraction",
         "table_name_validation",
@@ -49,6 +50,8 @@ def test_settings_script_defines_all_groups_and_secret_actions():
     assert "['extra_params', '附加参数', 'json'" in agent_fields
     assert "['tool_result_max_chars', '单次工具结果上限', 'number'" in agent_fields
     assert "默认 20000" in agent_fields
+    assert "dynamic: true" in script
+    assert "max_context_tokens" in script
 
 
 def test_api_client_exposes_settings_methods_and_error_status():

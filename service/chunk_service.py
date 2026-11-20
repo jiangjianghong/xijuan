@@ -12,6 +12,7 @@ from model.tables import FileChunk
 from utils.config import get_config
 from utils.file_utils import generate_chunk_id
 from utils.page_mapping import lookup_page_num
+from utils.tokenizer import count_tokens, encoding_name_for, truncate_text_to_tokens
 
 
 def _normalize_chunk_overlap(chunk_size: int, chunk_overlap: int) -> int:
@@ -26,13 +27,33 @@ def _normalize_chunk_overlap(chunk_size: int, chunk_overlap: int) -> int:
     return min(chunk_overlap, chunk_size - 1)
 
 
+def _text_size(text: str, length_unit: str, encoding_name: str | None) -> int:
+    return count_tokens(text, encoding_name) if length_unit == "tokens" else len(text)
+
+
+def _prefix_char_count(text: str, max_size: int, length_unit: str, encoding_name: str | None) -> int:
+    if length_unit != "tokens":
+        return min(len(text), max_size)
+    prefix_length = len(truncate_text_to_tokens(text, max_size, encoding_name=encoding_name))
+    return max(1, prefix_length) if text else 0
+
+
+def _suffix_text(text: str, max_size: int, length_unit: str, encoding_name: str | None) -> str:
+    if length_unit == "tokens":
+        return truncate_text_to_tokens(text, max_size, side="end", encoding_name=encoding_name)
+    return text[-max_size:] if max_size else ""
+
+
 def split_text(
     text: str,
     chunk_size: int,
     chunk_overlap: int,
     separators: List[str],
+    *,
+    length_unit: str = "characters",
+    encoding_name: str | None = None,
 ) -> List[str]:
-    """递归字符分割器：按分隔符优先级分块文本。
+    """按分隔符优先级递归分块；可按字符或所选编码的 token 计量。
 
     Args:
         text: 待分块文本。
@@ -48,7 +69,7 @@ def split_text(
     if not text:
         return []
 
-    if len(text) <= chunk_size:
+    if _text_size(text, length_unit, encoding_name) <= chunk_size:
         return [text]
 
     # 尝试按当前分隔符分割
@@ -60,14 +81,18 @@ def split_text(
 
             for split in splits:
                 candidate = current_chunk + (sep if current_chunk else "") + split
-                if len(candidate) <= chunk_size:
+                if _text_size(candidate, length_unit, encoding_name) <= chunk_size:
                     current_chunk = candidate
                 else:
                     if current_chunk:
                         chunks.append(current_chunk)
                     # 如果单个 split 超过 chunk_size，递归处理
-                    if len(split) > chunk_size:
-                        sub_chunks = split_text(split, chunk_size, chunk_overlap, separators[i + 1:] if i + 1 < len(separators) else [])
+                    if _text_size(split, length_unit, encoding_name) > chunk_size:
+                        sub_chunks = split_text(
+                            split, chunk_size, chunk_overlap,
+                            separators[i + 1:] if i + 1 < len(separators) else [],
+                            length_unit=length_unit, encoding_name=encoding_name,
+                        )
                         chunks.extend(sub_chunks)
                         current_chunk = ""
                     else:
@@ -82,18 +107,18 @@ def split_text(
                 for j, chunk in enumerate(chunks):
                     if j > 0:
                         prev_chunk = chunks[j - 1]
-                        overlap_text = prev_chunk[-safe_overlap:] if len(prev_chunk) > safe_overlap else prev_chunk
+                        overlap_text = _suffix_text(prev_chunk, safe_overlap, length_unit, encoding_name)
                         chunk = overlap_text + sep + chunk
                     overlapped_chunks.append(chunk)
                 return overlapped_chunks
 
             return chunks
 
-    # 没有分隔符可用，强制按字符分割
+    # 没有分隔符可用时，按当前长度单位寻找安全的字符边界。
     chunks = []
     start = 0
     while start < len(text):
-        end = min(start + chunk_size, len(text))
+        end = start + _prefix_char_count(text[start:], chunk_size, length_unit, encoding_name)
         chunks.append(text[start:end])
 
         # 到达尾部后立即结束，避免 end 固定在 len(text) 时死循环
@@ -101,7 +126,8 @@ def split_text(
             break
 
         if safe_overlap > 0:
-            next_start = end - safe_overlap
+            overlap_text = _suffix_text(text[start:end], safe_overlap, length_unit, encoding_name)
+            next_start = end - len(overlap_text)
             # 理论兜底：确保游标单调前进
             start = next_start if next_start > start else end
         else:
@@ -116,8 +142,11 @@ def split_text_with_positions(
     chunk_overlap: int,
     separators: List[str],
     base_offset: int = 0,
+    *,
+    length_unit: str = "characters",
+    encoding_name: str | None = None,
 ) -> List[Tuple[str, int, int]]:
-    """递归分割文本，返回带位置信息的分块。
+    """递归分割文本并返回字符偏移；分块大小可按字符或 token 计量。
 
     Args:
         text: 待分块文本。
@@ -135,7 +164,7 @@ def split_text_with_positions(
     if not text:
         return []
 
-    if len(text) <= chunk_size:
+    if _text_size(text, length_unit, encoding_name) <= chunk_size:
         return [(text, base_offset, base_offset + len(text))]
 
     # 尝试按当前分隔符分割
@@ -154,7 +183,7 @@ def split_text_with_positions(
                 part_end = pos + len(part)
 
                 candidate = current_chunk + (sep if current_chunk else "") + part
-                if len(candidate) <= chunk_size:
+                if _text_size(candidate, length_unit, encoding_name) <= chunk_size:
                     if not current_chunk:
                         current_start = part_start
                     current_chunk = candidate
@@ -169,11 +198,12 @@ def split_text_with_positions(
                         ))
 
                     # 处理超长的 part
-                    if len(part) > chunk_size:
+                    if _text_size(part, length_unit, encoding_name) > chunk_size:
                         sub_chunks = split_text_with_positions(
                             part, chunk_size, chunk_overlap,
                             separators[i + 1:] if i + 1 < len(separators) else [],
-                            base_offset + part_start
+                            base_offset + part_start,
+                            length_unit=length_unit, encoding_name=encoding_name,
                         )
                         chunks_with_pos.extend(sub_chunks)
                         current_chunk = ""
@@ -197,10 +227,9 @@ def split_text_with_positions(
                 for j, (chunk_text, start, end) in enumerate(chunks_with_pos):
                     if j > 0:
                         prev_chunk, prev_start, prev_end = chunks_with_pos[j - 1]
-                        overlap_len = min(safe_overlap, len(prev_chunk))
-                        overlap_text = prev_chunk[-overlap_len:]
+                        overlap_text = _suffix_text(prev_chunk, safe_overlap, length_unit, encoding_name)
                         new_chunk = overlap_text + sep + chunk_text
-                        new_start = prev_end - overlap_len
+                        new_start = prev_end - len(overlap_text)
                         overlapped.append((new_chunk, new_start, end))
                     else:
                         overlapped.append((chunk_text, start, end))
@@ -208,11 +237,11 @@ def split_text_with_positions(
 
             return chunks_with_pos
 
-    # 强制字符分割
+    # 强制切分仍以字符索引定位，token 单位只决定每段的末端边界。
     chunks_with_pos: List[Tuple[str, int, int]] = []
     start = 0
     while start < len(text):
-        end = min(start + chunk_size, len(text))
+        end = start + _prefix_char_count(text[start:], chunk_size, length_unit, encoding_name)
         chunk_text = text[start:end]
         chunks_with_pos.append((
             chunk_text,
@@ -225,7 +254,8 @@ def split_text_with_positions(
             break
 
         if safe_overlap > 0:
-            next_start = end - safe_overlap
+            overlap_text = _suffix_text(text[start:end], safe_overlap, length_unit, encoding_name)
+            next_start = end - len(overlap_text)
             # 理论兜底：确保游标单调前进
             start = next_start if next_start > start else end
         else:
@@ -274,10 +304,13 @@ async def chunk_content(
     """
     logger.info("开始分块: {}", file_id)
 
-    cfg = get_config().chunking
+    app_cfg = get_config()
+    cfg = app_cfg.chunking
     chunk_size = cfg.chunk_size
     chunk_overlap = cfg.chunk_overlap
     separators = cfg.separators
+    length_unit = cfg.length_unit
+    encoding_name = encoding_name_for(app_cfg)
 
     # 建立 table_content -> table_name 映射
     table_name_map = {t["table_content"]: t["table_name"] for t in tables}
@@ -300,7 +333,8 @@ async def chunk_content(
                 actual_start = last_end + strip_left
                 text_chunks = split_text_with_positions(
                     text_before, chunk_size, chunk_overlap, separators,
-                    base_offset=actual_start
+                    base_offset=actual_start, length_unit=length_unit,
+                    encoding_name=encoding_name,
                 )
                 all_chunks.extend(text_chunks)
 
@@ -313,12 +347,13 @@ async def chunk_content(
             table_chunk = table_content
 
         # 超长表格需要分块，避免超出 embedding 模型输入长度限制
-        max_embedding_len = 8192
-        if len(table_chunk) > max_embedding_len:
+        max_embedding_tokens = 8192
+        if count_tokens(table_chunk, encoding_name) > max_embedding_tokens:
             table_sub_chunks = split_text_with_positions(
                 table_chunk, chunk_size, chunk_overlap,
                 ["</tr>", "</td>", "\n"],
-                base_offset=start
+                base_offset=start, length_unit=length_unit,
+                encoding_name=encoding_name,
             )
             all_chunks.extend(table_sub_chunks)
         else:
@@ -335,7 +370,8 @@ async def chunk_content(
             actual_start = last_end + strip_left
             text_chunks = split_text_with_positions(
                 text_after, chunk_size, chunk_overlap, separators,
-                base_offset=actual_start
+                base_offset=actual_start, length_unit=length_unit,
+                encoding_name=encoding_name,
             )
             all_chunks.extend(text_chunks)
 
@@ -345,7 +381,8 @@ async def chunk_content(
         strip_left = len(content) - len(content.lstrip())
         all_chunks = split_text_with_positions(
             text_stripped, chunk_size, chunk_overlap, separators,
-            base_offset=strip_left
+            base_offset=strip_left, length_unit=length_unit,
+            encoding_name=encoding_name,
         )
 
     # 构建返回结构

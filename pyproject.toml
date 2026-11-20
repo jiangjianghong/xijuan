@@ -24,6 +24,7 @@ dependencies = [
     "pillow>=10.0.0",
     "ruamel-yaml>=0.18,<0.19",
     "argon2-cffi>=25.1.0",
+    "tiktoken>=0.14.0",
 ]
 
 [dependency-groups]

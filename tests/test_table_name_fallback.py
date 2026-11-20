@@ -5,6 +5,43 @@ import pytest
 import service.table_service as service
 
 
+@pytest.mark.anyio
+async def test_table_name_prompt_respects_complete_token_budget(monkeypatch):
+    from utils.config import AppConfig, get_config, replace_config
+    from utils.tokenizer import count_tokens
+
+    previous = get_config()
+    replace_config(AppConfig(
+        extraction={"max_context_length": 20000, "max_context_tokens": 1000},
+        table_name_validation={"max_context_lines": 3},
+        tokenizer={"encoding": "o200k_base"},
+    ))
+    captured = {}
+
+    async def chat(prompt, **kwargs):
+        captured["prompt"] = prompt
+        return '{"table_name":"投资概算表"}'
+
+    monkeypatch.setattr(service, "chat_completion", chat)
+    try:
+        result = await service._extract_table_name_with_llm(
+            "项目投资概算标题与说明。" * 300,
+            1,
+            "投资概算表",
+            "<table>" + "<tr><td>投资金额</td></tr>" * 300 + "</table>",
+        )
+    finally:
+        replace_config(previous)
+
+    serialized = json.dumps(
+        {"role": "user", "content": captured["prompt"]},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    assert result == "投资概算表"
+    assert count_tokens(serialized, "o200k_base") + 4 <= 1000
+
+
 @pytest.mark.parametrize("response", [None, '{"table_name":"未知"}'])
 @pytest.mark.parametrize("external", [False, True])
 async def test_local_text_precedes_internal_title_on_model_failure(monkeypatch, response, external):

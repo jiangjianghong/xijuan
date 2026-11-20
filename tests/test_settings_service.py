@@ -131,6 +131,7 @@ def test_public_config_only_exposes_allowed_groups_and_secret_status(config_path
     assert set(payload["config"]) == {
         "mineru",
         "chunking",
+        "tokenizer",
         "embedding",
         "extraction",
         "table_name_validation",
@@ -165,6 +166,53 @@ def test_public_config_only_exposes_allowed_groups_and_secret_status(config_path
         "timeout",
         "retry_count",
     ]
+    assert {item["value"] for item in payload["options"]["tokenizer"]["encoding"]} >= {
+        "o200k_base"
+    }
+
+
+def test_tokenizer_encoding_is_selectable_and_hot_applied(config_path: Path, tmp_path: Path, monkeypatch):
+    import json
+    import shutil
+
+    from utils import tokenizer
+    from utils.tokenizer import count_tokens
+
+    alternate_dir = tmp_path / "tiktoken"
+    alternate_dir.mkdir()
+    source_vocab = tokenizer.TOKENIZER_DIR / "o200k_base.tiktoken"
+    source_metadata = tokenizer.TOKENIZER_DIR / "o200k_base.json"
+    shutil.copyfile(source_vocab, alternate_dir / source_vocab.name)
+    shutil.copyfile(source_metadata, alternate_dir / source_metadata.name)
+    shutil.copyfile(source_vocab, alternate_dir / "char_test.tiktoken")
+    metadata = json.loads(source_metadata.read_text(encoding="utf-8"))
+    metadata["name"] = "char_test"
+    metadata["pat_str"] = "(?s)."
+    metadata.pop("pat_str_parts", None)
+    (alternate_dir / "char_test.json").write_text(
+        json.dumps(metadata), encoding="utf-8"
+    )
+    monkeypatch.setattr(tokenizer, "TOKENIZER_DIR", alternate_dir)
+    tokenizer.get_encoding.cache_clear()
+
+    try:
+        service = SettingsService(config_path)
+        before = service.read_public_config()
+        choices = {item["value"] for item in before["options"]["tokenizer"]["encoding"]}
+        assert choices == {"char_test", "o200k_base"}
+
+        updated = service.update_config(
+            base_version=before["version"],
+            changes={"tokenizer": {"encoding": "char_test"}},
+            secrets={},
+        )
+
+        assert updated["config"]["tokenizer"]["encoding"] == "char_test"
+        assert get_config().tokenizer.encoding == "char_test"
+        assert count_tokens("Hello") == 5
+        assert "encoding: char_test" in config_path.read_text(encoding="utf-8")
+    finally:
+        tokenizer.get_encoding.cache_clear()
 
 
 def test_analysis_model_settings_and_secret_are_independent(config_path: Path):

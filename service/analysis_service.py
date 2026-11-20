@@ -33,6 +33,7 @@ from utils.llm_client import chat_completion, chat_completion_stream_events
 from utils.output_schema import render_schema_prompt
 from utils.prompt_contract import REASON_FIRST_RESULT_CONSTRAINT, REASON_FIRST_VALUE_CONSTRAINT
 from utils.text_utils import normalize_cjk_quotes, salvage_reason, salvage_value_reason
+from utils.tokenizer import encoding_name_for, estimate_message_tokens
 from utils.web_search import bocha_web_search
 
 
@@ -374,6 +375,21 @@ def _normalize_judge_result(raw_result: str) -> str:
     return result_raw
 
 
+def _validate_analysis_prompt_budget(messages: list[dict[str, Any]]) -> None:
+    runtime_config = get_config()
+    analysis_config = resolve_model_config(runtime_config).analysis
+    encoding_name = encoding_name_for(runtime_config)
+    estimated_tokens = sum(
+        estimate_message_tokens(message, encoding_name) for message in messages
+    )
+    max_context_tokens = getattr(analysis_config, "max_context_tokens", 20_000)
+    if estimated_tokens > max_context_tokens:
+        raise ValueError(
+            "分析提示词超过 max_context_tokens，已停止发送请求；"
+            "请检查字段内容或调整分析 Token 上限。"
+        )
+
+
 def _salvage_judge_result(response: str) -> tuple[str, str]:
     """从非法 JSON 中按字段名抢救 judge 的 result/reason，兼容字段顺序。"""
     reason = salvage_reason(response)
@@ -422,11 +438,10 @@ async def execute_judge(
     try:
         sys_prompt = (system_prompt or "").strip()
         timeout = resolve_model_config(get_config()).analysis.judge_timeout
+        messages = ([{"role": "system", "content": sys_prompt}] if sys_prompt else [])
+        messages.append({"role": "user", "content": prompt})
+        _validate_analysis_prompt_budget(messages)
         if sys_prompt:
-            messages = [
-                {"role": "system", "content": sys_prompt},
-                {"role": "user", "content": prompt},
-            ]
             response = await chat_completion(
                 "", messages=messages, timeout=timeout,
                 config_group="analysis", **extra_param_kwargs,
@@ -620,11 +635,10 @@ async def execute_custom(
     sys_prompt = (system_prompt or "").strip()
     timeout = resolve_model_config(get_config()).analysis.judge_timeout
     extra_param_kwargs = {"extra_params": extra_params} if extra_params is not None else {}
+    messages = ([{"role": "system", "content": sys_prompt}] if sys_prompt else [])
+    messages.append({"role": "user", "content": prompt})
+    _validate_analysis_prompt_budget(messages)
     if sys_prompt:
-        messages = [
-            {"role": "system", "content": sys_prompt},
-            {"role": "user", "content": prompt},
-        ]
         response = await chat_completion(
             "", messages=messages, timeout=timeout,
             config_group="analysis", **extra_param_kwargs,

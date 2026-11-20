@@ -20,6 +20,7 @@ const SettingsManager = {
         { id: 'concurrency', label: '模型并发', icon: 'gauge', description: '模型通道、业务阶段与单任务并发上限' },
         { id: 'mineru', label: 'MinerU', icon: 'file-scan', description: 'PDF 解析服务与上传限制' },
         { id: 'chunking', label: '文本分块', icon: 'split', description: '文本切分长度、重叠与分隔符' },
+        { id: 'tokenizer', label: 'Token 计算', icon: 'hash', description: '本地 tiktoken 编码标准，供上下文预算和 Token 分块使用' },
         { id: 'table_name_validation', label: '表格名校验', icon: 'table-properties', description: '独立的表格名称识别模型配置' },
         { id: 'extraction', label: '字段提取', icon: 'scan-text', description: '字段提取使用的语言模型' },
         { id: 'analysis', label: '逻辑分析', icon: 'waypoints', description: '独立的分析模型与计算精度，需单独配置服务地址和模型名称' },
@@ -38,10 +39,17 @@ const SettingsManager = {
             ['max_file_size', '单文件上限', 'number', { min: 1, unit: '字节' }],
         ],
         chunking: [
-            ['chunk_size', '目标块大小', 'number', { min: 1, unit: '字符' }],
-            ['chunk_overlap', '块间重叠', 'number', { min: 0, unit: '字符' }],
-            ['max_chunk_size', '最大块大小', 'number', { min: 1, unit: '字符' }],
+            ['chunk_size', '目标块大小', 'number', { min: 1, unit: '跟随分块长度单位' }],
+            ['chunk_overlap', '块间重叠', 'number', { min: 0, unit: '跟随分块长度单位' }],
+            ['max_chunk_size', '最大块大小', 'number', { min: 1, unit: '跟随分块长度单位' }],
+            ['length_unit', '分块长度单位', 'select', { options: [
+                { value: 'characters', label: '字符（兼容现有配置）' },
+                { value: 'tokens', label: 'Token（按当前编码）' },
+            ] }],
             ['separators', '分隔符优先级', 'json', { rows: 3 }],
+        ],
+        tokenizer: [
+            ['encoding', '计算编码', 'select', { dynamic: true, unit: '用于本地估算；不保证与远端模型 tokenizer 一致' }],
         ],
         embedding: [
             ['base_url', '服务地址', 'url'], ['model', '模型名称', 'text'],
@@ -57,6 +65,7 @@ const SettingsManager = {
             ['timeout', '请求超时', 'number', { min: 1, unit: '秒' }],
             ['retry_count', '重试次数', 'number', { min: 1 }],
             ['max_context_length', '最大上下文长度', 'number', { min: 1, unit: '字符' }],
+            ['max_context_tokens', '最大上下文 Token', 'number', { min: 1, unit: 'Token 预算上限' }],
             ['temperature', '温度', 'number', { min: 0, step: 0.1 }],
             ['top_p', 'Top P', 'number', { min: 0, max: 1, step: 0.05, nullable: true }],
             ['extra_params', '附加参数', 'json', { rows: 6 }],
@@ -68,6 +77,7 @@ const SettingsManager = {
             ['timeout', '请求超时', 'number', { min: 1, unit: '秒', nullable: true }],
             ['retry_count', '重试次数', 'number', { min: 1, nullable: true }],
             ['max_context_length', '最大上下文长度', 'number', { min: 1, unit: '字符', nullable: true }],
+            ['max_context_tokens', '最大上下文 Token', 'number', { min: 1, unit: '为空时继承字段提取设置', nullable: true }],
             ['max_context_lines', '参考行数', 'number', { min: 1, nullable: true }],
             ['temperature', '温度', 'number', { min: 0, step: 0.1, nullable: true }],
             ['top_p', 'Top P', 'number', { min: 0, max: 1, step: 0.05, nullable: true }],
@@ -80,6 +90,7 @@ const SettingsManager = {
             ['temperature', '温度', 'number', { min: 0, step: 0.1 }],
             ['top_p', 'Top P', 'number', { min: 0, max: 1, step: 0.05, nullable: true }],
             ['extra_params', '附加参数', 'json', { rows: 6 }],
+            ['max_context_tokens', '最大提示词 Token', 'number', { min: 1, unit: '最终 judge/custom 提示词上限，超限时拒绝请求' }],
             ['calc_precision', '计算精度', 'number', { min: 0, unit: '位小数' }],
             ['judge_timeout', '分析超时', 'number', { min: 1, unit: '秒，judge 与 custom 规则共用' }],
         ],
@@ -96,6 +107,7 @@ const SettingsManager = {
             ['context_compress_threshold', '后台整理阈值', 'number', { min: 1000, max: 200000, unit: '预计请求 Token，默认 18000；后台摘要，触及预算上限才等待' }],
             ['context_recent_tool_rounds', '保留工具调用组', 'number', { min: 1, max: 50, unit: '组，默认 4；预算不足时允许整理最近组' }],
             ['tool_result_max_chars', '单次工具结果上限', 'number', { min: 1000, max: 200000, unit: '字符，默认 20000；适用于工具文本结果，PDF 页图不按字符截断' }],
+            ['tool_result_max_tokens', '单次工具 Token 上限', 'number', { min: 500, max: 200000, unit: '工具文本结果的 Token 安全上限' }],
         ],
         rerank: [
             ['base_url', '服务地址', 'url'], ['model', '模型名称', 'text'],
@@ -121,6 +133,7 @@ const SettingsManager = {
             ['timeout', '请求超时', 'number', { min: 1, unit: '秒' }],
             ['retry_count', '重试次数', 'number', { min: 1 }],
             ['max_result_length', '搜索文本上限', 'number', { min: 1, unit: '字符' }],
+            ['max_result_tokens', '搜索结果 Token 上限', 'number', { min: 1, unit: '注入模型的搜索摘要 Token 上限' }],
         ],
         callback: [
             ['timeout', '请求超时', 'number', { min: 0.1, step: 0.1, unit: '秒，回调失败仅记日志、不影响主流程' }],
@@ -294,7 +307,14 @@ const SettingsManager = {
         if (type === 'boolean') {
             control = `<label class="settings-toggle"><input id="${inputId}" data-path="${path}" type="checkbox"${value ? ' checked' : ''}${readonly}><span></span></label>`;
         } else if (type === 'select') {
-            control = `<select id="${inputId}" data-path="${path}" class="form-select"${readonly}>${options.options.map(item => `<option value="${this.escape(item)}"${item === value ? ' selected' : ''}>${this.escape(item)}</option>`).join('')}</select>`;
+            const items = options.dynamic
+                ? this.payload.options?.[group]?.[name] || []
+                : options.options || [];
+            control = `<select id="${inputId}" data-path="${path}" class="form-select"${readonly}>${items.map(item => {
+                const optionValue = typeof item === 'string' ? item : item.value;
+                const optionLabel = typeof item === 'string' ? item : item.label;
+                return `<option value="${this.escape(optionValue)}"${optionValue === value ? ' selected' : ''}>${this.escape(optionLabel)}</option>`;
+            }).join('')}</select>`;
         } else if (type === 'json') {
             const shown = value == null ? '' : JSON.stringify(value, null, 2);
             control = `<textarea id="${inputId}" data-path="${path}" data-type="json" class="form-textarea settings-json" rows="${options.rows || 3}"${nullable}${readonly}>${this.escape(shown)}</textarea>`;
@@ -307,6 +327,7 @@ const SettingsManager = {
         return `<div class="settings-field${options.readonly ? ' is-readonly' : ''}">
             <label for="${inputId}">${label}${options.readonly ? '<span class="settings-readonly-badge">只读</span>' : ''}</label>
             <div class="settings-control-row">${control}${options.unit ? `<span class="settings-unit">${options.unit}</span>` : ''}</div>
+            ${options.hint ? `<p class="settings-field-hint">${this.escape(options.hint)}</p>` : ''}
         </div>`;
     },
 

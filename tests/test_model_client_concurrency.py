@@ -95,6 +95,23 @@ async def test_embeddings_obey_global_embedding_limit(monkeypatch, limited_confi
     assert peak == 2
 
 
+@pytest.mark.asyncio
+async def test_embedding_request_caps_each_input_by_selected_tokenizer(monkeypatch, limited_config):
+    from utils.tokenizer import count_tokens
+
+    captured = {}
+
+    async def fake_post(self, url, **kwargs):
+        captured["input"] = kwargs["json"]["input"]
+        return _Response({"data": [{"embedding": [1.0]}]})
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+    await get_embeddings(["采购合同金额条款。" * 10_000], max_retries=1)
+
+    assert len(captured["input"]) == 1
+    assert count_tokens(captured["input"][0]) <= 8192
+
+
 @pytest.fixture
 def embedding_config():
     from utils.config import get_config

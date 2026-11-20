@@ -8,7 +8,8 @@
 
 - **PDF 解析**：基于 MinerU，支持复杂表格和图文混排
 - **AI 表格名称校验**：LLM 自动识别表格标题，支持并发处理，名称截断 30 字
-- **智能分块**：递归字符分割，表格保持完整性
+- **智能分块**：递归分割，可按字符或 Token 计量，表格保持完整性
+- **Token 预算**：本地 tiktoken 编码可在设置页切换，用于 Agent 上下文估算、检索证据截断、Embedding 输入限制和可选 Token 分块
 - **向量检索**：Milvus 存储，支持 5 种文本检索 + 4 种表格匹配
 - **字段提取（文本 / 表格类）**：LLM 驱动，可配置 9 种检索/匹配规则后送 LLM 抽取
 - **字段提取（VL 类）**：基于 PDF 视觉模型端到端抽取，3 种方法——`vl_model`（全量）/ `vl_progressive`（逐批扫描）/ `vl_locate`（缩略图定位+高清提取），由 VL 先输出 reason 再输出 value，直出 `{reason, value}` JSON，不经文本 LLM 二次抽取
@@ -33,7 +34,7 @@
 |------|------|------|----------|
 | 解析 | PDF 文件 | Markdown + 表格 | MinerU API |
 | 表格校验 | Markdown 中的 HTML 表格 | 带名称的表格列表 | LLM 并发提取表名 |
-| 分块 | Markdown 文本 | 文本块列表 | 递归字符分割 |
+| 分块 | Markdown 文本 | 文本块列表 | 递归分割（字符或 Token） |
 | 向量化 | 文本块 | 向量数据 | Embedding API + Milvus |
 | 提取 | 向量/文本检索结果（text/table）或 `uploads/{file_id}.pdf`（vl） | 字段值 | LLM + 5 种检索方式 / VL 视觉模型 |
 | 分析 | 提取字段值 | 判断/计算结果 | LLM / numexpr |

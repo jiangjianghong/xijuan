@@ -57,6 +57,20 @@ def test_format_search_results_truncate():
     assert len(text) == 50
 
 
+def test_format_search_results_obeys_token_budget():
+    from utils.tokenizer import count_tokens
+    from utils.web_search import format_search_results
+
+    text = format_search_results(
+        [{"name": "法规检索", "summary": "合同履约与采购条款。" * 200}],
+        100_000,
+        max_tokens=40,
+        encoding_name="o200k_base",
+    )
+
+    assert count_tokens(text, "o200k_base") <= 40
+
+
 # ── bocha_web_search ────────────────────────────────────────
 
 _BOCHA_RESPONSE = {

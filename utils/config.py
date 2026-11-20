@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 from threading import RLock
-from typing import Any, Dict, List, Mapping
+from typing import Any, Dict, List, Literal, Mapping
 
 import yaml
 from loguru import logger
@@ -67,6 +67,7 @@ class ChunkingConfig(BaseModel):
     chunk_size: int = Field(512, ge=1)
     chunk_overlap: int = Field(50, ge=0)
     max_chunk_size: int = Field(2048, ge=1)
+    length_unit: Literal["characters", "tokens"] = "characters"
     separators: List[str] = ["\n\n", "\n", "。", " "]
 
     @model_validator(mode="after")
@@ -144,6 +145,7 @@ class ExtractionConfig(BaseModel):
     timeout: int = Field(60, ge=1)
     retry_count: int = Field(3, ge=1)
     max_context_length: int = Field(4096, ge=1)
+    max_context_tokens: int = Field(4096, ge=1)
     temperature: float = Field(0.1, ge=0)
     top_p: float | None = Field(None, ge=0, le=1)
     extra_params: Dict[str, Any] = Field(default_factory=dict)
@@ -199,6 +201,7 @@ class TableNameValidationConfig(BaseModel):
     timeout: int | None = Field(None, ge=1)
     retry_count: int | None = Field(None, ge=1)
     max_context_length: int | None = Field(None, ge=1)
+    max_context_tokens: int | None = Field(None, ge=1)
     max_context_lines: int | None = Field(None, ge=1)
     max_concurrency: int | None = Field(None, ge=1)
     temperature: float | None = Field(None, ge=0)
@@ -258,6 +261,7 @@ class AnalysisConfig(BaseModel):
     temperature: float = Field(0.1, ge=0)
     top_p: float | None = Field(None, ge=0, le=1)
     extra_params: Dict[str, Any] = Field(default_factory=dict)
+    max_context_tokens: int = Field(20_000, ge=1)
     calc_precision: int = Field(2, ge=0)
     # 分析阶段（judge 与 custom，正式与调试）单次 LLM 请求超时。
     judge_timeout: int = Field(60, ge=1)
@@ -283,6 +287,7 @@ class AgentConfig(BaseModel):
     context_compress_threshold: int = Field(18_000, ge=1_000, le=200_000)
     context_recent_tool_rounds: int = Field(4, ge=1, le=50)
     tool_result_max_chars: int = Field(20_000, ge=1_000, le=200_000)
+    tool_result_max_tokens: int = Field(10_000, ge=500, le=200_000)
     extra_params: Dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("extra_params", mode="before")
@@ -378,6 +383,13 @@ class WebSearchConfig(BaseModel):
     timeout: int = Field(10, ge=1)
     retry_count: int = Field(2, ge=1)
     max_result_length: int = Field(4000, ge=1)
+    max_result_tokens: int = Field(4000, ge=1)
+
+
+class TokenizerConfig(BaseModel):
+    """全局 token 估算与截断所采用的本地 tiktoken 编码。"""
+
+    encoding: str = Field("o200k_base", min_length=1, max_length=64)
 
 
 class CallbackConfig(BaseModel):
@@ -413,6 +425,7 @@ class AppConfig(BaseSettings):
     server: ServerConfig = ServerConfig()
     mineru: MineruConfig = MineruConfig()
     chunking: ChunkingConfig = ChunkingConfig()
+    tokenizer: TokenizerConfig = TokenizerConfig()
     embedding: EmbeddingConfig = EmbeddingConfig()
     milvus: MilvusConfig = MilvusConfig()
     mysql: MySQLConfig = MySQLConfig()
@@ -489,8 +502,14 @@ def load_config(path: Path | None = None) -> AppConfig:
                     group,
                     ", ".join(found),
                 )
-        return AppConfig(**data)
-    return AppConfig()
+        config = AppConfig(**data)
+    else:
+        config = AppConfig()
+
+    from utils.tokenizer import validate_encoding
+
+    validate_encoding(config.tokenizer.encoding)
+    return config
 
 
 _config_lock = RLock()

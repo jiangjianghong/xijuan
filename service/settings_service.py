@@ -18,11 +18,13 @@ from ruamel.yaml import YAML
 
 from utils.config import AppConfig, get_config_path, replace_config
 from utils.concurrency import replace_limiters
+from utils.tokenizer import available_encodings, validate_encoding
 
 
 OPEN_GROUPS = (
     "mineru",
     "chunking",
+    "tokenizer",
     "embedding",
     "extraction",
     "table_name_validation",
@@ -218,6 +220,7 @@ class SettingsService:
             "version": _version(document),
             "config": public,
             "readonly": {"embedding": list(EMBEDDING_READONLY)},
+            "options": {"tokenizer": {"encoding": available_encodings()}},
         }
 
     def read_public_config(self) -> dict[str, Any]:
@@ -324,6 +327,10 @@ class SettingsService:
             self._apply_secret_operations(document, secrets)
             _remove_retired_analysis_concurrency(document)
             validated = _validate_document(document)
+            try:
+                validate_encoding(validated.tokenizer.encoding)
+            except Exception as exc:
+                raise ConfigFieldError(f"tokenizer.encoding 无效：{exc}") from exc
 
             # 配置校验通过并成功落盘后再同步容量，避免写入失败改变运行中的闸门。
             limits = validated.concurrency.model_dump(mode="python")

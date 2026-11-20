@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import pytest
+
+from service import analysis_service
 from service.analysis_service import resolve_expression
 
 
@@ -25,3 +28,27 @@ def test_resolve_expression_multiple():
     values = {"a": "10", "b": "20"}
     result = resolve_expression(expression, values)
     assert result == "10*20"
+
+
+@pytest.mark.parametrize("method", ["judge", "custom"])
+async def test_analysis_prompt_stops_before_call_when_token_budget_is_exceeded(monkeypatch, method):
+    from utils.config import AppConfig, get_config, replace_config
+
+    previous = get_config()
+    replace_config(AppConfig(
+        analysis={"max_context_tokens": 10},
+        tokenizer={"encoding": "o200k_base"},
+    ))
+
+    async def unexpected_chat(*args, **kwargs):
+        raise AssertionError("over-budget prompt must not be sent")
+
+    monkeypatch.setattr(analysis_service, "chat_completion", unexpected_chat)
+    try:
+        with pytest.raises(ValueError, match="超过 max_context_tokens"):
+            if method == "judge":
+                await analysis_service.execute_judge("重要字段" * 100)
+            else:
+                await analysis_service.execute_custom("重要字段" * 100)
+    finally:
+        replace_config(previous)

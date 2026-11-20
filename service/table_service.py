@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from model.tables import FileTable
 from utils.config import get_config
 from utils.model_config import resolve_model_config
+from utils.tokenizer import count_tokens, encoding_name_for, truncate_text_to_tokens
 from utils.concurrency import (
     get_limiter,
     register_task_limiter,
@@ -70,17 +71,22 @@ async def _extract_table_name_with_llm(
     table_content: str = "",
 ) -> str:
     """调用 LLM 提取表名，失败时按局部关键词优先、最近文本行兜底。"""
-    app_cfg = resolve_model_config(get_config())
+    runtime_config = get_config()
+    app_cfg = resolve_model_config(runtime_config)
     extraction_cfg = app_cfg.extraction
     table_name_cfg = app_cfg.table_name_validation
 
     max_lines = max(1, table_name_cfg.max_context_lines or 3)
     max_context_length = table_name_cfg.max_context_length or extraction_cfg.max_context_length
+    max_context_tokens = table_name_cfg.max_context_tokens or extraction_cfg.max_context_tokens
+    encoding_name = encoding_name_for(runtime_config)
     context_text = _build_llm_context_text(preceding_text, max_lines=max_lines) or "(无)"
     if max_context_length and len(context_text) > max_context_length:
         context_text = context_text[-max_context_length:]
     # 只补充表格开头，供模型检查表内标题，避免大表占用过多上下文。
-    table_head = table_content[:4000] or "(无)"
+    table_head = truncate_text_to_tokens(
+        table_content, 4000, encoding_name=encoding_name
+    ) or "(无)"
     # 局部先取最近含表题关键词的行，否则取最近文本行；无文本才检查表内标题。
     fallback_name = (
         _extract_table_name(context_text if context_text != "(无)" else "")
@@ -94,24 +100,61 @@ async def _extract_table_name_with_llm(
     timeout = table_name_cfg.timeout or extraction_cfg.timeout
     retry_count = table_name_cfg.retry_count or extraction_cfg.retry_count
 
-    prompt = (
-        "你是文档表格标题抽取助手。\n"
-        "请优先根据给定上文，找出当前表格最贴近的标题。\n"
-        "只有上文中确实没有合适的表名时，才查看表格内部的标题行或表头，"
-        "判断是否存在能作为整个表格名称的标题（例如首行合并单元格中的标题）。\n"
-        "不要把普通列名（如序号、项目、金额）、单位说明或数据内容当作表名，"
-        "也不要拼接列名或根据表格内容自行概括表名。\n"
-        "核心要求：table_name 必须【原样复制】上文或表格内部出现的标题文字，"
-        "逐字照抄，不得改写、概括、缩写、翻译、补充或删减任何字词"
-        "（包括年份、单位、编号、括号注释等修饰成分都要完整保留）。\n"
-        "若上文有多个候选，选与当前表格最贴近且最完整的那一条。\n"
-        "若无法确定标题，table_name 必须输出固定值\"未知\"。\n"
-        "不要输出\"无法提取\"、\"未找到明确标题\"等其他失败文案。\n"
-        "仅输出 JSON：{\"table_name\":\"...\", \"reason\":\"...\"}\n\n"
-        f"表格序号: {table_index}\n"
-        f"上文片段:\n{context_text}\n\n"
-        f"表格开头片段（HTML，可能截断）:\n{table_head}"
-    )
+    def build_prompt(context: str, head: str) -> str:
+        return (
+            "你是文档表格标题抽取助手。\n"
+            "请优先根据给定上文，找出当前表格最贴近的标题。\n"
+            "只有上文中确实没有合适的表名时，才查看表格内部的标题行或表头，"
+            "判断是否存在能作为整个表格名称的标题（例如首行合并单元格中的标题）。\n"
+            "不要把普通列名（如序号、项目、金额）、单位说明或数据内容当作表名，"
+            "也不要拼接列名或根据表格内容自行概括表名。\n"
+            "核心要求：table_name 必须【原样复制】上文或表格内部出现的标题文字，"
+            "逐字照抄，不得改写、概括、缩写、翻译、补充或删减任何字词"
+            "（包括年份、单位、编号、括号注释等修饰成分都要完整保留）。\n"
+            "若上文有多个候选，选与当前表格最贴近且最完整的那一条。\n"
+            "若无法确定标题，table_name 必须输出固定值\"未知\"。\n"
+            "不要输出\"无法提取\"、\"未找到明确标题\"等其他失败文案。\n"
+            "仅输出 JSON：{\"table_name\":\"...\", \"reason\":\"...\"}\n\n"
+            f"表格序号: {table_index}\n"
+            f"上文片段:\n{context}\n\n"
+            f"表格开头片段（HTML，可能截断）:\n{head}"
+        )
+
+    def prompt_tokens(prompt_text: str) -> int:
+        serialized = json.dumps(
+            {"role": "user", "content": prompt_text},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        return count_tokens(serialized, encoding_name) + 4
+
+    prompt = build_prompt(context_text, table_head)
+    if prompt_tokens(prompt) > max_context_tokens:
+        if prompt_tokens(build_prompt("", "")) > max_context_tokens:
+            logger.warning("表格名识别固定提示词超过 max_context_tokens，使用规则回退")
+            return fallback_name
+
+        context_size = count_tokens(context_text, encoding_name)
+        head_size = count_tokens(table_head, encoding_name)
+        low, high = 0, 1000
+        best_context, best_head = "", ""
+        while low < high:
+            ratio = (low + high + 1) // 2
+            candidate_context = truncate_text_to_tokens(
+                context_text, context_size * ratio // 1000,
+                side="end", encoding_name=encoding_name,
+            )
+            candidate_head = truncate_text_to_tokens(
+                table_head, head_size * ratio // 1000,
+                encoding_name=encoding_name,
+            )
+            candidate = build_prompt(candidate_context, candidate_head)
+            if prompt_tokens(candidate) <= max_context_tokens:
+                low = ratio
+                best_context, best_head = candidate_context, candidate_head
+            else:
+                high = ratio - 1
+        prompt = build_prompt(best_context, best_head)
 
     try:
         response = await chat_completion(

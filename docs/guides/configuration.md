@@ -8,7 +8,7 @@
 
 - 默认路径 `configs/config.yaml`，可用环境变量 `APP_CONFIG_PATH` 指向其他文件。
 - 由 `utils/config.py` 的 `get_config()` 以 `lru_cache` 单例加载；每节对应一个 Pydantic 模型（`ServerConfig`、`MineruConfig` …）。文件缺失时全部回退到模型内置默认。
-- 配置在进程启动时读入并缓存，**改动后需重启服务**才生效。
+- 手工编辑 YAML 后需重启服务；设置页保存的开放配置会写回 YAML 并即时替换运行配置，已开始的在途请求继续使用各自已读取的配置快照。
 - YAML 里省略某个键，即采用本页「默认值」列的值；省略整节则该节全部取默认。
 
 ## 读法约定
@@ -42,10 +42,19 @@
 
 | 配置项 | 类型 | 默认值 | 含义 |
 |---|---|---|---|
-| `chunk_size` | 整数 | `512` | 目标分块大小（字符） |
-| `chunk_overlap` | 整数 | `50` | 相邻分块的重叠字符数 |
-| `max_chunk_size` | 整数 | `2048` | 分块最大字符数；超长表格另按 `</tr>`/`</td>`/`\n` 边界再切 |
+| `chunk_size` | 整数 | `512` | 目标分块大小，单位由 `length_unit` 决定 |
+| `chunk_overlap` | 整数 | `50` | 相邻分块的重叠量，单位由 `length_unit` 决定 |
+| `max_chunk_size` | 整数 | `2048` | 分块最大目标长度，单位由 `length_unit` 决定；超长表格另按 `</tr>`/`</td>`/`\n` 边界再切 |
+| `length_unit` | `characters` / `tokens` | `characters` | 分块长度计量方式。`tokens` 使用 `tokenizer.encoding`；保留 `characters` 默认值以兼容既有分块参数 |
 | `separators` | 字符串数组 | `["\n\n", "\n", "。", " "]` | 递归切分时按优先级依次尝试的分隔符 |
+
+## tokenizer — 本地 Token 计数
+
+| 配置项 | 类型 | 默认值 | 含义 |
+|---|---|---|---|
+| `encoding` | 字符串 | `"o200k_base"` | 全局本地估算编码。设置页可选 `tokenizers/tiktoken/` 中已识别的编码；保存后对新请求即时生效 |
+
+每个可选编码由同名 `.tiktoken` 词表和 `.json` 元数据组成。元数据需定义 tiktoken 正则、特殊 token，并建议提供词表 SHA-256；目录格式见 [tokenizers/tiktoken/README.md](../../tokenizers/tiktoken/README.md)。计数用于预算估算，不保证等同于远端模型 tokenizer、消息协议开销或多模态图片计费。
 
 ## embedding — 向量化（OpenAI 兼容 Embedding API）
 
@@ -59,7 +68,7 @@
 | `timeout` | 整数 | `60` | 请求超时（秒） |
 | `retry_count` | 整数 | `3` | 失败重试次数 |
 
-> 单条文本超过 **8192 字符**会在向量化前截断。
+> 单条文本超过 **8192 Token**会在向量化前按当前选择的编码截断。远端 embedding 服务的实际 tokenizer 可能不同。
 
 ## milvus — 向量数据库
 
@@ -97,7 +106,8 @@
 | `api_key` | 字符串 | `""` | API 密钥 |
 | `timeout` | 整数 | `60` | 请求超时（秒） |
 | `retry_count` | 整数 | `3` | 失败重试次数；指数退避，4xx（除 429）不重试 |
-| `max_context_length` | 整数 | `4096` | 注入 prompt 的检索文本字符上限，超长从末尾截断 |
+| `max_context_length` | 整数 | `4096` | 注入 prompt 的检索证据字符硬上限；多标签时按比例保留各标签文本开头 |
+| `max_context_tokens` | 整数 | `4096` | 最终抽取提示词（含静态指令、system prompt 和注入证据）的本地 Token 估算上限；证据按比例裁剪，优先保留各检索标签 |
 | `temperature` | 数字 | `0.1` | 文本抽取请求的顶层温度 |
 | `top_p` | 数字 / null | `null` | 可选顶层参数；留空时不传 |
 | `extra_params` | 对象 | `{}` | 按键合并到请求顶层；例如 `{enable_thinking: true}` 会作为顶层参数，`{extra_body: {enable_thinking: true}}` 会保持嵌套 |
@@ -114,6 +124,7 @@
 | `timeout` | 整数 / null | `null` | 为空回退 `extraction.timeout` |
 | `retry_count` | 整数 / null | `null` | 为空回退 `extraction.retry_count` |
 | `max_context_length` | 整数 / null | `null` | 表名上文取样的字符上限；为空回退 `extraction.max_context_length` |
+| `max_context_tokens` | 整数 / null | `null` | 表名校验上文的 Token 上限；为空回退 `extraction.max_context_tokens` |
 | `temperature` | 数字 / null | `null` | 表格名校验温度；为空回退 `extraction.temperature` |
 | `top_p` | 数字 / null | `null` | 表格名校验 Top P；为空回退 `extraction.top_p` |
 | `max_context_lines` | 整数 / null | `null` | 表格前用于推断表名的上文行数；为空按 `3` |
@@ -125,9 +136,22 @@
 |---|---|---|---|
 | `temperature` | 数字 | `0.1` | 逻辑分析请求的顶层温度 |
 | `top_p` | 数字 / null | `null` | 可选顶层参数；留空时不传 |
+| `max_context_tokens` | 整数 | `20000` | judge/custom 完整提示词 Token 上限；按当前编码估算，超限时拒绝调用以避免静默丢失字段证据 |
 | `extra_params` | 对象 | `{}` | 按键合并到请求顶层；可包含供应商要求的嵌套 `extra_body` |
 | `calc_precision` | 整数 | `2` | `calc` 规则 numexpr 计算结果保留的小数位 |
 | `judge_timeout` | 整数 | `60` | 分析阶段单次 LLM 请求超时（秒）。覆盖 `judge` 与 `custom` 两种规则，正式与调试路径共用；`calc` 走 numexpr 不调模型，不受影响 |
+
+## agent — 文档研究智能体
+
+| 配置项 | 类型 | 默认值 | 含义 |
+|---|---|---|---|
+| `context_max_tokens` | 整数 | `24000` | Agent 请求预算估算，包含消息、工具定义和最大输出预留 |
+| `context_compress_threshold` | 整数 | `18000` | 达到此估算 Token 数后后台启动历史整理 |
+| `context_recent_tool_rounds` | 整数 | `4` | 常规整理时保留的最近工具调用组数 |
+| `tool_result_max_chars` | 整数 | `20000` | 单次工具结果的字符硬上限 |
+| `tool_result_max_tokens` | 整数 | `10000` | 单次工具结果的 Token 硬上限；图片数据不按文本 Token 截断 |
+
+Agent 使用所选本地编码估算序列化消息和工具输出；消息 framing 与图片开销仍是近似值，预算不是服务端真实用量。
 
 ## rerank — 检索结果重排（Cohere-compatible）
 
@@ -189,6 +213,7 @@
 | `timeout` | 整数 | `10` | 请求超时（秒） |
 | `retry_count` | 整数 | `2` | 失败重试次数 |
 | `max_result_length` | 整数 | `4000` | 注入 prompt 的搜索文本字符上限，超长从末尾截断 |
+| `max_result_tokens` | 整数 | `4000` | 注入分析 prompt 的搜索文本 Token 上限，按 `tokenizer.encoding` 截断 |
 
 > 搜索失败不致命：占位符替换为失败提示后继续判断。溯源存 `source_refs._web_search`。
 

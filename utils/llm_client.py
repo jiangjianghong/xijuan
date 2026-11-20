@@ -19,6 +19,7 @@ from utils.concurrency import (
 from utils.config import get_config, merge_extra_params
 from utils.model_config import metric_extra_params, model_override, resolve_model_config
 from utils.empty_retry import is_empty_retry_active, retry_temperature
+from utils.tokenizer import encoding_name_for, truncate_text_to_tokens
 
 
 def _resolve_extra_params(config_group, fallback_cfg, call_extra_params):
@@ -368,7 +369,7 @@ async def get_embeddings(
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
-    MAX_INPUT_LENGTH = 8192
+    MAX_INPUT_TOKENS = 8192
 
     batches = [texts[i : i + batch_size] for i in range(0, len(texts), batch_size)]
     slots: List[Optional[List[List[float]]]] = [None] * len(batches)
@@ -382,7 +383,9 @@ async def get_embeddings(
             payload: Dict[str, Any] = {
                 "model": model,
                 "input": [
-                    text[:MAX_INPUT_LENGTH] if len(text) > MAX_INPUT_LENGTH else text
+                    truncate_text_to_tokens(
+                        text, MAX_INPUT_TOKENS, encoding_name=encoding_name_for(app_cfg)
+                    )
                     for text in batch
                 ],
             }

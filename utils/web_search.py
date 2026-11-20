@@ -9,9 +9,16 @@ import httpx
 from loguru import logger
 
 from utils.config import get_config
+from utils.tokenizer import encoding_name_for, truncate_text_to_tokens
 
 
-def format_search_results(results: List[Dict[str, Any]], max_length: int) -> str:
+def format_search_results(
+    results: List[Dict[str, Any]],
+    max_length: int,
+    *,
+    max_tokens: int | None = None,
+    encoding_name: str | None = None,
+) -> str:
     """将结构化搜索结果格式化为注入 prompt 的文本。
 
     Args:
@@ -39,6 +46,8 @@ def format_search_results(results: List[Dict[str, Any]], max_length: int) -> str
     text = "\n\n".join(parts)
     if len(text) > max_length:
         text = text[:max_length]
+    if max_tokens is not None:
+        text = truncate_text_to_tokens(text, max_tokens, encoding_name=encoding_name)
     return text
 
 
@@ -66,7 +75,8 @@ async def bocha_web_search(
     if not query or not query.strip():
         raise ValueError("搜索词为空")
 
-    cfg = get_config().web_search
+    runtime_config = get_config()
+    cfg = runtime_config.web_search
     payload: Dict[str, Any] = {
         "query": query.strip(),
         "count": count or cfg.count,
@@ -98,7 +108,12 @@ async def bocha_web_search(
                     }
                     for p in pages
                 ]
-                return format_search_results(results, cfg.max_result_length), results
+                return format_search_results(
+                    results,
+                    cfg.max_result_length,
+                    max_tokens=cfg.max_result_tokens,
+                    encoding_name=encoding_name_for(runtime_config),
+                ), results
             except httpx.HTTPStatusError as e:
                 status_code = e.response.status_code if e.response else None
                 # 4xx（除 429）是参数/鉴权错误，重试无意义

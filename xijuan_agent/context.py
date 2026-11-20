@@ -10,15 +10,16 @@ from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Awaitable, Callable
 
+from utils.tokenizer import count_tokens, truncate_text_to_tokens
+
 
 MEMORY_MARKER = "[xijuan_agent_memory]"
 
 
-def estimate_tokens(messages: list[dict[str, Any]]) -> int:
-    """用序列化后的字符长度估算上下文 token 数。
+def estimate_tokens(messages: list[dict[str, Any]], encoding_name: str | None = None) -> int:
+    """用选定编码统计序列化消息，并粗估图片 token 开销。
 
-    字符数除以 2 只用于窗口调度，并非模型 tokenizer 的精确计数或硬保证。
-    图片按每页 1536 tokens 估算，实际消耗取决于模型及分辨率。
+    消息 framing 与图片消耗仍需估算；图片按每页 1536 tokens 计，实际值取决于模型及分辨率。
     """
     total = 0
     for message in messages:
@@ -38,8 +39,8 @@ def estimate_tokens(messages: list[dict[str, Any]]) -> int:
             encoded = json.dumps(normalized, ensure_ascii=False, separators=(",", ":"))
         except (TypeError, ValueError):
             encoded = str(normalized)
-        total += len(encoded) + image_count * 1536 * 2
-    return max(1, (total + 1) // 2)
+        total += count_tokens(encoded, encoding_name) + image_count * 1536
+    return max(1, total)
 
 
 def _content_text(content: Any) -> str:
@@ -58,8 +59,14 @@ def _content_text(content: Any) -> str:
     return str(content or "")
 
 
-def serialize_for_summary(messages: list[dict[str, Any]], max_chars: int = 50000) -> str:
-    """把待压缩消息变成不包含图片 data URL 的可读文本。"""
+def serialize_for_summary(
+    messages: list[dict[str, Any]],
+    max_chars: int = 50000,
+    *,
+    max_tokens: int = 16000,
+    encoding_name: str | None = None,
+) -> str:
+    """序列化历史摘要，并同时受字符安全上限和 Token 预算约束。"""
     lines: list[str] = []
     for message in messages:
         role = str(message.get("role") or "unknown")
@@ -82,6 +89,24 @@ def serialize_for_summary(messages: list[dict[str, Any]], max_chars: int = 50000
         marker = "\n[中间部分因摘要输入预算省略]\n"
         half = max(0, (max_chars - len(marker)) // 2)
         text = text[:half] + marker + (text[-half:] if half else "")
+    if max_tokens > 0 and count_tokens(text, encoding_name) > max_tokens:
+        marker = "\n[中间部分因摘要输入预算省略]\n"
+        marker_tokens = count_tokens(marker, encoding_name)
+        side_budget = max(0, (max_tokens - marker_tokens) // 2)
+        while side_budget > 0:
+            clipped = (
+                truncate_text_to_tokens(text, side_budget, encoding_name=encoding_name)
+                + marker
+                + truncate_text_to_tokens(
+                    text, side_budget, side="end", encoding_name=encoding_name
+                )
+            )
+            if count_tokens(clipped, encoding_name) <= max_tokens:
+                text = clipped
+                break
+            side_budget -= 1
+        else:
+            text = truncate_text_to_tokens(text, max_tokens, encoding_name=encoding_name)
     return text
 
 
@@ -146,7 +171,8 @@ def _tool_groups(messages: list[dict[str, Any]]) -> list[tuple[int, int]]:
 
 
 async def _safe_summary(
-    summarize: Callable[[str], Awaitable[str]], transcript: str
+    summarize: Callable[[str], Awaitable[str]], transcript: str,
+    encoding_name: str | None = None,
 ) -> str:
     try:
         summary = (await summarize(transcript)).strip()
@@ -155,7 +181,7 @@ async def _safe_summary(
     if summary:
         return summary
     # 摘要服务不可用时仍能继续研究；保留较新的证据片段并明确其为回退摘要。
-    excerpt = transcript[-5000:]
+    excerpt = truncate_text_to_tokens(transcript, 1500, side="end", encoding_name=encoding_name)
     return "[模型摘要不可用，保留较近的旧证据片段]\n" + excerpt
 
 
@@ -165,7 +191,8 @@ class CompactionPlan:
     retained: list[dict[str, Any]]
     transcript: str
     fingerprint: str
-    summary_chars: int
+    summary_tokens: int
+    encoding_name: str | None = None
 
     def apply(self, messages: list[dict[str, Any]], summary: str) -> bool:
         """仅替换创建任务时的前缀，保留后台任务运行期间新增的所有消息。"""
@@ -173,13 +200,14 @@ class CompactionPlan:
             return False
         memory = {
             "role": "system",
-            "content": f"{MEMORY_MARKER}\n较早对话与工具证据摘要（需以当前证据核对）：\n{summary[:self.summary_chars]}",
+            "content": f"{MEMORY_MARKER}\n较早对话与工具证据摘要（需以当前证据核对）：\n"
+            f"{truncate_text_to_tokens(summary, self.summary_tokens, encoding_name=self.encoding_name)}",
         }
         retained = list(self.retained)
         insert_at = 1 if retained and retained[0].get("role") == "system" else 0
         retained.insert(insert_at, memory)
         result = retained + messages[len(self.prefix):]
-        if estimate_tokens(result) >= estimate_tokens(messages):
+        if estimate_tokens(result, self.encoding_name) >= estimate_tokens(messages, self.encoding_name):
             return False
         messages[:] = result
         return True
@@ -187,6 +215,7 @@ class CompactionPlan:
 
 def plan_compaction(
     messages: list[dict[str, Any]], *, recent_tool_rounds: int, force: bool = False,
+    encoding_name: str | None = None,
 ) -> CompactionPlan | None:
     groups = _tool_groups(messages)
     questions = [index for index, message in enumerate(messages) if _is_question(message)]
@@ -215,11 +244,14 @@ def plan_compaction(
         return None
     transcript = serialize_for_summary([
         message for message in prefix if message.get("role") != "system" or _is_memory(message)
-    ])
+    ], encoding_name=encoding_name)
+    removed_transcript = serialize_for_summary(removed, encoding_name=encoding_name)
     fingerprint = hashlib.sha256(json.dumps(prefix, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
     return CompactionPlan(
         prefix=copy.deepcopy(prefix), retained=copy.deepcopy(retained), transcript=transcript,
-        fingerprint=fingerprint, summary_chars=min(6000, len(serialize_for_summary(removed)) // 2),
+        fingerprint=fingerprint,
+        summary_tokens=min(1500, count_tokens(removed_transcript, encoding_name) // 2),
+        encoding_name=encoding_name,
     )
 
 
@@ -227,11 +259,12 @@ class ContextWindow:
     """每个请求最多一个后台摘要任务，在模型请求边界安全合并结果。"""
 
     def __init__(self, *, threshold_tokens: int, max_tokens: int, recent_tool_rounds: int,
-                 summarize: Callable[[str], Awaitable[str]]) -> None:
+                 summarize: Callable[[str], Awaitable[str]], encoding_name: str | None = None) -> None:
         self.threshold_tokens = threshold_tokens
         self.max_tokens = max_tokens
         self.recent_tool_rounds = recent_tool_rounds
         self.summarize = summarize
+        self.encoding_name = encoding_name
         self.task: asyncio.Task[str] | None = None
         self.plan: CompactionPlan | None = None
         self.attempted: set[str] = set()
@@ -245,7 +278,7 @@ class ContextWindow:
         self.task = None
         self.plan = None
         return {"type": "context_compact", "state": "completed" if changed else "skipped",
-                "task_id": self.sequence, "estimated_tokens": estimate_tokens(messages)}
+                "task_id": self.sequence, "estimated_tokens": estimate_tokens(messages, self.encoding_name)}
 
     async def prepare(self, messages: list[dict[str, Any]], *, overhead_tokens: int = 0) -> AsyncIterator[dict[str, Any]]:
         """超过阈值即启动后台任务；只有预计请求越过上限才等待摘要。"""
@@ -253,7 +286,7 @@ class ContextWindow:
             completed = self._apply_ready(messages)
             if completed:
                 yield completed
-            tokens = estimate_tokens(messages) + overhead_tokens
+            tokens = estimate_tokens(messages, self.encoding_name) + overhead_tokens
             over_budget = tokens > self.max_tokens
             if self.task is not None:
                 if not over_budget:
@@ -263,9 +296,15 @@ class ContextWindow:
                 continue
             if tokens <= self.threshold_tokens and not over_budget:
                 return
-            plan = plan_compaction(messages, recent_tool_rounds=self.recent_tool_rounds)
+            plan = plan_compaction(
+                messages, recent_tool_rounds=self.recent_tool_rounds,
+                encoding_name=self.encoding_name,
+            )
             if over_budget and (plan is None or plan.fingerprint in self.attempted):
-                plan = plan_compaction(messages, recent_tool_rounds=self.recent_tool_rounds, force=True)
+                plan = plan_compaction(
+                    messages, recent_tool_rounds=self.recent_tool_rounds, force=True,
+                    encoding_name=self.encoding_name,
+                )
             if plan is None or plan.fingerprint in self.attempted:
                 if over_budget:
                     raise ValueError(
@@ -276,7 +315,9 @@ class ContextWindow:
             self.attempted.add(plan.fingerprint)
             self.plan = plan
             self.sequence += 1
-            self.task = asyncio.create_task(_safe_summary(self.summarize, plan.transcript))
+            self.task = asyncio.create_task(
+                _safe_summary(self.summarize, plan.transcript, self.encoding_name)
+            )
             yield {"type": "context_compact", "state": "started", "task_id": self.sequence}
             if not over_budget:
                 return
@@ -304,6 +345,7 @@ async def compact_messages(
     max_tokens: int,
     recent_tool_rounds: int,
     summarize: Callable[[str], Awaitable[str]],
+    encoding_name: str | None = None,
 ) -> tuple[list[dict[str, Any]], bool, int]:
     """压缩旧工具结果并返回 `(messages, changed, estimated_tokens)`。
 
@@ -313,14 +355,15 @@ async def compact_messages(
     # 同步兼容入口；实际 Agent 使用 ContextWindow 的后台调度。
     result = copy.deepcopy(messages)
     window = ContextWindow(threshold_tokens=threshold_tokens, max_tokens=max_tokens,
-                           recent_tool_rounds=recent_tool_rounds, summarize=summarize)
+                           recent_tool_rounds=recent_tool_rounds, summarize=summarize,
+                           encoding_name=encoding_name)
     try:
         async for _event in window.prepare(result):
             pass
         if window.task is not None:
             await window.task
             window._apply_ready(result)
-        return result, result != messages, estimate_tokens(result)
+        return result, result != messages, estimate_tokens(result, encoding_name)
     finally:
         await window.close()
 

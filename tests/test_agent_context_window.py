@@ -5,7 +5,13 @@ import json
 
 import pytest
 
-from xijuan_agent.context import ContextWindow, compact_messages, estimate_tokens
+from xijuan_agent.context import (
+    ContextWindow,
+    compact_messages,
+    estimate_tokens,
+    serialize_for_summary,
+)
+from utils.tokenizer import count_tokens
 
 
 def _group(index, size=600):
@@ -21,6 +27,18 @@ def _messages(count=5):
     return [{"role": "system", "content": "系统"}, {"role": "user", "content": "当前问题"}] + [
         message for index in range(count) for message in _group(index)
     ]
+
+
+def test_summary_serialization_uses_token_budget_for_chinese_text():
+    transcript = serialize_for_summary(
+        [{"role": "user", "content": "重要事实和合同金额。" * 3000}],
+        max_chars=100_000,
+        max_tokens=120,
+        encoding_name="o200k_base",
+    )
+
+    assert count_tokens(transcript, "o200k_base") <= 120
+    assert "摘要输入预算省略" in transcript
 
 
 @pytest.mark.asyncio

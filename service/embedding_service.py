@@ -15,6 +15,7 @@ from utils.config import get_config
 from utils.model_config import resolve_model_config
 from utils.llm_client import get_embeddings
 from utils.milvus_client import get_milvus_client
+from utils.tokenizer import encoding_name_for
 
 
 async def embed_chunks(chunks: List[Dict]) -> Tuple[List[Dict], List[List[float]]]:
@@ -31,7 +32,12 @@ async def embed_chunks(chunks: List[Dict]) -> Tuple[List[Dict], List[List[float]
     if not chunks:
         return [], []
 
-    sub_chunks = split_into_subchunks(chunks)
+    app_cfg = get_config()
+    sub_chunks = split_into_subchunks(
+        chunks,
+        length_unit=app_cfg.chunking.length_unit,
+        encoding_name=encoding_name_for(app_cfg),
+    )
     if not sub_chunks:
         logger.warning("父块 {} 个但切不出任何子块（内容全空）", len(chunks))
         return [], []
@@ -40,7 +46,7 @@ async def embed_chunks(chunks: List[Dict]) -> Tuple[List[Dict], List[List[float]
 
     texts = [sub["chunk_content"] for sub in sub_chunks]
 
-    cfg = resolve_model_config(get_config()).embedding
+    cfg = resolve_model_config(app_cfg).embedding
     embeddings = await get_embeddings(
         texts=texts,
         base_url=cfg.base_url,

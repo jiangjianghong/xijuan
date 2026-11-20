@@ -19,10 +19,15 @@ mineru:
 
 # 文本分块配置
 chunking:
-  chunk_size: 512                               # 目标文本块大小（字符）
-  chunk_overlap: 50                             # 相邻文本块重叠大小（字符）
-  max_chunk_size: 2048                          # 文本块最大大小（字符）
+  chunk_size: 512                               # 目标文本块大小，单位由 length_unit 决定
+  chunk_overlap: 50                             # 相邻文本块重叠大小，单位由 length_unit 决定
+  max_chunk_size: 2048                          # 文本块最大大小，单位由 length_unit 决定
+  length_unit: characters                       # characters 保持旧行为；tokens 按 tokenizer.encoding 计数
   separators: ["\n\n", "\n", "。", " "]      # 分块分隔符，按顺序尝试
+
+# 本地 tiktoken 编码标准
+tokenizer:
+  encoding: o200k_base                          # 对应 tokenizers/tiktoken 下的词表和同名 JSON 元数据
 
 # 向量化（Embedding）配置
 embedding:
@@ -66,6 +71,7 @@ extraction:
   timeout: 60                                          # 单次 LLM 请求超时（秒）
   retry_count: 3                                       # 单次请求失败后的最大尝试次数
   max_context_length: 4096                             # 检索文本注入 prompt 的最大字符数
+  max_context_tokens: 4096                             # 抽取提示词及表格名校验上下文的 Token 预算上限
   temperature: 0.1                                      # 抽取/表格名校验默认温度
   top_p: null                                           # 可选顶层参数；null=不传
   # 对象按键合并到请求顶层；可显式嵌套 extra_body 传供应商参数
@@ -81,6 +87,7 @@ table_name_validation:
   timeout: null                                         # 独立请求超时（秒）；为空回退 extraction.timeout
   retry_count: null                                     # 独立重试次数；为空回退 extraction.retry_count
   max_context_length: null                              # 上文字符上限；为空回退 extraction.max_context_length
+  max_context_tokens: null                              # 上文 Token 上限；为空回退 extraction.max_context_tokens
   temperature: null                                     # 为空回退 extraction.temperature
   top_p: null                                           # 为空回退 extraction.top_p
   max_context_lines: 3                                  # 表格名提取时参考的最大上文行数
@@ -94,6 +101,7 @@ analysis:
   retry_count: 3
   temperature: 0.1                                      # 逻辑分析温度
   top_p: null                                           # 可选顶层参数；null=不传
+  max_context_tokens: 20000                              # judge/custom 完整提示词 Token 上限；超限拒绝请求，不截断字段证据
   extra_params: {}
   calc_precision: 2                                     # calc 规则结果保留的小数位数
   judge_timeout: 60                                     # 分析单次 LLM 请求超时（秒）；judge 与 custom 规则、正式与调试路径共用
@@ -112,6 +120,7 @@ agent:
   context_compress_threshold: 18000                     # 达到此值启动后台摘要；触及上限才等待
   context_recent_tool_rounds: 4                         # 保留最近多少组工具调用的原始结果
   tool_result_max_chars: 20000                          # 每次工具调用的文本结果字符上限；不含 PDF 页图
+  tool_result_max_tokens: 10000                         # 每次工具调用的文本结果 Token 上限；不含 PDF 页图
   extra_params: {}                                      # Agent Chat Completions 附加参数，如 enable_thinking
 
 # 检索结果重排（Cohere-compatible /rerank）
@@ -160,6 +169,7 @@ web_search:
   timeout: 10                                           # 单次搜索请求超时（秒）
   retry_count: 2                                        # 搜索失败后的最大尝试次数
   max_result_length: 4000                               # 注入分析 prompt 的搜索文本最大字符数
+  max_result_tokens: 4000                               # 注入分析 prompt 的搜索文本最大 Token 数
 
 # 异步回调配置（callback_url 生效时，管线阶段/单项事件的 POST 通知）
 callback:

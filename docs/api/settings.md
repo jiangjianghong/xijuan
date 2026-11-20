@@ -92,7 +92,7 @@ curl -X POST http://localhost:5019/settings/login \
 
 ## 读取运行时配置
 
-返回可在设置页编辑的配置分组及当前值，包括 Rerank 模型连接参数和 `global_rerank` 并发设置。
+返回可在设置页编辑的配置分组及当前值，包括本地 Token 编码选择及候选项、Rerank 模型连接参数和 `global_rerank` 并发设置。
 
 - 方法路径：`GET /settings/config`
 - 认证：需要 `xijuan_session` Cookie
@@ -113,6 +113,7 @@ curl -b /tmp/settings_cookie.txt http://localhost:5019/settings/config
 | version | string | 是 | 配置指纹，PATCH 时作为 base_version 回传 |
 | config | object | 是 | 可编辑分组及当前值（密钥呈现为 configured 布尔） |
 | readonly | object | 是 | 各分组的只读字段清单 |
+| options | object | 是 | 动态选择项；`options.tokenizer.encoding` 列出本机可用的编码 |
 <!-- /AUTOGEN:response -->
 
 ```jsonc
@@ -126,12 +127,18 @@ curl -b /tmp/settings_cookie.txt http://localhost:5019/settings/config
       "extraction": { "base_url": "https://...", "model": "qwen-plus",
                       "api_key": { "configured": true } },   // 密钥只给状态
       "embedding":  { "base_url": "https://...", "model": "text-embedding-v4",
-                      "api_key": { "configured": true } }
+                      "api_key": { "configured": true } },
+      "tokenizer":  { "encoding": "o200k_base" }
     },
-    "readonly": { "embedding": ["embedding_dim", "batch_size", "timeout", "retry_count"] }
+    "readonly": { "embedding": ["embedding_dim", "batch_size", "timeout", "retry_count"] },
+    "options": { "tokenizer": { "encoding": [
+      { "value": "o200k_base", "label": "o200k_base" }
+    ] } }
   }
 }
 ```
+
+设置页从 `options.tokenizer.encoding` 渲染编码下拉框。服务只扫描 `tokenizers/tiktoken/` 中具有同名 `.tiktoken` 词表和 `.json` 元数据的编码；新增编码的文件格式见该目录的 README。编码仅用于本地估算，不保证与远端模型 tokenizer 完全一致。
 
 **状态码 / 错误**
 
@@ -150,7 +157,7 @@ curl -b /tmp/settings_cookie.txt http://localhost:5019/settings/config
 
 > **乐观锁**：`base_version` 必须等于最近一次 `GET /settings/config` 返回的 `version`。他人在此期间改过配置则返回 409，前端需重新拉取后再提交。
 
-> **即时生效范围**：`concurrency` 分组的改动会同步 `replace` 到 limiter 注册表，正在等待的任务按新限额放行；其余分组在下次读取 `get_config()` 时生效。
+> **即时生效范围**：配置成功写入后，`concurrency` 分组的改动会同步 `replace` 到 limiter 注册表，正在等待的任务按新限额放行；其余分组（包括 `tokenizer.encoding`）会原子替换运行配置，新请求立即读取新值，在途请求继续使用已读取的配置快照。
 
 **请求体**
 
