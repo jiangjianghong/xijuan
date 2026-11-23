@@ -50,6 +50,8 @@ def test_settings_script_defines_all_groups_and_secret_actions():
     assert "['extra_params', '附加参数', 'json'" in agent_fields
     assert "['tool_result_max_chars', '单次工具结果上限', 'number'" in agent_fields
     assert "默认 20000" in agent_fields
+    assert "['context_max_tokens', '模型上下文预算', 'number', { min: 4000, max: 1000000" in agent_fields
+    assert "['context_compress_threshold', '后台整理阈值', 'number', { min: 1000, max: 1000000" in agent_fields
     assert "dynamic: true" in script
     assert "max_context_tokens" in script
 

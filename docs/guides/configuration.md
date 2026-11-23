@@ -145,8 +145,8 @@
 
 | 配置项 | 类型 | 默认值 | 含义 |
 |---|---|---|---|
-| `context_max_tokens` | 整数 | `24000` | Agent 请求预算估算，包含消息、工具定义和最大输出预留 |
-| `context_compress_threshold` | 整数 | `18000` | 达到此估算 Token 数后后台启动历史整理 |
+| `context_max_tokens` | 整数 | `24000` | Agent 请求预算估算，最大 1,000,000，包含消息、工具定义和最大输出预留 |
+| `context_compress_threshold` | 整数 | `18000` | 达到此估算 Token 数后后台启动历史整理，最大 1,000,000 且不能大于 `context_max_tokens` |
 | `context_recent_tool_rounds` | 整数 | `4` | 常规整理时保留的最近工具调用组数 |
 | `tool_result_max_chars` | 整数 | `20000` | 单次工具结果的字符硬上限 |
 | `tool_result_max_tokens` | 整数 | `10000` | 单次工具结果的 Token 硬上限；图片数据不按文本 Token 截断 |

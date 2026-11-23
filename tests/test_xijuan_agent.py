@@ -65,6 +65,11 @@ def test_agent_config_defaults_to_twenty_five_rounds_and_caps_at_one_hundred():
         AgentConfig(max_rounds=101)
     with pytest.raises(ValueError):
         AgentConfig(context_max_tokens=4000, context_compress_threshold=5000)
+    AgentConfig(context_max_tokens=1_000_000, context_compress_threshold=1_000_000)
+    with pytest.raises(ValueError):
+        AgentConfig(context_max_tokens=1_000_001, context_compress_threshold=18_000)
+    with pytest.raises(ValueError):
+        AgentConfig(context_max_tokens=1_000_000, context_compress_threshold=1_000_001)
     with pytest.raises(ValueError):
         AgentConfig(tool_result_max_chars=999)
     with pytest.raises(ValueError):
