@@ -74,6 +74,7 @@ const Utils = {
     getStatusClass(progress) {
         if (progress === 'complete') return 'status-complete';
         if (progress.endsWith('_failed')) return 'status-failed';
+        if (progress === 'queued') return 'status-queued';
         return 'status-processing';
     },
 

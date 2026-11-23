@@ -207,10 +207,11 @@ body.workbench {
 .workbench :is(.col-size,.col-time) { text-align: right; font-variant-numeric: tabular-nums; color: #6b766e; font-size: 12px; }
 .workbench .col-name { min-width: 200px; }
 .workbench .status-badge { border-radius: 5px; padding: 3px 8px; font-size: 11px; line-height: 18px; white-space: nowrap; font-weight: 500; }
-.workbench .status-badge.status-complete { background: #eaf3e9; color: #316c40; }
-.workbench .status-badge.status-processing { background: #e9f2ed; color: #276c5c; }
+.workbench .status-badge.status-queued { background: #eef0ed; color: #5c665f; }
+.workbench .status-badge.status-complete { background: #e5f2e8; color: #28623a; }
+.workbench .status-badge.status-processing { background: #fff1d7; color: #80551a; }
 .workbench .status-processing { animation: none; }
-.workbench .status-badge.status-failed { background: #faeeeb; color: #ab4841; }
+.workbench .status-badge.status-failed { background: #fae9e6; color: #a13f37; }
 .workbench .action-btn { border-radius: 6px; color: #718174; }
 .workbench .action-btn:hover { background: #e7eee5; color: #294d40; transform: none; }
 .workbench .pagination { border: 0; padding: 18px 0 0; min-height: 0; }
