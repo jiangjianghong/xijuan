@@ -1,12 +1,12 @@
 # 析卷 AI 全量接口手册
 
-> 对应服务版本 0.3.0  
-> Base URL 示例：`http://localhost:5019`  
-> 覆盖范围：当前源码注册的全部业务接口，共 66 个。本文档是自包含手册：接口 schema、业务语义、调用示例、参数说明、副作用、错误细节、配置指南、数据模型、枚举、架构说明和 backlog 均在本文内说明。
+> 对应服务版本 0.3.0
+> Base URL 示例：`http://localhost:5019`
+> 覆盖范围：当前源码注册的全部业务接口，OpenAPI 内共 81 个方法/路径组合，另说明手册读取、健康检查和工作台页面。本文档是自包含手册：接口 schema、业务语义、调用示例、参数说明、副作用、错误细节、配置指南、数据模型、枚举、架构说明均在本文内说明。核对日期：2026-11-25；源码实现优先于历史文档。
 
 ## 0. 系统架构与处理流程
 
-本系统的核心目标是把上传的 PDF 转换为可检索、可溯源、可自动判断的结构化结果。一次完整处理会经过 MinerU 解析、表格识别、文本分块、向量入库、字段提取、逻辑分析六个阶段；接口层负责提交任务、查询状态、管理配置、调试规则和读取结果。
+本系统的核心目标是把上传的 PDF 转换为可检索、可溯源、可自动判断的结构化结果。一次完整处理按 MinerU 解析、表格识别、文本分块、向量入库、字段提取、逻辑分析六个阶段推进；类型关闭 enable_embedding 时跳过向量计算/入库并继续下游；接口层负责提交任务、查询状态、管理配置、调试规则和读取结果。
 
 ### 0.1 读者视角
 
@@ -15,30 +15,30 @@
 | 接入方 / 调用方 | 系统流程 -> 公共约定 -> `/file/parse` -> 回调 / SSE -> 结果查询接口 | 如何上传、如何等待完成、如何读取结果 |
 | 配置维护者 | 文档类型 -> 字段提取 -> 逻辑分析 -> 调试接口 -> 复制 / 导入导出 | 如何为不同文件类型配置字段和规则 |
 | 前端开发 | 接口总览 -> 文件状态 / 详情 -> 回调 / SSE -> source_refs / 页码 | 如何展示队列、详情、PDF 定位和错误 |
-| 后端维护者 | 架构分层 -> 状态机 -> 数据模型 -> 配置项 -> backlog | 如何理解边界、副作用和已知风险 |
+| 后端维护者 | 架构分层 -> 状态机 -> 数据模型 -> 配置项 | 如何理解边界、副作用和已知风险 |
 
 ### 0.2 逻辑架构
 
 | 层级 | 目录 / 模块 | 职责 | 关键输出 |
 |---|---|---|---|
-| HTTP 接入层 | `app.py`、`blue_print/` | 注册 FastAPI 应用、路由、静态 UI、SSE / PDF 响应 | `/file`、`/extraction`、`/analysis`、`/doctype`、`/search`、`/log` |
+| HTTP 接入层 | `app.py`、`blue_print/` | 注册 FastAPI 应用、路由、静态 UI、SSE / PDF 响应 | `/file`、`/extraction`、`/analysis`、`/doctype`、`/search`、`/log`、`/auth`、`/settings`、`/runtime`、`/invocations`、`/api-reference`、`/agent` |
 | 业务编排层 | `service/pipeline_service.py` | 编排六阶段处理、失败标记、从阶段重试、回调 / SSE 事件 | `files.progress`、阶段产物、最终结果 |
 | 阶段服务层 | `service/parse_service.py`、`table_service.py`、`chunk_service.py`、`embedding_service.py`、`extraction_service.py`、`analysis_service.py` | 执行每个具体阶段 | Markdown、表格、分块、向量、字段结果、分析结果 |
 | 配置与模型层 | `model/`、`utils/config.py` | SQLAlchemy ORM、Pydantic schema、配置加载 | MySQL 表、请求 / 响应模型、运行时配置 |
 | 外部依赖层 | MinerU、OpenAI-compatible LLM / Embedding / VL、Milvus、MySQL | PDF 解析、语言模型、视觉模型、向量库、关系库 | 解析内容、模型输出、向量召回、持久化数据 |
-| 前端展示层 | `ui/` | 文件列表、处理队列、详情抽屉、字段 / 规则配置、日志查看 | `/ui` 静态页面 |
+| 前端展示层 | `ui/` | 文件列表、处理队列、文件详情弹窗、字段 / 规则配置、日志查看 | `/ui` 静态页面 |
 
 ### 0.3 核心数据流
 
 ```text
 PDF 上传
-  -> /file/parse 创建 files 记录并落盘 uploads/{file_id}.pdf
+  -> /file/parse 创建 files 记录并落盘到 vl_model.pdf_storage_dir（默认 uploads/{file_id}.pdf）
   -> parsing: MinerU 解析 PDF 为 Markdown / middle_json / page_mapping
   -> tableing: 从 Markdown 表格块提取表名、表格内容和页码
   -> chunking: 把正文和表格切成可检索分块
-  -> embedding: 生成 embedding 并写入 Milvus
-  -> extracting: 按文档类型加载字段配置，执行 table / text / vl 抽取
-  -> analyzing: 按文档类型加载分析规则，执行 judge / calc / custom
+  -> embedding: 将 MySQL 父块切为向量子块写入 Milvus；类型关闭时跳过计算/入库
+  -> extracting: 使用提交时选定的字段版本快照，执行 table / text / vl 与进阶字段抽取
+  -> analyzing: 使用提交时选定的规则版本快照，执行 judge / calc / custom
   -> complete: 文件进入完成态，调用方读取 extraction / analysis / detail
 ```
 
@@ -49,13 +49,13 @@ PDF 上传
 | PDF 解析 | `parsing` | `parse_service` | 调 MinerU，生成 Markdown、middle_json，构建页码映射 | `file_content` | `parsing_failed` |
 | 表格识别 | `tableing` | `table_service` | 提取 HTML 表格块，用 LLM / 回退规则识别表名 | `file_table` | `tableing_failed` |
 | 文本分块 | `chunking` | `chunk_service` | 递归切分 Markdown，表格作为独立块处理 | `file_chunk` | `chunking_failed` |
-| 向量入库 | `embedding` | `embedding_service` | 调 embedding API，写 Milvus collection | Milvus 向量 | `embedding_failed` |
+| 向量入库 | `embedding` | `embedding_service` | 父块再切子块，调 embedding API 写 Milvus；类型关闭时跳过 | Milvus 向量 | `embedding_failed` |
 | 字段提取 | `extracting` | `extraction_service` | 按 `type_id` 加载字段，执行 table / text / vl 抽取 | `extraction_result` | `extracting_failed` |
 | 逻辑分析 | `analyzing` | `analysis_service` | 按 `type_id` 加载规则，执行 judge / calc / custom | `analysis_result` | `analyzing_failed` |
 
 ### 0.5 配置隔离与执行关系
 
-每个文件只绑定一个 `type_id`。字段配置 `extraction_field` 和分析规则 `analysis_rule` 都按 `type_id` 隔离，管线执行时只读取同类型且启用的配置。跨类型复用不能直接共享配置，需要通过复制、导入或派生类型生成独立副本；复制后修改源类型不会影响目标类型。
+每个文件只绑定一个 `type_id`。字段配置 `extraction_field` 和分析规则 `analysis_rule` 都按 `type_id` 隔离，上传/重试提交时按同类型配置和所选 field_versions/rule_versions 保存文件配置快照，执行按快照的 enabled 状态筛选。未指定版本取当前最新；存在快照时，执行期间编辑配置不会改变该文件选定的字段/规则。历史文件缺快照才回退同类型当前启用配置。跨类型复用不能直接共享配置，需要通过复制、导入或派生类型生成独立副本；复制后修改源类型不会影响目标类型。
 
 `field_id` 与 `rule_id` 在当前实现中是全局唯一，不只是类型内唯一。保存配置时，如果同一个 ID 已被其它 `type_id` 占用，会返回冲突错误。
 
@@ -66,15 +66,15 @@ PDF 上传
 | 后台处理 | `mode=async` | 立即返回任务 ID / 文件 ID，后续靠轮询或回调 | 前端上传、外部系统异步集成 |
 | 阻塞处理 | `mode=sync` | 接口阻塞直到执行完成或失败 | 小文件、脚本调试、测试环境 |
 | 流式处理 | `mode=stream` | SSE 分阶段返回事件 | 需要实时进度展示的页面或命令行 |
-| 回调通知 | `callback_url` | 后端主动 POST 阶段和单项完成事件 | 外部业务系统接收处理结果 |
+| 回调通知 | `callback_url` | 非 stream 模式按对应接口约定 POST 事件；simple 省略单项完成通知 | 外部业务系统接收处理结果 |
 
 ### 0.7 结果读取路径
 
 | 目标 | 推荐接口 | 说明 |
 |---|---|---|
 | 查处理进度 | `GET /file/{file_id}/status` | 只读基础状态和错误 |
-| 查完整详情 | `GET /file/{file_id}/detail` | 汇总文件、阶段时间、内容、结果等详情 |
-| 查原始 Markdown | `GET /file/{file_id}/content` | 按页返回内容 |
+| 查完整详情 | `GET /file/{file_id}/detail` | 读取文件元数据、阶段时间、入参和配置版本；内容和结果分别查询 |
+| 查原始 Markdown | `GET /file/{file_id}/content` | 基于 page_mapping 返回逐页 Markdown 数组，不含 middle_json；无映射时返回 [] |
 | 查表格 | `GET /file/{file_id}/tables` | 读取 tableing 产物 |
 | 查分块 | `GET /file/{file_id}/chunks` | 读取 chunking 产物 |
 | 查字段结果 | `GET /file/{file_id}/extraction` | 字段抽取值、理由、页码、溯源 |
@@ -87,15 +87,15 @@ PDF 上传
 |---|---|---|---|---|
 | 文档类型 | `type_id` | `/doctype` 创建或导入 | 文件、字段、规则 | 隔离不同文件格式的配置集合 |
 | 文件记录 | `file_id` | `/file/parse` 上传创建 | 全部阶段服务、结果查询 | 每次上传生成新 ID，同名文件不复用 |
-| 原始 PDF | `uploads/{file_id}.pdf` | 上传时落盘 | PDF 预览、VL 抽取 | 可能被保留策略清理；清理后 PDF 预览和 VL 会失败 |
+| 原始 PDF | `<vl_model.pdf_storage_dir>/{file_id}.pdf`（默认 uploads） | 上传时落盘 | PDF 预览、VL 抽取 | 可能被保留策略清理；清理后 PDF 预览和 VL 会失败 |
 | 解析内容 | `file_content.file_id` | parsing 阶段 | tableing、chunking、page 检索、页码映射 | 保存 Markdown、middle_json、page_mapping |
 | 表格产物 | `file_id + table_index` | tableing 阶段 | table 字段抽取、表格查看 | 表名由 LLM 或回退规则得到 |
 | 分块产物 | `file_id + chunk_id` | chunking 阶段 | MySQL 文本检索、embedding | 普通文本按规则切分，表格通常作为独立块 |
-| 向量数据 | `file_id + chunk_id` | embedding 阶段 | `/search`、`vector_db` 字段抽取 | 存在 Milvus 中，不随回调下发 |
+| 向量数据 | `file_id + chunk_id` | embedding 阶段 | `/search`、`vector_db` 字段抽取 | Milvus 存子块向量，经 parent_chunk_id 对应 MySQL 父块，不随回调下发 |
 | 字段配置 | `field_id` | `/extraction/fields` | extracting 阶段、调试接口 | 当前实现全局唯一，按 `type_id` 隔离执行 |
 | 字段结果 | `file_id + field_id` | extracting 阶段 | `/file/{id}/extraction`、analysis 规则 | 包含 reason、value、pages、source_pages、source_refs |
 | 分析规则 | `rule_id` | `/analysis/rules` | analyzing 阶段、独立分析 | 当前实现全局唯一，按 `type_id` 隔离执行 |
-| 分析结果 | `file_id + rule_id` | analyzing 阶段或 `/analysis/run` 持久化 | `/file/{id}/analysis` | 包含结论、理由、依赖字段值和溯源 |
+| 分析结果 | `file_id + rule_id` | analyzing 阶段或 source=file、persist=true 的 `/analysis/run` | `/file/{id}/analysis` | 包含结论、理由、依赖字段值和溯源 |
 
 核心关系可以简化为：`type_id` 决定配置集合，`file_id` 串联全部阶段产物，`field_id` 决定抽取结果，`rule_id` 决定分析结论。调用方读取结果时，通常以 `file_id` 为入口；配置维护时，通常以 `type_id` 为入口。
 
@@ -104,113 +104,140 @@ PDF 上传
 ## 目录
 
 - [0. 系统架构与处理流程](#0-系统架构与处理流程)
-  - [0.1 读者视角](#01-读者视角)
-  - [0.2 逻辑架构](#02-逻辑架构)
-  - [0.3 核心数据流](#03-核心数据流)
-  - [0.4 六阶段处理管线](#04-六阶段处理管线)
-  - [0.5 配置隔离与执行关系](#05-配置隔离与执行关系)
-  - [0.6 运行模式与通知方式](#06-运行模式与通知方式)
-  - [0.7 结果读取路径](#07-结果读取路径)
-  - [0.8 核心对象关系](#08-核心对象关系)
+  - [0.1 读者视角](#0-1-读者视角)
+  - [0.2 逻辑架构](#0-2-逻辑架构)
+  - [0.3 核心数据流](#0-3-核心数据流)
+  - [0.4 六阶段处理管线](#0-4-六阶段处理管线)
+  - [0.5 配置隔离与执行关系](#0-5-配置隔离与执行关系)
+  - [0.6 运行模式与通知方式](#0-6-运行模式与通知方式)
+  - [0.7 结果读取路径](#0-7-结果读取路径)
+  - [0.8 核心对象关系](#0-8-核心对象关系)
 - [1. 公共约定](#1-公共约定)
-  - [1.1 服务入口](#11-服务入口)
-  - [1.2 通用响应信封](#12-通用响应信封)
-  - [1.3 通用状态码](#13-通用状态码)
-  - [1.4 处理管线与进度状态](#14-处理管线与进度状态)
-  - [1.5 ID 与隔离规则](#15-id-与隔离规则)
-  - [1.6 分页约定](#16-分页约定)
-  - [1.7 请求级模型配置 `model_config`](#17-请求级模型配置-model_config)
+  - [1.1 服务入口](#1-1-服务入口)
+  - [1.2 通用响应信封](#1-2-通用响应信封)
+  - [1.3 通用状态码](#1-3-通用状态码)
+  - [1.4 处理管线与进度状态](#1-4-处理管线与进度状态)
+  - [1.5 ID 与隔离规则](#1-5-id-与隔离规则)
+  - [1.6 分页约定](#1-6-分页约定)
+  - [1.7 请求级模型配置 model_config](#1-7-请求级模型配置-modelconfig)
+  - [1.8 身份、来源检查与示例调用约定](#1-8-身份-来源检查与示例调用约定)
 - [2. 接口总览](#2-接口总览)
-- [3. 文件处理接口 `/file`](#3-文件处理接口-file)
-  - [3.1 `GET /file/list` 分页查询文件列表](#31-get-filelist-分页查询文件列表)
-  - [3.2 `GET /file/processing` 查询处理中队列](#32-get-fileprocessing-查询处理中队列)
-  - [3.3 `POST /file/context_query` 文件片段上下文查询](#33-post-filecontext_query-文件片段上下文查询)
-  - [3.4 `DELETE /file/batch` 批量删除文件](#34-delete-filebatch-批量删除文件)
-  - [3.5 `POST /file/parse` 上传 PDF 并启动处理管线](#35-post-fileparse-上传-pdf-并启动处理管线)
-  - [3.6 `GET /file/{file_id}/status` 查询文件处理状态](#36-get-filefile_idstatus-查询文件处理状态)
-  - [3.7 `GET /file/{file_id}/pdf` 下载/预览原始 PDF](#37-get-filefile_idpdf-下载预览原始-pdf)
-  - [3.8 `DELETE /file/{file_id}` 删除单个文件](#38-delete-filefile_id-删除单个文件)
-  - [3.9 `POST /file/{file_id}/retry/{stage}` 从指定阶段重试](#39-post-filefile_idretrystage-从指定阶段重试)
-  - [3.10 `POST /file/{file_id}/retry/extracting` 快捷重试字段提取](#310-post-filefile_idretryextracting-快捷重试字段提取)
-  - [3.11 `POST /file/{file_id}/retry/analyzing` 快捷重试逻辑分析](#311-post-filefile_idretryanalyzing-快捷重试逻辑分析)
-  - [3.12 `GET /file/{file_id}/tables` 查询文件表格列表](#312-get-filefile_idtables-查询文件表格列表)
-  - [3.13 `GET /file/{file_id}/chunks` 查询文件分块列表](#313-get-filefile_idchunks-查询文件分块列表)
-  - [3.14 `POST /file/{file_id}/recompute_page_mapping` 重算页码映射](#314-post-filefile_idrecompute_page_mapping-重算页码映射)
-  - [3.15 `GET /file/{file_id}/outline` 查询章节大纲](#315-get-filefile_idoutline-查询章节大纲)
-  - [3.16 `GET /file/{file_id}/content` 按页返回 Markdown 内容](#316-get-filefile_idcontent-按页返回-markdown-内容)
-  - [3.17 `GET /file/{file_id}/extraction` 查询字段提取结果](#317-get-filefile_idextraction-查询字段提取结果)
-  - [3.18 `GET /file/{file_id}/analysis` 查询逻辑分析结果](#318-get-filefile_idanalysis-查询逻辑分析结果)
-  - [3.19 `GET /file/{file_id}/detail` 查询完整文件详情](#319-get-filefile_iddetail-查询完整文件详情)
-  - [3.20 `GET /file/stats` 文件处理统计](#320-get-filestats-文件处理统计)
-- [4. 字段提取接口 `/extraction`](#4-字段提取接口-extraction)
-  - [4.1 `GET /extraction/match-prompt-defaults` 获取提示词模板默认值](#41-get-extractionmatch-prompt-defaults-获取提示词模板默认值)
-  - [4.2 `GET /extraction/fields` 查询字段配置](#42-get-extractionfields-查询字段配置)
-  - [4.3 `POST /extraction/fields` 新增/更新字段配置](#43-post-extractionfields-新增更新字段配置)
-  - [4.4 `DELETE /extraction/fields/{field_id}` 删除字段配置](#44-delete-extractionfieldsfield_id-删除字段配置)
-  - [4.5 `GET /extraction/fields/{field_id}/check` 检查字段 ID 是否存在](#45-get-extractionfieldsfield_idcheck-检查字段-id-是否存在)
-  - [4.6 `POST /extraction/test` 字段提取同步调试](#46-post-extractiontest-字段提取同步调试)
-  - [4.7 `POST /extraction/test/stream` 字段提取流式调试](#47-post-extractionteststream-字段提取流式调试)
-- [5. 逻辑分析接口 `/analysis`](#5-逻辑分析接口-analysis)
-  - [5.1 `GET /analysis/rules` 查询分析规则](#51-get-analysisrules-查询分析规则)
-  - [5.2 `POST /analysis/rules` 新增/更新分析规则](#52-post-analysisrules-新增更新分析规则)
-  - [5.3 `DELETE /analysis/rules/{rule_id}` 删除分析规则](#53-delete-analysisrulesrule_id-删除分析规则)
-  - [5.4 `GET /analysis/rules/{rule_id}/check` 检查规则 ID 是否存在](#54-get-analysisrulesrule_idcheck-检查规则-id-是否存在)
-  - [5.5 `POST /analysis/test` 逻辑分析同步调试](#55-post-analysistest-逻辑分析同步调试)
-  - [5.6 `POST /analysis/run` 独立逻辑分析执行](#56-post-analysisrun-独立逻辑分析执行)
-  - [5.7 `POST /analysis/test/stream` 逻辑分析流式调试](#57-post-analysisteststream-逻辑分析流式调试)
-  - [5.8 `GET /analysis/tasks/{task_id}` 查询独立分析任务](#58-get-analysistaskstask_id-查询独立分析任务)
-- [6. 文档类型接口 `/doctype`](#6-文档类型接口-doctype)
-  - [6.1 `GET /doctype/list` 查询文档类型列表](#61-get-doctypelist-查询文档类型列表)
-  - [6.2 `POST /doctype` 新增/更新文档类型](#62-post-doctype-新增更新文档类型)
-  - [6.3 `PUT /doctype/{type_id}` 更新文档类型，可改 ID](#63-put-doctypetype_id-更新文档类型可改-id)
-  - [6.4 `DELETE /doctype/{type_id}` 删除文档类型](#64-delete-doctypetype_id-删除文档类型)
-  - [6.5 `POST /doctype/batch_delete` 批量删除文档类型](#65-post-doctypebatch_delete-批量删除文档类型)
-  - [6.6 `POST /doctype/{type_id}/copy_from` 从源类型复制配置](#66-post-doctypetype_idcopy_from-从源类型复制配置)
-  - [6.7 `GET /doctype/{type_id}/export` 导出类型配置](#67-get-doctypetype_idexport-导出类型配置)
-  - [6.8 `POST /doctype/import` 从 JSON 载荷导入配置](#68-post-doctypeimport-从-json-载荷导入配置)
-  - [6.9 `GET /doctype/{type_id}/params` 查询类型入参定义](#69-get-doctypetype_idparams-查询类型入参定义)
-  - [6.10 `POST /doctype/{type_id}/params` 新增/更新类型入参](#610-post-doctypetype_idparams-新增更新类型入参)
-  - [6.11 `DELETE /doctype/{type_id}/params/{param_key}` 删除类型入参](#611-delete-doctypetype_idparamsparam_key-删除类型入参)
-  - [6.12 `GET /doctype/{type_id}/config_version` 查询配置版本](#612-get-doctypetype_idconfig_version-查询配置版本)
-  - [6.13 `GET /doctype/projects` 查询项目列表](#613-get-doctypeprojects-查询项目列表)
-  - [6.14 `POST /doctype/projects` 新增/更新项目](#614-post-doctypeprojects-新增更新项目)
-  - [6.15 `DELETE /doctype/projects/{project_id}` 删除项目](#615-delete-doctypeprojectsproject_id-删除项目)
-  - [6.16 `POST /doctype/batch_assign_project` 批量归类类型到项目](#616-post-doctypebatch_assign_project-批量归类类型到项目)
-  - [6.17 `POST /doctype/{type_id}/promote` 标记为模板](#617-post-doctypetype_idpromote-标记为模板)
-  - [6.18 `POST /doctype/{type_id}/demote` 取消模板标记](#618-post-doctypetype_iddemote-取消模板标记)
-- [7. 向量检索接口 `/search`](#7-向量检索接口-search)
-- [8. 系统设置接口 `/settings`](#8-系统设置接口-settings)
-  - [8.1 `POST /settings/login` 管理员登录](#81-post-settingslogin-管理员登录)
-  - [8.2 `GET /settings/session` 查询会话状态](#82-get-settingssession-查询会话状态)
-  - [8.3 `GET /settings/config` 读取运行时配置](#83-get-settingsconfig-读取运行时配置)
-  - [8.4 `PATCH /settings/config` 更新运行时配置](#84-patch-settingsconfig-更新运行时配置)
-  - [8.5 `POST /settings/logout` 退出登录](#85-post-settingslogout-退出登录)
-- [9. 运行时监控接口 `/runtime`](#9-运行时监控接口-runtime)
-  - [9.1 `GET /runtime/concurrency` 查询并发池状态](#91-get-runtimeconcurrency-查询并发池状态)
-- [10. 调用日志接口 `/invocations`](#10-调用日志接口-invocations)
-  - [10.1 `GET /invocations` 分页查询调用日志](#101-get-invocations-分页查询调用日志)
-  - [10.2 `GET /invocations/{log_id}` 查询调用详情](#102-get-invocationslog_id-查询调用详情)
-  - [10.3 `GET /invocations/{log_id}/result.json` 下载调用结果](#103-get-invocationslog_idresultjson-下载调用结果)
-- [11. 日志接口 `/log`](#11-日志接口-log)
+- [3. 文件处理接口 /file](#3-文件处理接口-/file)
+  - [3.1 GET /file/list 分页查询文件列表](#3-1-get-/file/list-分页查询文件列表)
+  - [3.2 GET /file/processing 查询处理中队列](#3-2-get-/file/processing-查询处理中队列)
+  - [3.3 POST /file/context_query 文件片段上下文查询](#3-3-post-/file/contextquery-文件片段上下文查询)
+  - [3.4 DELETE /file/batch 批量删除文件](#3-4-delete-/file/batch-批量删除文件)
+  - [3.5 POST /file/parse 上传 PDF 并启动处理管线](#3-5-post-/file/parse-上传-pdf-并启动处理管线)
+  - [3.6 GET /file/{file_id}/status 查询文件处理状态](#3-6-get-/file/fileid/status-查询文件处理状态)
+  - [3.7 GET /file/{file_id}/pdf 下载/预览原始 PDF](#3-7-get-/file/fileid/pdf-下载/预览原始-pdf)
+  - [3.8 DELETE /file/{file_id} 删除单个文件](#3-8-delete-/file/fileid-删除单个文件)
+  - [3.9 POST /file/{file_id}/retry/{stage} 从指定阶段重试](#3-9-post-/file/fileid/retry/stage-从指定阶段重试)
+  - [3.10 POST /file/{file_id}/retry/extracting 快捷重试字段提取](#3-10-post-/file/fileid/retry/extracting-快捷重试字段提取)
+  - [3.11 POST /file/{file_id}/retry/analyzing 快捷重试逻辑分析](#3-11-post-/file/fileid/retry/analyzing-快捷重试逻辑分析)
+  - [3.12 GET /file/{file_id}/tables 查询文件表格列表](#3-12-get-/file/fileid/tables-查询文件表格列表)
+  - [3.13 GET /file/{file_id}/chunks 查询文件分块列表](#3-13-get-/file/fileid/chunks-查询文件分块列表)
+  - [3.14 POST /file/{file_id}/recompute_page_mapping 重算页码映射](#3-14-post-/file/fileid/recomputepagemapping-重算页码映射)
+  - [3.15 GET /file/{file_id}/outline 查询章节大纲](#3-15-get-/file/fileid/outline-查询章节大纲)
+  - [3.16 GET /file/{file_id}/content 按页返回 Markdown 内容](#3-16-get-/file/fileid/content-按页返回-markdown-内容)
+  - [3.17 GET /file/{file_id}/extraction 查询字段提取结果](#3-17-get-/file/fileid/extraction-查询字段提取结果)
+  - [3.18 GET /file/{file_id}/analysis 查询逻辑分析结果](#3-18-get-/file/fileid/analysis-查询逻辑分析结果)
+  - [3.19 GET /file/{file_id}/detail 查询完整文件详情](#3-19-get-/file/fileid/detail-查询完整文件详情)
+  - [3.20 GET /file/stats 文件处理统计](#3-20-get-/file/stats-文件处理统计)
+- [4. 字段提取接口 /extraction](#4-字段提取接口-/extraction)
+  - [4.1 GET /extraction/match-prompt-defaults 获取提示词模板默认值](#4-1-get-/extraction/match-prompt-defaults-获取提示词模板默认值)
+  - [4.2 GET /extraction/fields 查询字段配置](#4-2-get-/extraction/fields-查询字段配置)
+  - [4.3 POST /extraction/fields 新增字段 / 新版本 / 修改指定版本](#4-3-post-/extraction/fields-新增字段-/-新版本-/-修改指定版本)
+  - [4.4 DELETE /extraction/fields/{field_id} 删除字段配置](#4-4-delete-/extraction/fields/fieldid-删除字段配置)
+  - [4.5 GET /extraction/fields/{field_id}/check 检查字段 ID 是否存在](#4-5-get-/extraction/fields/fieldid/check-检查字段-id-是否存在)
+  - [4.6 POST /extraction/test 字段提取同步调试](#4-6-post-/extraction/test-字段提取同步调试)
+  - [4.7 POST /extraction/test/stream 字段提取流式调试](#4-7-post-/extraction/test/stream-字段提取流式调试)
+  - [4.8 GET /extraction/fields/{field_id}/versions 查询字段全部版本](#4-8-get-/extraction/fields/fieldid/versions-查询字段全部版本)
+  - [4.9 GET /extraction/fields/{field_id}/versions/{version} 查询指定版本](#4-9-get-/extraction/fields/fieldid/versions/version-查询指定版本)
+- [5. 逻辑分析接口 /analysis](#5-逻辑分析接口-/analysis)
+  - [5.1 GET /analysis/rules 查询分析规则](#5-1-get-/analysis/rules-查询分析规则)
+  - [5.2 POST /analysis/rules 新增/更新分析规则](#5-2-post-/analysis/rules-新增/更新分析规则)
+  - [5.3 DELETE /analysis/rules/{rule_id} 删除分析规则](#5-3-delete-/analysis/rules/ruleid-删除分析规则)
+  - [5.4 GET /analysis/rules/{rule_id}/check 检查规则 ID 是否存在](#5-4-get-/analysis/rules/ruleid/check-检查规则-id-是否存在)
+  - [5.5 POST /analysis/test 逻辑分析同步调试](#5-5-post-/analysis/test-逻辑分析同步调试)
+  - [5.6 POST /analysis/run 独立逻辑分析执行](#5-6-post-/analysis/run-独立逻辑分析执行)
+  - [5.7 POST /analysis/test/stream 逻辑分析流式调试](#5-7-post-/analysis/test/stream-逻辑分析流式调试)
+  - [5.8 GET /analysis/tasks/{task_id} 查询独立分析任务](#5-8-get-/analysis/tasks/taskid-查询独立分析任务)
+  - [5.9 GET /analysis/rules/{rule_id}/versions 查询规则版本列表](#5-9-get-/analysis/rules/ruleid/versions-查询规则版本列表)
+  - [5.10 GET /analysis/rules/{rule_id}/versions/{version} 查询规则版本详情](#5-10-get-/analysis/rules/ruleid/versions/version-查询规则版本详情)
+- [6. 文档类型接口 /doctype](#6-文档类型接口-/doctype)
+  - [6.1 GET /doctype/list 查询文档类型列表](#6-1-get-/doctype/list-查询文档类型列表)
+  - [6.2 POST /doctype 新增/更新文档类型](#6-2-post-/doctype-新增/更新文档类型)
+  - [6.3 PUT /doctype/{type_id} 更新文档类型，可改 ID](#6-3-put-/doctype/typeid-更新文档类型-可改-id)
+  - [6.4 DELETE /doctype/{type_id} 删除文档类型](#6-4-delete-/doctype/typeid-删除文档类型)
+  - [6.5 POST /doctype/batch_delete 批量删除文档类型](#6-5-post-/doctype/batchdelete-批量删除文档类型)
+  - [6.6 POST /doctype/{type_id}/copy_from 从源类型复制配置](#6-6-post-/doctype/typeid/copyfrom-从源类型复制配置)
+  - [6.7 GET /doctype/{type_id}/export 导出类型配置](#6-7-get-/doctype/typeid/export-导出类型配置)
+  - [6.8 POST /doctype/import 从 JSON 载荷导入配置](#6-8-post-/doctype/import-从-json-载荷导入配置)
+  - [6.9 GET /doctype/{type_id}/params 查询类型入参定义](#6-9-get-/doctype/typeid/params-查询类型入参定义)
+  - [6.10 POST /doctype/{type_id}/params 新增/更新类型入参](#6-10-post-/doctype/typeid/params-新增/更新类型入参)
+  - [6.11 DELETE /doctype/{type_id}/params/{param_key} 删除类型入参](#6-11-delete-/doctype/typeid/params/paramkey-删除类型入参)
+  - [6.12 GET /doctype/{type_id}/config_version 查询配置版本](#6-12-get-/doctype/typeid/configversion-查询配置版本)
+  - [6.13 GET /doctype/projects 查询项目列表](#6-13-get-/doctype/projects-查询项目列表)
+  - [6.14 POST /doctype/projects 新增/更新项目](#6-14-post-/doctype/projects-新增/更新项目)
+  - [6.15 DELETE /doctype/projects/{project_id} 删除项目](#6-15-delete-/doctype/projects/projectid-删除项目)
+  - [6.16 POST /doctype/batch_assign_project 批量归类类型到项目](#6-16-post-/doctype/batchassignproject-批量归类类型到项目)
+  - [6.17 POST /doctype/{type_id}/promote 标记为模板](#6-17-post-/doctype/typeid/promote-标记为模板)
+  - [6.18 POST /doctype/{type_id}/demote 取消模板标记](#6-18-post-/doctype/typeid/demote-取消模板标记)
+- [7. 向量检索接口 /search](#7-向量检索接口-/search)
+  - [7.1 POST /search 向量相似度检索](#7-1-post-/search-向量相似度检索)
+- [8. 管理员认证与系统设置 /auth、/settings](#8-管理员认证与系统设置-/auth-/settings)
+  - [8.1 POST /auth/login 管理员登录（兼容 POST /settings/login）](#8-1-post-/auth/login-管理员登录-兼容-post-/settings/login)
+  - [8.2 GET /auth/session 查询 Cookie 会话（兼容 GET /settings/session）](#8-2-get-/auth/session-查询-cookie-会话-兼容-get-/settings/session)
+  - [8.3 GET /settings/config 读取运行时配置](#8-3-get-/settings/config-读取运行时配置)
+  - [8.4 PATCH /settings/config 更新运行时配置](#8-4-patch-/settings/config-更新运行时配置)
+  - [8.5 POST /auth/logout 退出登录（兼容 POST /settings/logout）](#8-5-post-/auth/logout-退出登录-兼容-post-/settings/logout)
+  - [8.6 GET /settings/access 读取访问控制](#8-6-get-/settings/access-读取访问控制)
+  - [8.7 POST /settings/access/keys 创建 API Key](#8-7-post-/settings/access/keys-创建-api-key)
+  - [8.8 POST /settings/access/allowlist 创建 IP 白名单](#8-8-post-/settings/access/allowlist-创建-ip-白名单)
+  - [8.9 PATCH /settings/access/{kind}/{entry_id} 启用/禁用条目](#8-9-patch-/settings/access/kind/entryid-启用/禁用条目)
+  - [8.10 DELETE /settings/access/{kind}/{entry_id} 删除条目](#8-10-delete-/settings/access/kind/entryid-删除条目)
+  - [8.11 POST /settings/access/keys/{entry_id}/rotate 重新生成密钥](#8-11-post-/settings/access/keys/entryid/rotate-重新生成密钥)
+- [9. 运行时监控接口 /runtime](#9-运行时监控接口-/runtime)
+  - [9.1 GET /runtime/concurrency 查询并发池状态](#9-1-get-/runtime/concurrency-查询并发池状态)
+- [10. 业务调用日志接口 /invocations](#10-业务调用日志接口-/invocations)
+  - [10.1 GET /invocations 分页查询调用日志](#10-1-get-/invocations-分页查询调用日志)
+  - [10.2 GET /invocations/{log_id} 查询调用详情](#10-2-get-/invocations/logid-查询调用详情)
+  - [10.3 GET /invocations/{log_id}/result.json 下载结果快照](#10-3-get-/invocations/logid/result-json-下载结果快照)
+- [11. 日志接口 /log](#11-日志接口-/log)
+  - [11.1 GET /log/files 查询日志文件列表](#11-1-get-/log/files-查询日志文件列表)
+  - [11.2 GET /log/recent 查询最近日志](#11-2-get-/log/recent-查询最近日志)
+  - [11.3 GET /log/stream 实时日志流](#11-3-get-/log/stream-实时日志流)
 - [12. 异步回调契约](#12-异步回调契约)
+  - [12.1 适用接口、投递与时序](#12-1-适用接口-投递与时序)
+  - [12.2 文件管线回调信封](#12-2-文件管线回调信封)
+  - [12.3 stage_done 完整负载](#12-3-stagedone-完整负载)
+  - [12.4 独立分析任务回调](#12-4-独立分析任务回调)
 - [13. SSE 流式事件契约](#13-sse-流式事件契约)
+  - [13.1 传输格式与流分类](#13-1-传输格式与流分类)
+  - [13.2 文件管线事件与字段](#13-2-文件管线事件与字段)
+  - [13.3 独立分析流](#13-3-独立分析流)
+  - [13.4 调试、日志与助手流](#13-4-调试-日志与助手流)
 - [14. 枚举与关键结构速查](#14-枚举与关键结构速查)
-  - [14.1 枚举](#141-枚举)
-  - [14.2 source_refs 结构要点](#142-source_refs-结构要点)
-  - [14.3 pages 与 source_pages](#143-pages-与-source_pages)
-  - [14.4 占位符规则](#144-占位符规则)
+  - [14.1 枚举](#14-1-枚举)
+  - [14.2 source_refs 结构要点](#14-2-sourcerefs-结构要点)
+  - [14.3 pages 与 source_pages](#14-3-pages-与-sourcepages)
+  - [14.4 占位符规则](#14-4-占位符规则)
 - [15. 附录](#15-附录)
-  - [12.1 附录说明](#121-附录说明)
-  - [12.2 逻辑分析配置手册](#122-逻辑分析配置手册)
-  - [12.3 `config.yaml` 配置手册](#123-configyaml-配置手册)
-  - [12.4 字段提取配置手册](#124-字段提取配置手册)
-  - [12.5 `source_refs` 溯源结构与页码定位](#125-source_refs-溯源结构与页码定位)
-  - [12.6 库表结构](#126-库表结构)
-  - [12.7 枚举值与状态机](#127-枚举值与状态机)
-  - [12.8 MinerU 解析集成](#128-mineru-解析集成)
-  - [12.9 功能优化 Backlog](#129-功能优化-backlog)
-
----
+  - [15.1 附录导航](#15-1-附录导航)
+  - [15.2 逻辑分析配置手册](#15-2-逻辑分析配置手册)
+  - [15.3 config.yaml 配置手册](#15-3-config-yaml-配置手册)
+  - [15.4 字段提取配置手册](#15-4-字段提取配置手册)
+  - [15.5 source_refs 溯源结构与页码定位](#15-5-sourcerefs-溯源结构与页码定位)
+  - [15.6 库表结构](#15-6-库表结构)
+  - [15.7 枚举值与状态机](#15-7-枚举值与状态机)
+  - [15.8 MinerU 解析集成](#15-8-mineru-解析集成)
+- [16. 文档智能体接口 /agent](#16-文档智能体接口-/agent)
+  - [16.1 GET /agent/files 搜索可引用文件](#16-1-get-/agent/files-搜索可引用文件)
+  - [16.2 POST /agent/stream 流式问答](#16-2-post-/agent/stream-流式问答)
+- [17. 健康检查、手册读取与服务页面](#17-健康检查-手册读取与服务页面)
+  - [17.1 GET /health 存活检查](#17-1-get-/health-存活检查)
+  - [17.2 GET /api-reference 读取总手册](#17-2-get-/api-reference-读取总手册)
+  - [17.3 HTML、静态资源与跳转](#17-3-html-静态资源与跳转)
 
 ## 1. 公共约定
 
@@ -221,19 +248,21 @@ PDF 上传
 | 默认服务地址 | `http://localhost:5019` |
 | Swagger UI | `GET /docs` |
 | OpenAPI JSON | 运行服务可暴露 FastAPI OpenAPI schema；本文档已把当前接口结构和业务说明写入正文 |
-| 前端页面 | `GET /ui` |
-| 鉴权 | 后台/管理接口使用管理员会话；业务接口支持会话、API Key 或 IP/CIDR 白名单。完整配置和新接口见 [登录与接口访问控制](api/auth.md) |
+| 前端页面 | `GET /ui/` |
+| 鉴权 | 所有受保护接口（含系统设置、Key 管理、删除与日志）均接受管理员 Cookie、Bearer API Key 或 IP/CIDR 白名单；详见第 8 章 |
 | JSON 编码 | UTF-8，接口消息、字段名、日志和错误文本大量使用中文 |
+
+示例采用 Bash/curl 语法，`<API_KEY>`、`<FILE_ID>`、`<VERSION>` 等需替换为真实值。PowerShell 请使用 curl.exe，并按本地 Shell 调整续行和引号。
 
 ### 1.2 通用响应信封
 
-除 `text/event-stream` 流和 `application/pdf` 二进制下载外，大多数接口返回 `ResponseWrapper`。
+大多数 JSON 接口返回 `ResponseWrapper`；例外包括 /agent/files、/health、/invocations/{log_id}/result.json 的裸 JSON，SSE、PDF、HTML 与重定向也不包信封。
 
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|:--:|---|
 | `code` | integer | 是 | 业务状态码。成功通常为 `200`；少量业务校验失败会在 HTTP 200 下返回 `code=400` |
 | `message` | string | 是 | 人类可读消息，默认 `success` |
-| `data` | any | 否 | 业务负载，具体类型随接口而定 |
+| `data` | any/null | 是 | 业务负载；没有业务负载时仍输出 data:null |
 
 成功示例：
 
@@ -271,20 +300,24 @@ Pydantic 422 校验错误示例：
 |---|---|---|
 | `200` | 成功、异步任务已受理、批量操作完成、SSE 建连、PDF 下载 | `ResponseWrapper` / SSE / PDF |
 | `400` | 参数值不合法、业务前置校验失败 | `{"detail":"..."}` 或 `ResponseWrapper` |
+| `401` | 无有效 Cookie、Bearer Key 或白名单；账号密码错误 | {"detail":"..."} |
+| `403` | 来源检查拒绝；登录或有效 Cookie 写请求缺安全头 | {"detail":"..."} |
 | `404` | 文件、字段、规则、类型、项目、日志文件、原始 PDF 不存在 | `{"detail":"..."}` 或 `ResponseWrapper` |
 | `409` | ID 被其它类型占用、删除存在依赖但未强制 | `{"detail":"..."}` 或 `ResponseWrapper` |
-| `422` | 请求体字段类型、正则、枚举、模型级校验失败 | FastAPI 校验错误数组 |
-| `500` | 外部依赖或内部执行异常 | `{"detail":"..."}` 或 `ResponseWrapper` |
+| `422` | 字段类型、正则、枚举、模型级校验失败，或设置/访问控制业务校验拒绝 | detail 校验数组，或 {"detail":"业务错误"} |
+| `429` | 管理员登录失败达到限速 | {"detail":"..."} |
+| `500` | 外部依赖或内部执行异常 | {"detail":"..."} 或 ResponseWrapper |
+| `503` | Agent 模型未配置，或 Uvicorn proxy headers 配置冲突 | {"detail":"..."} |
 
 ### 1.4 处理管线与进度状态
 
-文件上传后进入 6 阶段管线：
+文件先排队等待当前进程管线令牌，再进入 6 阶段；queued 不是第七个处理阶段：
 
 ```text
-parsing -> tableing -> chunking -> embedding -> extracting -> analyzing -> complete
+queued -> parsing -> tableing -> chunking -> embedding -> extracting -> analyzing -> complete
 ```
 
-每个运行态都有对应失败态：`parsing_failed`、`tableing_failed`、`chunking_failed`、`embedding_failed`、`extracting_failed`、`analyzing_failed`。失败时 `files.error` 保存错误。服务启动恢复逻辑会把崩溃前残留的 `*ing` 改为对应 `*_failed`，并清理孤儿阶段数据。
+每个运行态都有对应失败态：`parsing_failed`、`tableing_failed`、`chunking_failed`、`embedding_failed`、`extracting_failed`、`analyzing_failed`。失败时 `files.error` 保存错误。服务启动恢复把残留 `*ing` 改为对应 `*_failed`；queued 因内存后台任务丢失改为 parsing_failed，需显式重试。独立分析任务及调用日志分别恢复失败状态，不自动续跑，并清理相应孤儿阶段数据。
 
 ### 1.5 ID 与隔离规则
 
@@ -303,7 +336,7 @@ parsing -> tableing -> chunking -> embedding -> extracting -> analyzing -> compl
 
 ### 1.7 请求级模型配置 `model_config`
 
-上传主流程、指定阶段重试、独立逻辑分析、字段提取调试和逻辑分析调试均支持可选 `model_config`，同步、异步和流式模式语义一致。其结构与设置里的模型分组一致：`extraction`、`analysis`、`table_name_validation`、`rerank`、`vl_model`、`embedding`。
+上传主流程、指定阶段重试、独立逻辑分析、字段提取调试和逻辑分析调试均支持可选 `model_config`，同步、异步和流式模式语义一致。允许字段是设置模型组的受限子集：`extraction`、`analysis`、`table_name_validation`、`rerank`、`vl_model`、`embedding`。
 
 字段按“只覆盖请求中出现的键”合并；不传的分组/字段继续使用服务器设置。字段值会按与设置相同的 Pydantic 规则校验，未知分组、未知字段、类型错误或数值越界会拒绝请求。
 
@@ -387,16 +420,17 @@ parsing -> tableing -> chunking -> embedding -> extracting -> analyzing -> compl
 | `POST /extraction/test`、`POST /extraction/test/stream` | JSON 请求体顶层 `model_config`，与字段 `config` 并列 |
 | `POST /analysis/test`、`POST /analysis/test/stream` | JSON 请求体顶层 `model_config`；`re_extract=true` 时临时抽取也使用其中的抽取/VL/Embedding 配置 |
 
-覆盖按字段进行：未传分组或字段继续读取服务器设置。`extra_params` 是任意 JSON 对象，按键合并到请求顶层，覆盖 `temperature`、`top_p` 等标准参数；`model`、`messages`、`stream` 由系统控制。比如 `{"enable_thinking":true}` 会作为顶层参数发送，`{"extra_body":{"enable_thinking":true}}` 会保留嵌套结构。`api_key` 直接传字符串，空字符串表示本次调用不使用密钥，不接受设置读取接口的 `{configured: bool}` 或设置更新的 secrets 操作。兼容 `embedding.model_name` 及 extraction/table_name_validation 的 `llm_base_url`、`llm_model`、`llm_api_key`、`llm_timeout`、`llm_retry_count` 别名；别名与规范字段值冲突时拒绝请求。
+覆盖按字段进行：未传分组或字段继续读取服务器设置。`extra_params` 的键须为字符串，除 model/messages/stream 外可传供应商 JSON 参数，按键浅合并到请求顶层，覆盖 `temperature`、`top_p` 等标准参数；`model`、`messages`、`stream` 由系统控制。请求附加参数与服务器默认按键合并，空对象不会清空已有键，嵌套对象不深合并。字段/规则级 extra_params 之后仍能覆盖同名参数。比如 `{"enable_thinking":true}` 会作为顶层参数发送，`{"extra_body":{"enable_thinking":true}}` 会保留嵌套结构。`api_key` 直接传字符串，空字符串表示本次调用不使用密钥，不接受设置读取接口的 `{configured: bool}` 或设置更新的 secrets 操作。兼容 `embedding.model_name` 及 extraction/table_name_validation 的 `llm_base_url`、`llm_model`、`llm_api_key`、`llm_timeout`、`llm_retry_count` 别名；别名与规范字段值冲突时拒绝请求。
 
 配置仅在本次调用及其子任务中生效，不修改 YAML、进程设置或文件记录；后续重试若要继续使用相同模型，需要再次传入。不同请求独立隔离，仍共用服务器的全局和任务并发限制。`concurrency`、旧模型并发字段及 `vl_model.pdf_storage_dir` 不允许覆盖。Embedding 与设置一样只开放 `base_url`、`model`（或 `model_name`）、`api_key`；所选模型需要与现有 Milvus 向量数据及集合维度匹配。
 
-上传表单 JSON 非法、未知分组/字段或参数值非法返回 HTTP 400；重试的配置语义错误返回 HTTP 400（请求体结构错误为 422）；分析与调试 JSON schema 校验失败为 HTTP 422。校验在提交任务前完成，传入密钥在调用日志中脱敏。表名模型仍按原规则在空配置时继承抽取模型。
+上传表单 JSON 非法、未知分组/字段或参数值非法返回 HTTP 400；重试的配置语义错误返回 HTTP 400（请求体结构错误为 422）；分析与调试 JSON schema 校验失败为 HTTP 422。校验在提交任务前完成，传入密钥在调用日志中脱敏。表名模型按逐字段 null/空字符串规则继承本次 extraction；analysis 不继承 extraction。请求级 api_key 显式空字符串不发鉴权头；未覆盖且服务器密钥为空时，文本客户端保留 Bearer EMPTY 兼容逻辑。
 
 上传示例：
 
 ```bash
 curl -X POST 'http://localhost:5019/file/parse?mode=async' \
+  -H 'Authorization: Bearer <API_KEY>' \
   -F 'file=@example.pdf' \
   -F 'model_config={"extraction":{"model":"extract-model","temperature":0.2},"analysis":{"model":"judge-model"}}'
 ```
@@ -405,94 +439,113 @@ curl -X POST 'http://localhost:5019/file/parse?mode=async' \
 
 ```bash
 curl -X POST 'http://localhost:5019/file/FILE_ID/retry/analyzing?mode=sync' \
-  -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <API_KEY>' -H 'Content-Type: application/json' \
   -d '{"model_config":{"analysis":{"base_url":"https://example.com/v1","model":"judge-model","api_key":"your-key"}}}'
 ```
 
+
+### 1.8 身份、来源检查与示例调用约定
+
+| 方式 | 请求中如何提供 | 适用范围 |
+|---|---|---|
+| 管理员会话 | Cookie: xijuan_session=<SESSION> | 全部受保护接口；有效 Cookie 的 POST/PUT/PATCH/DELETE 另带 X-Requested-With: XMLHttpRequest |
+| API Key | Authorization: Bearer <API_KEY> | 全部受保护接口；完整 Key 以 xj_ 开头，不支持 X-API-Key 或 URL 查询密钥 |
+| IP 白名单 | 实际来源 IP 命中启用的 IP/CIDR 条目 | 全部受保护接口，来源端口不参与匹配 |
+
+本文 curl 为 Bash 语法；Windows PowerShell 可使用 curl.exe 并按 shell 调整续行和引号。<API_KEY>/<FILE_ID>/<VERSION> 等为待替换占位符，不是可使用的真实值。省略鉴权头的简化示例仍需要已有 Cookie 或来源白名单。登录接口始终要求 X-Requested-With: XMLHttpRequest；有效管理员 Cookie 优先于 Key/IP，因此同时携带有效 Cookie 的写请求仍需安全头。
+
+来源检查适用于公开和受保护接口：拒绝 Sec-Fetch-Site: cross-site，提供 Origin 时须与当前入口或 access_control.allowed_origins 精确匹配；浏览器跨站页面导航存在跳转登录页的例外。allowed_origins 不授予身份，也不等同 CORS 全放行。命令行通常不发送 Origin/Fetch-Site。可信代理仅由 YAML trusted_proxies 声明，逐跳剥离 X-Forwarded-For；必须以 --no-proxy-headers 启动 Uvicorn，避免原始对端被覆盖。
+
 ## 2. 接口总览
 
-| 分组 | 数量 | 说明 |
-|---|---:|---|
-| `/file` | 19 | 文件上传、处理、重试、内容、结果、删除 |
-| `/extraction` | 7 | 字段配置、默认提示词、同步/流式调试 |
-| `/analysis` | 8 | 分析规则、同步/流式调试、独立分析执行、任务查询 |
-| `/doctype` | 18 | 文档类型、参数管理、复制、导入导出、模板、项目归类 |
-| `/search` | 1 | 向量检索 |
-| `/settings` | 5 | 运行时配置管理、会话认证 |
-| `/runtime` | 1 | 并发池状态监控 |
-| `/invocations` | 3 | 调用日志查询和结果下载 |
-| `/log` | 3 | 应用日志读取和实时流 |
+当前 register_routers() 注册 83 个方法/路径组合，其中 81 个出现在 OpenAPI；另有 app.py 注册的 GET /health，共列出 84 项。兼容登录路径单独计数；框架文档页、重定向及静态资源见 17.3，不逐文件计数。点击说明可跳转参数表、响应字段和示例。
 
-| 方法 | 路径 | 简述 |
-|---|---|---|
-| GET | `/file/list` | 分页查询文件列表 |
-| GET | `/file/processing` | 查询处理中队列 |
-| POST | `/file/context_query` | 文件片段上下文查询 |
-| DELETE | `/file/batch` | 批量删除文件 |
-| POST | `/file/parse` | 上传 PDF 并启动管线 |
-| GET | `/file/{file_id}/status` | 查询文件处理状态 |
-| GET | `/file/{file_id}/pdf` | 下载/预览原始 PDF |
-| DELETE | `/file/{file_id}` | 删除单个文件 |
-| POST | `/file/{file_id}/retry/{stage}` | 从指定阶段重试 |
-| POST | `/file/{file_id}/retry/extracting` | 快捷重试字段提取 |
-| POST | `/file/{file_id}/retry/analyzing` | 快捷重试逻辑分析 |
-| GET | `/file/{file_id}/tables` | 查询表格列表 |
-| GET | `/file/{file_id}/chunks` | 查询分块列表 |
-| POST | `/file/{file_id}/recompute_page_mapping` | 重算页码映射 |
-| GET | `/file/{file_id}/outline` | 查询章节大纲 |
-| GET | `/file/{file_id}/content` | 按页返回 Markdown 内容 |
-| GET | `/file/{file_id}/extraction` | 查询字段提取结果 |
-| GET | `/file/{file_id}/analysis` | 查询逻辑分析结果 |
-| GET | `/file/{file_id}/detail` | 查询完整文件详情 |
-| GET | `/file/stats` | 文件处理统计 |
-| GET | `/extraction/match-prompt-defaults` | 获取匹配提示词默认值 |
-| GET | `/extraction/fields` | 查询字段配置 |
-| POST | `/extraction/fields` | 新增/更新字段配置 |
-| DELETE | `/extraction/fields/{field_id}` | 删除字段配置 |
-| GET | `/extraction/fields/{field_id}/check` | 检查字段 ID 是否存在 |
-| POST | `/extraction/test` | 字段提取同步调试 |
-| POST | `/extraction/test/stream` | 字段提取流式调试 |
-| GET | `/analysis/rules` | 查询分析规则 |
-| POST | `/analysis/rules` | 新增/更新分析规则 |
-| DELETE | `/analysis/rules/{rule_id}` | 删除分析规则 |
-| GET | `/analysis/rules/{rule_id}/check` | 检查规则 ID 是否存在 |
-| POST | `/analysis/test` | 逻辑分析同步调试 |
-| POST | `/analysis/run` | 独立逻辑分析执行 |
-| POST | `/analysis/test/stream` | 逻辑分析流式调试 |
-| GET | `/analysis/tasks/{task_id}` | 查询独立分析任务 |
-| GET | `/doctype/list` | 查询文档类型列表 |
-| POST | `/doctype` | 新增/更新文档类型 |
-| PUT | `/doctype/{type_id}` | 更新文档类型，可改 ID |
-| DELETE | `/doctype/{type_id}` | 删除文档类型 |
-| POST | `/doctype/batch_delete` | 批量删除文档类型 |
-| POST | `/doctype/{type_id}/copy_from` | 从源类型复制配置 |
-| GET | `/doctype/{type_id}/export` | 导出类型配置 |
-| POST | `/doctype/import` | 导入类型配置 |
-| GET | `/doctype/{type_id}/params` | 查询类型入参定义 |
-| POST | `/doctype/{type_id}/params` | 新增/更新类型入参 |
-| DELETE | `/doctype/{type_id}/params/{param_key}` | 删除类型入参 |
-| GET | `/doctype/{type_id}/config_version` | 查询配置版本 |
-| GET | `/doctype/projects` | 查询项目列表 |
-| POST | `/doctype/projects` | 新增/更新项目 |
-| DELETE | `/doctype/projects/{project_id}` | 删除项目 |
-| POST | `/doctype/batch_assign_project` | 批量归类类型到项目 |
-| POST | `/doctype/{type_id}/promote` | 标记为模板 |
-| POST | `/doctype/{type_id}/demote` | 取消模板标记 |
-| POST | `/search` | 向量检索 |
-| POST | `/settings/login` | 管理员登录 |
-| GET | `/settings/session` | 查询会话状态 |
-| GET | `/settings/config` | 读取运行时配置 |
-| PATCH | `/settings/config` | 更新运行时配置 |
-| POST | `/settings/logout` | 退出登录 |
-| GET | `/runtime/concurrency` | 查询并发池状态 |
-| GET | `/invocations` | 分页查询调用日志 |
-| GET | `/invocations/{log_id}` | 查询调用详情 |
-| GET | `/invocations/{log_id}/result.json` | 下载调用结果 |
-| GET | `/log/files` | 查询日志文件 |
-| GET | `/log/recent` | 查询最近日志 |
-| GET | `/log/stream` | 实时日志流 |
-
----
+| 方法 | 路径 | 说明 / 详细章节 | OpenAPI |
+|---|---|---|:--:|
+| GET | `/file/list` | [3.1 GET /file/list 分页查询文件列表](#3-1-get-/file/list-分页查询文件列表) | 是 |
+| GET | `/file/processing` | [3.2 GET /file/processing 查询处理中队列](#3-2-get-/file/processing-查询处理中队列) | 是 |
+| GET | `/file/stats` | [3.20 GET /file/stats 文件处理统计](#3-20-get-/file/stats-文件处理统计) | 是 |
+| POST | `/file/context_query` | [3.3 POST /file/context_query 文件片段上下文查询](#3-3-post-/file/contextquery-文件片段上下文查询) | 是 |
+| DELETE | `/file/batch` | [3.4 DELETE /file/batch 批量删除文件](#3-4-delete-/file/batch-批量删除文件) | 是 |
+| POST | `/file/parse` | [3.5 POST /file/parse 上传 PDF 并启动处理管线](#3-5-post-/file/parse-上传-pdf-并启动处理管线) | 是 |
+| GET | `/file/{file_id}/status` | [3.6 GET /file/{file_id}/status 查询文件处理状态](#3-6-get-/file/fileid/status-查询文件处理状态) | 是 |
+| GET | `/file/{file_id}/pdf` | [3.7 GET /file/{file_id}/pdf 下载/预览原始 PDF](#3-7-get-/file/fileid/pdf-下载/预览原始-pdf) | 是 |
+| DELETE | `/file/{file_id}` | [3.8 DELETE /file/{file_id} 删除单个文件](#3-8-delete-/file/fileid-删除单个文件) | 是 |
+| POST | `/file/{file_id}/retry/{stage}` | [3.9 POST /file/{file_id}/retry/{stage} 从指定阶段重试](#3-9-post-/file/fileid/retry/stage-从指定阶段重试) | 是 |
+| POST | `/file/{file_id}/retry/extracting` | [3.10 POST /file/{file_id}/retry/extracting 快捷重试字段提取](#3-10-post-/file/fileid/retry/extracting-快捷重试字段提取) | 是 |
+| POST | `/file/{file_id}/retry/analyzing` | [3.11 POST /file/{file_id}/retry/analyzing 快捷重试逻辑分析](#3-11-post-/file/fileid/retry/analyzing-快捷重试逻辑分析) | 是 |
+| GET | `/file/{file_id}/tables` | [3.12 GET /file/{file_id}/tables 查询文件表格列表](#3-12-get-/file/fileid/tables-查询文件表格列表) | 是 |
+| GET | `/file/{file_id}/chunks` | [3.13 GET /file/{file_id}/chunks 查询文件分块列表](#3-13-get-/file/fileid/chunks-查询文件分块列表) | 是 |
+| POST | `/file/{file_id}/recompute_page_mapping` | [3.14 POST /file/{file_id}/recompute_page_mapping 重算页码映射](#3-14-post-/file/fileid/recomputepagemapping-重算页码映射) | 是 |
+| GET | `/file/{file_id}/outline` | [3.15 GET /file/{file_id}/outline 查询章节大纲](#3-15-get-/file/fileid/outline-查询章节大纲) | 是 |
+| GET | `/file/{file_id}/content` | [3.16 GET /file/{file_id}/content 按页返回 Markdown 内容](#3-16-get-/file/fileid/content-按页返回-markdown-内容) | 是 |
+| GET | `/file/{file_id}/extraction` | [3.17 GET /file/{file_id}/extraction 查询字段提取结果](#3-17-get-/file/fileid/extraction-查询字段提取结果) | 是 |
+| GET | `/file/{file_id}/analysis` | [3.18 GET /file/{file_id}/analysis 查询逻辑分析结果](#3-18-get-/file/fileid/analysis-查询逻辑分析结果) | 是 |
+| GET | `/file/{file_id}/detail` | [3.19 GET /file/{file_id}/detail 查询完整文件详情](#3-19-get-/file/fileid/detail-查询完整文件详情) | 是 |
+| GET | `/extraction/match-prompt-defaults` | [4.1 GET /extraction/match-prompt-defaults 获取提示词模板默认值](#4-1-get-/extraction/match-prompt-defaults-获取提示词模板默认值) | 是 |
+| GET | `/extraction/fields` | [4.2 GET /extraction/fields 查询字段配置](#4-2-get-/extraction/fields-查询字段配置) | 是 |
+| POST | `/extraction/fields` | [4.3 POST /extraction/fields 新增字段 / 新版本 / 修改指定版本](#4-3-post-/extraction/fields-新增字段-/-新版本-/-修改指定版本) | 是 |
+| GET | `/extraction/fields/{field_id}/versions` | [4.8 GET /extraction/fields/{field_id}/versions 查询字段全部版本](#4-8-get-/extraction/fields/fieldid/versions-查询字段全部版本) | 是 |
+| GET | `/extraction/fields/{field_id}/versions/{version}` | [4.9 GET /extraction/fields/{field_id}/versions/{version} 查询指定版本](#4-9-get-/extraction/fields/fieldid/versions/version-查询指定版本) | 是 |
+| DELETE | `/extraction/fields/{field_id}` | [4.4 DELETE /extraction/fields/{field_id} 删除字段配置](#4-4-delete-/extraction/fields/fieldid-删除字段配置) | 是 |
+| GET | `/extraction/fields/{field_id}/check` | [4.5 GET /extraction/fields/{field_id}/check 检查字段 ID 是否存在](#4-5-get-/extraction/fields/fieldid/check-检查字段-id-是否存在) | 是 |
+| POST | `/extraction/test` | [4.6 POST /extraction/test 字段提取同步调试](#4-6-post-/extraction/test-字段提取同步调试) | 是 |
+| POST | `/extraction/test/stream` | [4.7 POST /extraction/test/stream 字段提取流式调试](#4-7-post-/extraction/test/stream-字段提取流式调试) | 是 |
+| GET | `/analysis/rules` | [5.1 GET /analysis/rules 查询分析规则](#5-1-get-/analysis/rules-查询分析规则) | 是 |
+| POST | `/analysis/rules` | [5.2 POST /analysis/rules 新增/更新分析规则](#5-2-post-/analysis/rules-新增/更新分析规则) | 是 |
+| GET | `/analysis/rules/{rule_id}/versions` | [5.9 GET /analysis/rules/{rule_id}/versions 查询规则版本列表](#5-9-get-/analysis/rules/ruleid/versions-查询规则版本列表) | 是 |
+| GET | `/analysis/rules/{rule_id}/versions/{version}` | [5.10 GET /analysis/rules/{rule_id}/versions/{version} 查询规则版本详情](#5-10-get-/analysis/rules/ruleid/versions/version-查询规则版本详情) | 是 |
+| DELETE | `/analysis/rules/{rule_id}` | [5.3 DELETE /analysis/rules/{rule_id} 删除分析规则](#5-3-delete-/analysis/rules/ruleid-删除分析规则) | 是 |
+| GET | `/analysis/rules/{rule_id}/check` | [5.4 GET /analysis/rules/{rule_id}/check 检查规则 ID 是否存在](#5-4-get-/analysis/rules/ruleid/check-检查规则-id-是否存在) | 是 |
+| POST | `/analysis/test` | [5.5 POST /analysis/test 逻辑分析同步调试](#5-5-post-/analysis/test-逻辑分析同步调试) | 是 |
+| GET | `/analysis/tasks/{task_id}` | [5.8 GET /analysis/tasks/{task_id} 查询独立分析任务](#5-8-get-/analysis/tasks/taskid-查询独立分析任务) | 是 |
+| POST | `/analysis/run` | [5.6 POST /analysis/run 独立逻辑分析执行](#5-6-post-/analysis/run-独立逻辑分析执行) | 是 |
+| POST | `/analysis/test/stream` | [5.7 POST /analysis/test/stream 逻辑分析流式调试](#5-7-post-/analysis/test/stream-逻辑分析流式调试) | 是 |
+| POST | `/search` | [7.1 POST /search 向量相似度检索](#7-1-post-/search-向量相似度检索) | 是 |
+| GET | `/doctype/list` | [6.1 GET /doctype/list 查询文档类型列表](#6-1-get-/doctype/list-查询文档类型列表) | 是 |
+| POST | `/doctype` | [6.2 POST /doctype 新增/更新文档类型](#6-2-post-/doctype-新增/更新文档类型) | 是 |
+| PUT | `/doctype/{type_id}` | [6.3 PUT /doctype/{type_id} 更新文档类型，可改 ID](#6-3-put-/doctype/typeid-更新文档类型-可改-id) | 是 |
+| GET | `/doctype/{type_id}/params` | [6.9 GET /doctype/{type_id}/params 查询类型入参定义](#6-9-get-/doctype/typeid/params-查询类型入参定义) | 是 |
+| POST | `/doctype/{type_id}/params` | [6.10 POST /doctype/{type_id}/params 新增/更新类型入参](#6-10-post-/doctype/typeid/params-新增/更新类型入参) | 是 |
+| DELETE | `/doctype/{type_id}/params/{param_key}` | [6.11 DELETE /doctype/{type_id}/params/{param_key} 删除类型入参](#6-11-delete-/doctype/typeid/params/paramkey-删除类型入参) | 是 |
+| DELETE | `/doctype/{type_id}` | [6.4 DELETE /doctype/{type_id} 删除文档类型](#6-4-delete-/doctype/typeid-删除文档类型) | 是 |
+| POST | `/doctype/batch_delete` | [6.5 POST /doctype/batch_delete 批量删除文档类型](#6-5-post-/doctype/batchdelete-批量删除文档类型) | 是 |
+| POST | `/doctype/{type_id}/copy_from` | [6.6 POST /doctype/{type_id}/copy_from 从源类型复制配置](#6-6-post-/doctype/typeid/copyfrom-从源类型复制配置) | 是 |
+| GET | `/doctype/{type_id}/export` | [6.7 GET /doctype/{type_id}/export 导出类型配置](#6-7-get-/doctype/typeid/export-导出类型配置) | 是 |
+| GET | `/doctype/{type_id}/config_version` | [6.12 GET /doctype/{type_id}/config_version 查询配置版本](#6-12-get-/doctype/typeid/configversion-查询配置版本) | 是 |
+| POST | `/doctype/import` | [6.8 POST /doctype/import 从 JSON 载荷导入配置](#6-8-post-/doctype/import-从-json-载荷导入配置) | 是 |
+| GET | `/doctype/projects` | [6.13 GET /doctype/projects 查询项目列表](#6-13-get-/doctype/projects-查询项目列表) | 是 |
+| POST | `/doctype/projects` | [6.14 POST /doctype/projects 新增/更新项目](#6-14-post-/doctype/projects-新增/更新项目) | 是 |
+| DELETE | `/doctype/projects/{project_id}` | [6.15 DELETE /doctype/projects/{project_id} 删除项目](#6-15-delete-/doctype/projects/projectid-删除项目) | 是 |
+| POST | `/doctype/batch_assign_project` | [6.16 POST /doctype/batch_assign_project 批量归类类型到项目](#6-16-post-/doctype/batchassignproject-批量归类类型到项目) | 是 |
+| POST | `/doctype/{type_id}/promote` | [6.17 POST /doctype/{type_id}/promote 标记为模板](#6-17-post-/doctype/typeid/promote-标记为模板) | 是 |
+| POST | `/doctype/{type_id}/demote` | [6.18 POST /doctype/{type_id}/demote 取消模板标记](#6-18-post-/doctype/typeid/demote-取消模板标记) | 是 |
+| GET | `/log/files` | [11.1 GET /log/files 查询日志文件列表](#11-1-get-/log/files-查询日志文件列表) | 是 |
+| GET | `/log/recent` | [11.2 GET /log/recent 查询最近日志](#11-2-get-/log/recent-查询最近日志) | 是 |
+| GET | `/log/stream` | [11.3 GET /log/stream 实时日志流](#11-3-get-/log/stream-实时日志流) | 是 |
+| GET | `/api-reference` | [17.2 GET /api-reference 读取总手册](#17-2-get-/api-reference-读取总手册) | 否 |
+| POST | `/settings/login` | [8.1 POST /auth/login 管理员登录（兼容 POST /settings/login）](#8-1-post-/auth/login-管理员登录-兼容-post-/settings/login) | 是 |
+| GET | `/settings/session` | [8.2 GET /auth/session 查询 Cookie 会话（兼容 GET /settings/session）](#8-2-get-/auth/session-查询-cookie-会话-兼容-get-/settings/session) | 是 |
+| GET | `/settings/config` | [8.3 GET /settings/config 读取运行时配置](#8-3-get-/settings/config-读取运行时配置) | 是 |
+| PATCH | `/settings/config` | [8.4 PATCH /settings/config 更新运行时配置](#8-4-patch-/settings/config-更新运行时配置) | 是 |
+| POST | `/settings/logout` | [8.5 POST /auth/logout 退出登录（兼容 POST /settings/logout）](#8-5-post-/auth/logout-退出登录-兼容-post-/settings/logout) | 是 |
+| POST | `/auth/login` | [8.1 POST /auth/login 管理员登录（兼容 POST /settings/login）](#8-1-post-/auth/login-管理员登录-兼容-post-/settings/login) | 是 |
+| GET | `/auth/session` | [8.2 GET /auth/session 查询 Cookie 会话（兼容 GET /settings/session）](#8-2-get-/auth/session-查询-cookie-会话-兼容-get-/settings/session) | 是 |
+| POST | `/auth/logout` | [8.5 POST /auth/logout 退出登录（兼容 POST /settings/logout）](#8-5-post-/auth/logout-退出登录-兼容-post-/settings/logout) | 是 |
+| GET | `/settings/access` | [8.6 GET /settings/access 读取访问控制](#8-6-get-/settings/access-读取访问控制) | 是 |
+| POST | `/settings/access/keys` | [8.7 POST /settings/access/keys 创建 API Key](#8-7-post-/settings/access/keys-创建-api-key) | 是 |
+| POST | `/settings/access/allowlist` | [8.8 POST /settings/access/allowlist 创建 IP 白名单](#8-8-post-/settings/access/allowlist-创建-ip-白名单) | 是 |
+| PATCH | `/settings/access/{kind}/{entry_id}` | [8.9 PATCH /settings/access/{kind}/{entry_id} 启用/禁用条目](#8-9-patch-/settings/access/kind/entryid-启用/禁用条目) | 是 |
+| DELETE | `/settings/access/{kind}/{entry_id}` | [8.10 DELETE /settings/access/{kind}/{entry_id} 删除条目](#8-10-delete-/settings/access/kind/entryid-删除条目) | 是 |
+| POST | `/settings/access/keys/{entry_id}/rotate` | [8.11 POST /settings/access/keys/{entry_id}/rotate 重新生成密钥](#8-11-post-/settings/access/keys/entryid/rotate-重新生成密钥) | 是 |
+| GET | `/runtime/concurrency` | [9.1 GET /runtime/concurrency 查询并发池状态](#9-1-get-/runtime/concurrency-查询并发池状态) | 是 |
+| GET | `/invocations` | [10.1 GET /invocations 分页查询调用日志](#10-1-get-/invocations-分页查询调用日志) | 是 |
+| GET | `/invocations/{log_id}/result.json` | [10.3 GET /invocations/{log_id}/result.json 下载结果快照](#10-3-get-/invocations/logid/result-json-下载结果快照) | 是 |
+| GET | `/invocations/{log_id}` | [10.2 GET /invocations/{log_id} 查询调用详情](#10-2-get-/invocations/logid-查询调用详情) | 是 |
+| GET | `/agent` | [16.1 GET /agent/files 搜索可引用文件](#16-1-get-/agent/files-搜索可引用文件) | 否 |
+| GET | `/agent/files` | [16.1 GET /agent/files 搜索可引用文件](#16-1-get-/agent/files-搜索可引用文件) | 是 |
+| POST | `/agent/stream` | [16.2 POST /agent/stream 流式问答](#16-2-post-/agent/stream-流式问答) | 是 |
+| GET | `/health` | [17.1 GET /health 存活检查](#17-1-get-/health-存活检查) | 否 |
 
 ## 3. 文件处理接口 `/file`
 
@@ -519,10 +572,27 @@ curl -X POST 'http://localhost:5019/file/FILE_ID/retry/analyzing?mode=sync' \
 | `status` | string | 否 | `""` | 按 `files.progress` 精确过滤；空串不过滤 |
 | `type_id` | string | 否 | `""` | 按文档类型精确过滤；空串返回全部类型 |
 
+响应字段（路径相对于 `data`，公共信封见第 1 章）：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `items` | object[] | 本页文件数组，按 create_time 倒序 |
+| `total` | integer | 过滤后的总数量 |
+| `page` | integer | 请求页码回显 |
+| `page_size` | integer | 请求每页条数回显 |
+| `total_pages` | integer | 总页数；无文件时仍为 1 |
+| `items[].file_id` | string | 文件 ID |
+| `items[].file_name` | string | 上传时的文件名 |
+| `items[].file_size` | integer | 原始文件大小，单位字节 |
+| `items[].progress` | string | queued、六阶段运行态、*_failed 或 complete，兼容遗留状态 |
+| `items[].type_id` | string | 文档类型 ID，历史空值回退 default |
+| `items[].error` | string/null | 文件级错误信息，无错误时通常为 null |
+| `items[].create_time` | string(date-time)/null | ISO 8601 创建时间，当前不附加时区偏移 |
+
 请求示例：
 
 ```bash
-curl "http://localhost:5019/file/list?page=1&page_size=20&type_id=default&status=complete"
+curl -H "Authorization: Bearer <API_KEY>" "http://localhost:5019/file/list?page=1&page_size=20&type_id=default&status=complete"
 ```
 
 响应示例：
@@ -557,9 +627,12 @@ curl "http://localhost:5019/file/list?page=1&page_size=20&type_id=default&status
 - `total_pages` 在无数据时仍返回 `1`，这是当前源码逻辑。
 - 文件列表只返回基础字段；阶段起止时间请查询 `/file/{file_id}/detail`。
 
+
+参数边界：源码没有限制 page/page_size 的最小值或上限。接入方应传 page>=1、page_size>=1；page_size=0 在有数据时可能触发除零异常，不能认为所有非法分页都会返回 422。
+
 ### 3.2 `GET /file/processing` 查询处理中队列
 
-返回当前仍处于运行态的文件，供前端队列轮询使用。运行态集合包含 `parsing`、`table_name_validating`、`tableing`、`chunking`、`embedding`、`extracting`、`analyzing`。
+返回当前仍处于运行态的文件，供前端队列轮询使用。运行态集合包含 `queued`、`parsing`、`table_name_validating`、`tableing`、`chunking`、`embedding`、`extracting`、`analyzing`。
 
 | 项 | 说明 |
 |---|---|
@@ -575,10 +648,22 @@ curl "http://localhost:5019/file/list?page=1&page_size=20&type_id=default&status
 |---|---|:--:|---|---|
 | `type_id` | string | 否 | `""` | 为空返回全部类型；非空只返回该类型处理中文件 |
 
+响应字段（路径相对于 `data` 的数组元素，公共信封见第 1 章）：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `file_id` | string | 文件 ID |
+| `file_name` | string | 上传时的文件名 |
+| `progress` | string | queued、六阶段运行态、*_failed 或 complete，兼容遗留状态 |
+| `type_id` | string | 文档类型 ID，历史空值回退 default |
+| `type_name` | string/null | 文档类型名称，左连接无记录时为 null |
+| `project_id` | string/null | 所属项目 ID，未分组或左连接无记录时为 null |
+| `create_time` | string(date-time)/null | ISO 8601 创建时间，当前不附加时区偏移 |
+
 请求示例：
 
 ```bash
-curl "http://localhost:5019/file/processing?type_id=financial_report"
+curl -H "Authorization: Bearer <API_KEY>" "http://localhost:5019/file/processing?type_id=financial_report"
 ```
 
 响应示例：
@@ -631,10 +716,45 @@ curl "http://localhost:5019/file/processing?type_id=financial_report"
 | `case_sensitive` | boolean | 否 | `false` | 是否大小写敏感 |
 | `include_all_chunks` | boolean | 否 | `true` | 是否返回全部分块并标记命中 |
 
+响应字段（路径相对于 `data`，公共信封见第 1 章）：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `file_id` | string | 文件 ID |
+| `query` | string | 去除首尾空白后的查询文本 |
+| `query_type` | string | 请求枚举回显；两种值当前都执行字面量匹配 |
+| `matched` | boolean | 是否至少命中一次 |
+| `match_count` | integer | 全文全部非重叠命中数 |
+| `matches` | object[] | 按出现位置升序的全部命中，未命中为 [] |
+| `chunks` | object[] | 按 chunk_index 升序的全部分块；include_all_chunks=false 为 [] |
+| `matches[].match_index` | integer | 命中序号，从 1 开始 |
+| `matches[].keyword` | string | query 回显 |
+| `matches[].position` | integer | 命中起点，与 match_start_pos 相同 |
+| `matches[].match_start_pos` | integer | 命中全文字符起点，从 0 开始 |
+| `matches[].match_end_pos` | integer | 命中全文字符终点，不包含该位置 |
+| `matches[].context_start_pos` | integer | 上下文全文字符起点 |
+| `matches[].context_end_pos` | integer | 上下文全文字符终点，不包含该位置 |
+| `matches[].context` | string | 命中及前后窗口文本，文首文尾截断 |
+| `matches[].page_num` | string | PDF 页码字符串，例如 2 或 2-3；无映射时为空字符串 |
+| `matches[].bboxes` | object<string,any>[] | 命中区间对应的块级框数组；无框为 [] |
+| `chunks[].file_id` | string | 文件 ID |
+| `chunks[].chunk_id` | string | 分块 ID |
+| `chunks[].chunk_index` | integer | 分块序号，从 0 开始 |
+| `chunks[].total_chunks` | integer | 该文件总分块数 |
+| `chunks[].chunk_content` | string | 分块正文 |
+| `chunks[].start_pos` | integer | 全文字符起点，从 0 开始 |
+| `chunks[].end_pos` | integer | 全文字符终点，不包含该位置 |
+| `chunks[].page_num` | string | PDF 页码字符串，例如 2 或 2-3；无映射时为空字符串 |
+| `chunks[].hit` | boolean | 分块与任一命中区间相交时为 true |
+| `chunks[].hit_count` | integer | 与本分块相交的命中个数，跨块命中可能在多个分块计数 |
+| `matches[].bboxes[].page_num` | integer | PDF 页码，从 1 开始 |
+| `matches[].bboxes[].bbox` | number[4] | [x0,y0,x1,y1] 原始页坐标，非 0～1 归一坐标 |
+| `matches[].bboxes[].page_size` | number[2]（可省略） | [width,height]；原映射没有尺寸时省略此键 |
+
 请求示例：
 
 ```bash
-curl -X POST http://localhost:5019/file/context_query \
+curl -H "Authorization: Bearer <API_KEY>" -X POST http://localhost:5019/file/context_query \
   -H "Content-Type: application/json" \
   -d '{"file_id":"3f2a7d4b0c2e45a98e0d6a5c1b8f9340","query":"注册资本","context_before":50,"context_after":200}'
 ```
@@ -653,7 +773,7 @@ curl -X POST http://localhost:5019/file/context_query \
     "match_count": 1,
     "matches": [
       {
-        "match_index": 0,
+        "match_index": 1,
         "keyword": "注册资本",
         "position": 1280,
         "match_start_pos": 1280,
@@ -691,6 +811,9 @@ curl -X POST http://localhost:5019/file/context_query \
 | `404` | 文件内容不存在 | 文件未完成 parsing 或内容记录缺失 |
 | `422` | `file_id` / `query` 为空 | Pydantic 校验失败 |
 
+
+检索语义：keyword/text_fragment 当前均对全文执行转义后的字面量匹配，不做分词、模糊或语义搜索；正则符号按普通字符处理。file_id/query 均去除首尾空白后校验非空。字符位置是 Python 字符索引，不是 UTF-8 字节偏移；终点为半开区间。
+
 ### 3.4 `DELETE /file/batch` 批量删除文件
 
 批量删除文件及关联数据。MySQL 关联表同步删除并提交，Milvus 向量和原始 PDF 通过后台任务逐个清理。
@@ -701,7 +824,7 @@ curl -X POST http://localhost:5019/file/context_query \
 | 路径 | `/file/batch` |
 | Content-Type | `application/json` |
 | 响应 | `ResponseWrapper<BatchDeleteResponse>` |
-| 副作用 | 删除 MySQL 文件数据，后台删除 Milvus 向量和 `uploads/{file_id}.pdf` |
+| 副作用 | 删除 MySQL 文件数据，后台删除 Milvus 向量和原始 PDF（配置目录，默认 `uploads/{file_id}.pdf`） |
 
 请求体参数：
 
@@ -709,10 +832,17 @@ curl -X POST http://localhost:5019/file/context_query \
 |---|---|:--:|---|---|
 | `file_ids` | string[] | 是 | 无 | 要删除的文件 ID 列表；不存在或删除异常的 ID 进入 `failed_ids` |
 
+响应字段（路径相对于 `data`，公共信封见第 1 章）：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `deleted_count` | integer | 成功删除的文件数 |
+| `failed_ids` | string[] | 不存在或处理失败的 ID，完全成功时为 [] |
+
 请求示例：
 
 ```bash
-curl -X DELETE http://localhost:5019/file/batch \
+curl -H "Authorization: Bearer <API_KEY>" -X DELETE http://localhost:5019/file/batch \
   -H "Content-Type: application/json" \
   -d '{"file_ids":["3f2a7d4b0c2e45a98e0d6a5c1b8f9340","missing_id"]}'
 ```
@@ -732,9 +862,9 @@ curl -X DELETE http://localhost:5019/file/batch \
 
 注意事项：
 
-- 单个 ID 失败不会回滚其它已删除文件。
+- 不存在 ID 加入 failed_ids 后继续。列表可为空，且不自动去重，重复 ID 首次删除后可能成为失败项。SQL 删除在同一事务内最终一次 commit；数据库异常可能影响整个事务，不能把每个 ID 当成独立事务。
 - 后台清理 Milvus / PDF 失败只记录 warning，不改变已返回的删除结果。
-- 删除范围包含 `file_content`、`file_table`、`file_chunk`、`extraction_result`、`analysis_result`、`files`。
+- 删除范围包含 `file_content`、`file_table`、`file_chunk`、`extraction_result`、`analysis_result`、`files`；不删除调用日志和字段/规则/文档类型配置。
 
 ### 3.5 `POST /file/parse` 上传 PDF 并启动处理管线
 
@@ -762,17 +892,19 @@ curl -X DELETE http://localhost:5019/file/batch \
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|:--:|---|
 | `file` | file | 是 | PDF 文件；大小受 `mineru.max_file_size` 限制 |
-| `model_config` | string | 否 | 请求级模型覆盖的 JSON 对象字符串；字段清单见本章 1.7，未传字段沿用设置，并发仍使用服务器配置 |
-| `params` | string | 否 | 文档类型入参的 JSON 对象字符串；值仅支持字符串、数字、布尔值或 `null` |
+| `model_config` | string | 否 | 请求级模型覆盖的 JSON 对象字符串；字段清单见 1.7，未传字段沿用设置，并发仍使用服务器配置 |
+| `params` | string | 否 | 文档类型入参的 JSON 对象字符串；标量值或 null |
+| `field_versions` | string | 否 | field_id 到正整数版本的 JSON 对象字符串，如 {"revenue":2}；未指定项用最新版本 |
+| `rule_versions` | string | 否 | rule_id 到正整数版本的 JSON 对象字符串；未指定项用最新版本 |
 
-`params` 中的 key 必须已通过 `GET /doctype/{type_id}/params` 定义。服务端按“默认值 <- 本次传入值覆盖”合并参数，并把完整快照写入 `files.input_params`；字段和规则配置中的 `<param>参数标识</param>` 会使用该快照渲染。`null` 会归一为空字符串，未传 `params` 等价于空对象。
+`params` 中的 key 必须已由类型入参管理接口定义，可通过 `GET /doctype/{type_id}/params` 查询。服务端按“默认值 <- 本次传入值覆盖”合并参数，并把完整快照写入 `files.input_params`；字段和规则配置中的 `<param>参数标识</param>` 会使用该快照渲染。`null` 会归一为空字符串，未传 `params` 等价于空对象。
 
 参数校验发生在生成 `file_id`、建档和写入原始 PDF 之前。非法 JSON、顶层不是对象、值为对象/数组、含未知 key，或缺少无默认值的必填参数，都会直接返回 HTTP `400`，且不会产生文件记录或落盘文件。
 
-异步请求示例：
+异步请求示例（假设 contract 类型已创建并定义 current_date/year/include_tax 入参）：
 
 ```bash
-curl -X POST "http://localhost:5019/file/parse?type_id=contract&mode=async" \
+curl -H "Authorization: Bearer <API_KEY>" -X POST "http://localhost:5019/file/parse?type_id=contract&mode=async" \
   -F "file=@report.pdf" \
   -F 'params={"current_date":"2026-09-01","year":2025,"include_tax":true}'
 ```
@@ -780,14 +912,14 @@ curl -X POST "http://localhost:5019/file/parse?type_id=contract&mode=async" \
 同步请求示例：
 
 ```bash
-curl -X POST "http://localhost:5019/file/parse?type_id=default&mode=sync&callback_url=http://127.0.0.1:9000/callback" \
+curl -H "Authorization: Bearer <API_KEY>" -X POST "http://localhost:5019/file/parse?type_id=default&mode=sync&callback_url=http://127.0.0.1:9000/callback" \
   -F "file=@report.pdf"
 ```
 
 流式请求示例：
 
 ```bash
-curl -N -X POST "http://localhost:5019/file/parse?type_id=default&mode=stream" \
+curl -H "Authorization: Bearer <API_KEY>" -N -X POST "http://localhost:5019/file/parse?type_id=default&mode=stream" \
   -F "file=@report.pdf"
 ```
 
@@ -797,7 +929,7 @@ curl -N -X POST "http://localhost:5019/file/parse?type_id=default&mode=stream" \
 {
   "code": 200,
   "message": "文件已提交处理（异步）",
-  "data": {"file_id": "3f2a7d4b0c2e45a98e0d6a5c1b8f9340"}
+  "data": {"file_id": "3f2a7d4b0c2e45a98e0d6a5c1b8f9340", "config_versions": {"field_versions":{"company_name":1},"rule_versions":{}}}
 }
 ```
 
@@ -807,7 +939,7 @@ curl -N -X POST "http://localhost:5019/file/parse?type_id=default&mode=stream" \
 {
   "code": 200,
   "message": "文件处理完成",
-  "data": {"file_id": "3f2a7d4b0c2e45a98e0d6a5c1b8f9340"}
+  "data": {"file_id": "3f2a7d4b0c2e45a98e0d6a5c1b8f9340", "config_versions": {"field_versions":{"company_name":1},"rule_versions":{}}}
 }
 ```
 
@@ -825,10 +957,51 @@ curl -N -X POST "http://localhost:5019/file/parse?type_id=default&mode=stream" \
 
 - 每次上传都会生成新 `file_id`，不会因为文件名相同而复用旧记录。
 - `params` 落库的是合并默认值后的完整快照；后续 retry 沿用上传时的值，不受类型默认值之后修改的影响。
-- 上传时会尝试把原始 PDF 写到 `uploads/{file_id}.pdf`，VL 字段和 PDF 预览依赖该文件；写盘失败只记 warning，不阻断管线。
+- 上传时会尝试把原始 PDF 写到 `vl_model.pdf_storage_dir` 指定目录（默认 `uploads/{file_id}.pdf`），VL 字段和 PDF 预览依赖该文件；写盘失败只记 warning，不阻断管线。
 - `callback_url` 每次回调超时默认 2.5 秒（`callback.timeout` 可配），失败不影响主流程。
 - `callback_mode=simple` 时不发 `field_done`/`rule_done`，接收端只能看到阶段起止与终态汇总，无法拿到「N/M 字段完成」的中途进度。
 - `mode=stream` 的响应是 SSE，不再返回 JSON 信封。
+
+
+响应字段（sync/async，相对于 data）：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `file_id` | string | 本次新建文件 ID；不是独立分析 task_id |
+| `config_versions` | object | 受理时选定的配置快照版本映射，含未启用配置 |
+| `config_versions.field_versions` | object<string,integer> | field_id → 正整数版本；无字段为 {} |
+| `config_versions.rule_versions` | object<string,integer> | rule_id → 正整数版本；无规则为 {} |
+
+
+流式响应示例（节选，完整字段见第 13 章）：
+
+```text
+event: parsing_start
+data: {"file_id":"3f2a7d4b0c2e45a98e0d6a5c1b8f9340","stage":"parsing_start","message":"开始 MinerU 解析"}
+
+event: field_extracted
+data: {"file_id":"3f2a7d4b0c2e45a98e0d6a5c1b8f9340","stage":"field_extracted","message":"字段提取完成: 公司名称","field_id":"company_name","field_name":"公司名称","extracted_value":"示例公司","reason":"第一页明确列示","success":true,"current":1,"total":1}
+
+event: complete
+data: {"file_id":"3f2a7d4b0c2e45a98e0d6a5c1b8f9340","stage":"complete","message":"文件处理完成"}
+
+```
+
+异步后续读取：
+
+```bash
+curl -H "Authorization: Bearer <API_KEY>" "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/status"
+curl -H "Authorization: Bearer <API_KEY>" "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/extraction"
+curl -H "Authorization: Bearer <API_KEY>" "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/analysis"
+```
+
+先轮询 /status，见 complete 或 *_failed 后读取结果/错误；queued 表示等待全局管线并发槽。同步成功也只给 ID 和版本，完整结果另行查询；流式首个管线事件带 file_id，排队期间可能没有事件。
+
+- 上传受理时固定同类型全部字段、规则配置快照。配置版本不等于类型 config_version 聚合版本。所选 ID/版本不存在、跨类型版本或进阶依赖不合法为 HTTP 400，发生在建档前。
+- 非法 model_config 为 HTTP 400；缺 file 或非法 callback_mode 为 HTTP 422。field_versions/rule_versions 的版本必须是正整数，不接受布尔、小数或字符串。
+- params 已显式给出的空字符串/null 会覆盖默认值；当前必填检查仅针对未提供且无非空默认值的键。布尔实参保存为字符串 True/False，数值也转字符串。
+- 仅校验类型存在，禁用类型仍可上传。路由不校验 PDF 扩展名/MIME/文件头，后续取决于解析服务。
+- 同步成功/complete 只说明管线跑至末尾，单字段、单规则失败可能被收敛为失败结果而继续。
 
 ### 3.6 `GET /file/{file_id}/status` 查询文件处理状态
 
@@ -848,10 +1021,23 @@ curl -N -X POST "http://localhost:5019/file/parse?type_id=default&mode=stream" \
 |---|---|:--:|---|
 | `file_id` | string | 是 | 目标文件 ID |
 
+响应字段（路径相对于 `data`，公共信封见第 1 章）：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `file_id` | string | 文件 ID |
+| `file_name` | string | 上传时的文件名 |
+| `file_size` | integer | 原始文件大小，单位字节 |
+| `progress` | string | queued、六阶段运行态、*_failed 或 complete，兼容遗留状态 |
+| `type_id` | string | 文档类型 ID，历史空值回退 default |
+| `error` | string/null | 文件级错误信息，无错误时通常为 null |
+| `create_time` | string(date-time)/null | ISO 8601 创建时间，当前不附加时区偏移 |
+| `updated_at` | string(date-time)/null | ISO 8601 最后更新时间 |
+
 请求示例：
 
 ```bash
-curl "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/status"
+curl -H "Authorization: Bearer <API_KEY>" "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/status"
 ```
 
 响应示例：
@@ -891,12 +1077,12 @@ curl "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/status"
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|:--:|---|
-| `file_id` | string | 是 | 文件 ID；源码会做 `[\\w-]+` 白名单校验防路径穿越 |
+| `file_id` | string | 是 | 文件 ID；源码会做 `[\w-]+` 白名单校验防路径穿越 |
 
 请求示例：
 
 ```bash
-curl -L "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/pdf" -o preview.pdf
+curl -H "Authorization: Bearer <API_KEY>" -L "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/pdf" -o preview.pdf
 ```
 
 响应头要点：
@@ -924,10 +1110,18 @@ curl -L "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/pdf" -o pre
 | 响应 | `ResponseWrapper<null>` |
 | 副作用 | 删除 `files` 及阶段产物、结果；后台清理 Milvus 和 PDF |
 
+响应字段（外层信封）：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| （data 本身） | null | 成功时为空，message 为“文件已删除” |
+
+路径参数：`file_id`（string，必填）。没有查询参数或请求体。
+
 请求示例：
 
 ```bash
-curl -X DELETE "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340"
+curl -H "Authorization: Bearer <API_KEY>" -X DELETE "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340"
 ```
 
 响应示例：
@@ -940,123 +1134,319 @@ curl -X DELETE "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340"
 
 ### 3.9 `POST /file/{file_id}/retry/{stage}` 从指定阶段重试
 
-清理目标阶段及下游数据，从指定阶段重新执行管线。适合失败文件修复配置或外部依赖后重跑。
+清理目标阶段及下游产物后重跑。既可重试失败文件，也可重跑已完成文件，当前没有强制检查失败状态。
 
-| 项 | 说明 |
-|---|---|
-| 方法 | `POST` |
-| 路径 | `/file/{file_id}/retry/{stage}` |
-| 请求体 | 可选 JSON：`{"model_config": {...}}`；按字段覆盖本次重试的模型设置 |
-| 响应 | `async/sync` 返回 `ResponseWrapper`；`stream` 返回 SSE |
-| 副作用 | 重置目标阶段及下游阶段时间戳，清理下游数据，重新写入阶段产物和结果 |
+路径参数 stage（string，必填）：tableing/chunking/embedding/extracting/analyzing；旧别名 table_name_validating 归一为 tableing。不支持 parsing，须重新上传并生成新 file_id。
 
-路径参数：
 
-| 参数 | 类型 | 必填 | 说明 |
-|---|---|:--:|---|
-| `file_id` | string | 是 | 目标文件 ID |
-| `stage` | string | 是 | `tableing`、`chunking`、`embedding`、`extracting`、`analyzing`；兼容旧别名 `table_name_validating` -> `tableing` |
+| 参数 | 位置 | 类型 | 必填 | 默认 | 约束与说明 |
+|---|---|---|:--:|---|---|
+| `file_id` | path | string | 是 | 无 | 已存在文件 ID；不存在 404 |
+| `mode` | query | string | 否 | async | sync/async/stream；源码只有 sync/stream 显式分支，其余值按 async 处理 |
+| `callback_url` | query | string/null | 否 | 无 | sync/async 发送回调，stream 忽略 |
+| `callback_mode` | query | string | 否 | full | full/simple，其他值 422；stream 忽略粒度 |
+| `model_config` | JSON body | object/null | 否 | 无 | 请求级模型覆盖，字段见 1.7；未知分组/字段或非法值 400 |
+| `field_versions` | JSON body | object<string,integer>/null | 否 | 无 | 正整数且非布尔，省略项用最新版本；analyzing 禁止非空映射 |
+| `rule_versions` | JSON body | object<string,integer>/null | 否 | 无 | 正整数且非布尔；省略项使用最新版本 |
 
-查询参数：
+请求体整体可省略或传 {}。版本 JSON 类型、数值格式不符 schema 为 422；版本不存在、ID 不属于该类型为 400。沿用上传时 input_params，不接受重传类型实参。
 
-| 参数 | 类型 | 必填 | 默认 | 说明 |
-|---|---|:--:|---|---|
-| `mode` | string | 否 | `async` | `async` / `sync` / `stream` |
-| `callback_url` | string | 否 | 无 | `async` / `sync` 模式下接收回调；`stream` 忽略 |
-| `callback_mode` | string | 否 | `full` | `full` 保留逐条事件；`simple` 抽取/分析阶段只发 `stage_done` |
+通常重试受理时重新选择字段与规则快照，未指定版本使用最新；analyzing 保留文件原字段快照（无原快照才取最新字段），只重选规则。所有起点都会重置本阶段及下游起止时间。
 
-请求体：
+响应字段（sync/async，相对于 data）：
 
-| 字段 | 类型 | 必填 | 说明 |
-|---|---|:--:|---|
-| `model_config` | object | 否 | 请求级模型覆盖；支持六个模型分组，字段与约束见 1.7；未传字段沿用服务器设置 |
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `config_versions` | object | 受理时选定的配置快照版本映射，含未启用配置 |
+| `config_versions.field_versions` | object<string,integer> | field_id → 正整数版本；无字段为 {} |
+| `config_versions.rule_versions` | object<string,integer> | rule_id → 正整数版本；无规则为 {} |
 
-请求示例：
+同步请求：
 
 ```bash
-curl -X POST "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/retry/extracting?mode=async"
+curl -H "Authorization: Bearer <API_KEY>" -X POST "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/retry/chunking?mode=sync" \
+  -H "Content-Type: application/json" \
+  -d '{"field_versions":{},"rule_versions":{}}'
 ```
 
-同步响应示例：
+同步响应（示例类型只有一个字段且无规则）：
 
 ```json
-{"code": 200, "message": "已从 extracting 阶段重试完成", "data": null}
+{
+  "code": 200,
+  "message": "已从 chunking 阶段重试完成",
+  "data": {
+    "config_versions": {
+      "field_versions": {
+        "company_name": 1
+      },
+      "rule_versions": {}
+    }
+  }
+}
 ```
 
-异步响应示例：
+异步请求：
+
+```bash
+curl -H "Authorization: Bearer <API_KEY>" -X POST "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/retry/chunking?mode=async" \
+  -H "Content-Type: application/json" \
+  -d '{"field_versions":{},"rule_versions":{}}'
+```
+
+异步响应（示例类型只有一个字段且无规则）：
 
 ```json
-{"code": 200, "message": "已从 extracting 阶段开始重试", "data": null}
+{
+  "code": 200,
+  "message": "已从 chunking 阶段开始重试",
+  "data": {
+    "config_versions": {
+      "field_versions": {
+        "company_name": 1
+      },
+      "rule_versions": {}
+    }
+  }
+}
 ```
 
-错误：
+流式请求：
 
-| 状态 | 条件 |
-|---|---|
-| `400` | `stage` 不在有效集合中 |
-| `404` | 文件不存在 |
+```bash
+curl -H "Authorization: Bearer <API_KEY>" -N -X POST "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/retry/chunking?mode=stream" \
+  -H "Content-Type: application/json" \
+  -d '{"field_versions":{},"rule_versions":{}}'
+```
+
+流式响应（节选）：
+
+```text
+event: resume
+data: {"file_id":"3f2a7d4b0c2e45a98e0d6a5c1b8f9340","stage":"resume","message":"已完成: MinerU 解析、AI 校验表格名称，从「分块」阶段继续","completed_stages":["parsing","tableing"],"resume_stage":"chunking"}
+
+event: complete
+data: {"file_id":"3f2a7d4b0c2e45a98e0d6a5c1b8f9340","stage":"complete","message":"文件处理完成"}
+
+```
+
+async 接受响应不另发 task_id/file_id；用请求中的 file_id 轮询 `GET /file/{file_id}/status`，或通过回调 complete/stage_failed 确认终态。sync 执行异常传播为 HTTP 500；SSE 建立后异常为 error 事件；async 异常发生在受理响应之后。完整结果另查 extraction/analysis。
+
+清理范围（执行期间逐步提交，不是全管线原子事务）：
+
+| 起点 | 清理产物 | 保留产物 |
+|---|---|---|
+| tableing | 表格、分块、向量、抽取/分析结果 | 解析内容与 PDF |
+| chunking | 分块、向量、抽取/分析结果 | 表格及上游 |
+| embedding | 向量、抽取/分析结果 | 分块及上游 |
+| extracting | 抽取/分析结果 | 向量及上游 |
+| analyzing | 分析结果 | 抽取结果及上游 |
+
+缺文件内容（tableing/chunking）、缺分块（embedding）在执行中失败，这些检查发生在清理后。所有起点都先初始化 Milvus，即使只重跑 analyzing 也可能因其连接失败而失败。路由没有同文件互斥或正在运行的拒绝检查，请避免并发重跑同一文件。
 
 ### 3.10 `POST /file/{file_id}/retry/extracting` 快捷重试字段提取
 
-等价于 `POST /file/{file_id}/retry/extracting` 的专用路由，内部转发到通用 retry，起点固定为 `extracting`。
+清理目标阶段及下游产物后重跑。既可重试失败文件，也可重跑已完成文件，当前没有强制检查失败状态。
 
-| 参数 | 类型 | 必填 | 默认 | 说明 |
-|---|---|:--:|---|---|
-| `file_id` | path string | 是 | 无 | 目标文件 ID |
-| `mode` | query string | 否 | `async` | `async` / `sync` / `stream` |
-| `callback_url` | query string | 否 | 无 | 回调地址 |
-| `callback_mode` | query string | 否 | `full` | `full` / `simple` |
 
-请求体（`application/json`，整体可省略）：
+| 参数 | 位置 | 类型 | 必填 | 默认 | 约束与说明 |
+|---|---|---|:--:|---|---|
+| `file_id` | path | string | 是 | 无 | 已存在文件 ID；不存在 404 |
+| `mode` | query | string | 否 | async | sync/async/stream；源码只有 sync/stream 显式分支，其余值按 async 处理 |
+| `callback_url` | query | string/null | 否 | 无 | sync/async 发送回调，stream 忽略 |
+| `callback_mode` | query | string | 否 | full | full/simple，其他值 422；stream 忽略粒度 |
+| `model_config` | JSON body | object/null | 否 | 无 | 请求级模型覆盖，字段见 1.7；未知分组/字段或非法值 400 |
+| `field_versions` | JSON body | object<string,integer>/null | 否 | 无 | 正整数且非布尔，省略项用最新版本；analyzing 禁止非空映射 |
+| `rule_versions` | JSON body | object<string,integer>/null | 否 | 无 | 正整数且非布尔；省略项使用最新版本 |
 
-| 字段 | 类型 | 必填 | 说明 |
-|---|---|:--:|---|
-| `model_config` | object | 否 | 本次重试的模型覆盖；字段与约束见 [1.7 请求级模型配置](#17-请求级模型配置-model_config)，未传字段沿用设置，并发仍由服务器控制 |
+请求体整体可省略或传 {}。版本 JSON 类型、数值格式不符 schema 为 422；版本不存在、ID 不属于该类型为 400。沿用上传时 input_params，不接受重传类型实参。
 
-请求示例：
+通常重试受理时重新选择字段与规则快照，未指定版本使用最新；analyzing 保留文件原字段快照（无原快照才取最新字段），只重选规则。所有起点都会重置本阶段及下游起止时间。
+
+响应字段（sync/async，相对于 data）：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `config_versions` | object | 受理时选定的配置快照版本映射，含未启用配置 |
+| `config_versions.field_versions` | object<string,integer> | field_id → 正整数版本；无字段为 {} |
+| `config_versions.rule_versions` | object<string,integer> | rule_id → 正整数版本；无规则为 {} |
+
+同步请求：
 
 ```bash
-curl -X POST "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/retry/extracting?mode=sync"
+curl -H "Authorization: Bearer <API_KEY>" -X POST "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/retry/extracting?mode=sync" \
+  -H "Content-Type: application/json" \
+  -d '{"field_versions":{},"rule_versions":{}}'
 ```
 
-响应示例：
+同步响应（示例类型只有一个字段且无规则）：
 
 ```json
-{"code": 200, "message": "已从 extracting 阶段重试完成", "data": null}
+{
+  "code": 200,
+  "message": "已从 extracting 阶段重试完成",
+  "data": {
+    "config_versions": {
+      "field_versions": {
+        "company_name": 1
+      },
+      "rule_versions": {}
+    }
+  }
+}
 ```
+
+异步请求：
+
+```bash
+curl -H "Authorization: Bearer <API_KEY>" -X POST "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/retry/extracting?mode=async" \
+  -H "Content-Type: application/json" \
+  -d '{"field_versions":{},"rule_versions":{}}'
+```
+
+异步响应（示例类型只有一个字段且无规则）：
+
+```json
+{
+  "code": 200,
+  "message": "已从 extracting 阶段开始重试",
+  "data": {
+    "config_versions": {
+      "field_versions": {
+        "company_name": 1
+      },
+      "rule_versions": {}
+    }
+  }
+}
+```
+
+流式请求：
+
+```bash
+curl -H "Authorization: Bearer <API_KEY>" -N -X POST "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/retry/extracting?mode=stream" \
+  -H "Content-Type: application/json" \
+  -d '{"field_versions":{},"rule_versions":{}}'
+```
+
+流式响应（节选）：
+
+```text
+event: resume
+data: {"file_id":"3f2a7d4b0c2e45a98e0d6a5c1b8f9340","stage":"resume","message":"已完成: MinerU 解析、AI 校验表格名称、分块、向量化，从「字段提取」阶段继续","completed_stages":["parsing","tableing","chunking","embedding"],"resume_stage":"extracting"}
+
+event: complete
+data: {"file_id":"3f2a7d4b0c2e45a98e0d6a5c1b8f9340","stage":"complete","message":"文件处理完成"}
+
+```
+
+async 接受响应不另发 task_id/file_id；用请求中的 file_id 轮询 `GET /file/{file_id}/status`，或通过回调 complete/stage_failed 确认终态。sync 执行异常传播为 HTTP 500；SSE 建立后异常为 error 事件；async 异常发生在受理响应之后。完整结果另查 extraction/analysis。
+
+本起点重跑字段提取并继续分析，覆盖两类结果。
 
 ### 3.11 `POST /file/{file_id}/retry/analyzing` 快捷重试逻辑分析
 
-等价于通用 retry 的 `stage=analyzing`。只清理并重跑逻辑分析阶段，不重新抽取字段。
+清理目标阶段及下游产物后重跑。既可重试失败文件，也可重跑已完成文件，当前没有强制检查失败状态。
 
-| 参数 | 类型 | 必填 | 默认 | 说明 |
-|---|---|:--:|---|---|
-| `file_id` | path string | 是 | 无 | 目标文件 ID |
-| `mode` | query string | 否 | `async` | `async` / `sync` / `stream` |
-| `callback_url` | query string | 否 | 无 | 回调地址 |
-| `callback_mode` | query string | 否 | `full` | `full` / `simple` |
 
-请求体（`application/json`，整体可省略）：
+| 参数 | 位置 | 类型 | 必填 | 默认 | 约束与说明 |
+|---|---|---|:--:|---|---|
+| `file_id` | path | string | 是 | 无 | 已存在文件 ID；不存在 404 |
+| `mode` | query | string | 否 | async | sync/async/stream；源码只有 sync/stream 显式分支，其余值按 async 处理 |
+| `callback_url` | query | string/null | 否 | 无 | sync/async 发送回调，stream 忽略 |
+| `callback_mode` | query | string | 否 | full | full/simple，其他值 422；stream 忽略粒度 |
+| `model_config` | JSON body | object/null | 否 | 无 | 请求级模型覆盖，字段见 1.7；未知分组/字段或非法值 400 |
+| `field_versions` | JSON body | object<string,integer>/null | 否 | 无 | 正整数且非布尔，省略项用最新版本；analyzing 禁止非空映射 |
+| `rule_versions` | JSON body | object<string,integer>/null | 否 | 无 | 正整数且非布尔；省略项使用最新版本 |
 
-| 字段 | 类型 | 必填 | 说明 |
-|---|---|:--:|---|
-| `model_config` | object | 否 | 本次重试的模型覆盖；字段与约束见 [1.7 请求级模型配置](#17-请求级模型配置-model_config)，未传字段沿用设置，并发仍由服务器控制 |
+请求体整体可省略或传 {}。版本 JSON 类型、数值格式不符 schema 为 422；版本不存在、ID 不属于该类型为 400。沿用上传时 input_params，不接受重传类型实参。
 
-请求示例：
+通常重试受理时重新选择字段与规则快照，未指定版本使用最新；analyzing 保留文件原字段快照（无原快照才取最新字段），只重选规则。所有起点都会重置本阶段及下游起止时间。
+
+响应字段（sync/async，相对于 data）：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `config_versions` | object | 受理时选定的配置快照版本映射，含未启用配置 |
+| `config_versions.field_versions` | object<string,integer> | field_id → 正整数版本；无字段为 {} |
+| `config_versions.rule_versions` | object<string,integer> | rule_id → 正整数版本；无规则为 {} |
+
+同步请求：
 
 ```bash
-curl -X POST "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/retry/analyzing?mode=async"
+curl -H "Authorization: Bearer <API_KEY>" -X POST "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/retry/analyzing?mode=sync" \
+  -H "Content-Type: application/json" \
+  -d '{"rule_versions":{}}'
 ```
 
-响应示例：
+同步响应（示例类型只有一个字段且无规则）：
 
 ```json
-{"code": 200, "message": "已从 analyzing 阶段开始重试", "data": null}
+{
+  "code": 200,
+  "message": "已从 analyzing 阶段重试完成",
+  "data": {
+    "config_versions": {
+      "field_versions": {
+        "company_name": 1
+      },
+      "rule_versions": {}
+    }
+  }
+}
 ```
+
+异步请求：
+
+```bash
+curl -H "Authorization: Bearer <API_KEY>" -X POST "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/retry/analyzing?mode=async" \
+  -H "Content-Type: application/json" \
+  -d '{"rule_versions":{}}'
+```
+
+异步响应（示例类型只有一个字段且无规则）：
+
+```json
+{
+  "code": 200,
+  "message": "已从 analyzing 阶段开始重试",
+  "data": {
+    "config_versions": {
+      "field_versions": {
+        "company_name": 1
+      },
+      "rule_versions": {}
+    }
+  }
+}
+```
+
+流式请求：
+
+```bash
+curl -H "Authorization: Bearer <API_KEY>" -N -X POST "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/retry/analyzing?mode=stream" \
+  -H "Content-Type: application/json" \
+  -d '{"rule_versions":{}}'
+```
+
+流式响应（节选）：
+
+```text
+event: resume
+data: {"file_id":"3f2a7d4b0c2e45a98e0d6a5c1b8f9340","stage":"resume","message":"已完成: MinerU 解析、AI 校验表格名称、分块、向量化、字段提取，从「逻辑分析」阶段继续","completed_stages":["parsing","tableing","chunking","embedding","extracting"],"resume_stage":"analyzing"}
+
+event: complete
+data: {"file_id":"3f2a7d4b0c2e45a98e0d6a5c1b8f9340","stage":"complete","message":"文件处理完成"}
+
+```
+
+async 接受响应不另发 task_id/file_id；用请求中的 file_id 轮询 `GET /file/{file_id}/status`，或通过回调 complete/stage_failed 确认终态。sync 执行异常传播为 HTTP 500；SSE 建立后异常为 error 事件；async 异常发生在受理响应之后。完整结果另查 extraction/analysis。
+
+本起点只重跑分析，不重新抽取字段。field_versions 省略/null/{} 可用，非空映射返回 HTTP 400。
 
 ### 3.12 `GET /file/{file_id}/tables` 查询文件表格列表
 
-返回 tableing 阶段从 Markdown 中抽出的所有 HTML 表格，按 `table_index` 升序排列。表名由 LLM 从表格前文识别，失败时回退为表格前最后一行。
+返回 tableing 阶段从 Markdown 中抽出的所有 HTML 表格，按 `table_index` 升序排列。表名由 LLM 从表格前文识别，失败时使用上下文标题回退规则，并经表名后处理。
 
 | 项 | 说明 |
 |---|---|
@@ -1072,10 +1462,21 @@ curl -X POST "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/retry/
 |---|---|:--:|---|
 | `file_id` | string | 是 | 目标文件 ID |
 
+响应字段（路径相对于 `data` 的数组元素，公共信封见第 1 章）：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `file_id` | string | 文件 ID |
+| `table_index` | integer | 表格序号，从 1 开始 |
+| `total_table` | integer | 该文件总表格数 |
+| `table_name` | string | LLM 识别并后处理的表名；失败时使用上下文标题回退规则 |
+| `table_content` | string | 完整 HTML table 片段 |
+| `page_num` | string | PDF 页码字符串，例如 2 或 2-3；无映射时为空字符串 |
+
 请求示例：
 
 ```bash
-curl "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/tables"
+curl -H "Authorization: Bearer <API_KEY>" "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/tables"
 ```
 
 响应示例：
@@ -1087,7 +1488,7 @@ curl "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/tables"
   "data": [
     {
       "file_id": "3f2a7d4b0c2e45a98e0d6a5c1b8f9340",
-      "table_index": 0,
+      "table_index": 1,
       "total_table": 2,
       "table_name": "合并资产负债表",
       "table_content": "<table><tr><td>项目</td><td>期末余额</td></tr></table>",
@@ -1115,10 +1516,23 @@ curl "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/tables"
 | 响应 | `ResponseWrapper<FileChunkItem[]>` |
 | 副作用 | 无 |
 
+响应字段（路径相对于 `data` 的数组元素，公共信封见第 1 章）：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `file_id` | string | 文件 ID |
+| `chunk_id` | string | 分块 ID |
+| `chunk_index` | integer | 分块序号，从 0 开始 |
+| `total_chunks` | integer | 该文件总分块数 |
+| `chunk_content` | string | 分块正文 |
+| `page_num` | string | PDF 页码字符串，例如 2 或 2-3；无映射时为空字符串 |
+
+路径参数：`file_id`（string，必填）。没有查询参数或请求体。
+
 请求示例：
 
 ```bash
-curl "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/chunks"
+curl -H "Authorization: Bearer <API_KEY>" "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/chunks"
 ```
 
 响应示例：
@@ -1154,10 +1568,21 @@ curl "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/chunks"
 | 响应 | `ResponseWrapper<object>` |
 | 副作用 | 更新 `file_content.page_mapping` |
 
+响应字段（路径相对于 `data`，公共信封见第 1 章）：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `file_id` | string | 目标文件 ID |
+| `anchor_count` | integer | 本次写入映射条数 |
+| `page_min` | integer/null | 映射最小页码，无映射 null |
+| `page_max` | integer/null | 映射最大页码，无映射 null |
+
+路径参数：`file_id`（string，必填）。没有查询参数或请求体。
+
 请求示例：
 
 ```bash
-curl -X POST "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/recompute_page_mapping"
+curl -H "Authorization: Bearer <API_KEY>" -X POST "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/recompute_page_mapping"
 ```
 
 响应示例：
@@ -1180,6 +1605,9 @@ curl -X POST "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/recomp
 - `404`：文件内容不存在或全文为空。
 - `middle_json` 缺失时不会报错，会写入空映射，`anchor_count=0`。
 
+
+只重写 file_content.page_mapping，不级联刷新已存表格/分块页码、提取结果或向量；刷新产物需另从对应阶段重试。
+
 ### 3.15 `GET /file/{file_id}/outline` 查询章节大纲
 
 基于 Markdown 正则解析章节列表，口径与抽取阶段 `search_type=section` 一致。每个章节返回自身正文、子树正文、起止位置等信息。
@@ -1192,10 +1620,27 @@ curl -X POST "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/recomp
 | 响应 | `ResponseWrapper<object[]>` |
 | 副作用 | 无 |
 
+响应字段（路径相对于 `data` 的数组元素，公共信封见第 1 章）：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `index` | integer | 章节序号，从 0 开始 |
+| `number` | string | 章节编号，无编号时可能为空 |
+| `title` | string | 标题文字 |
+| `level` | integer | 章节层级 |
+| `numbered` | boolean | 是否编号标题 |
+| `content` | string | 章节自身切片，不含子章节正文 |
+| `tree_content` | string | 含子章节的子树正文 |
+| `start_pos` | integer | 全文字符起点 |
+| `end_pos` | integer | 自身终点，不含该位置 |
+| `tree_end_pos` | integer | 子树终点，不含该位置 |
+
+路径参数：`file_id`（string，必填）。没有查询参数或请求体。
+
 请求示例：
 
 ```bash
-curl "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/outline"
+curl -H "Authorization: Bearer <API_KEY>" "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/outline"
 ```
 
 响应示例：
@@ -1235,10 +1680,19 @@ curl "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/outline"
 | 响应 | `ResponseWrapper<{page_num,content}[]>` |
 | 副作用 | 无 |
 
+响应字段（路径相对于 `data` 的数组元素，公共信封见第 1 章）：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `page_num` | integer | PDF 页码，从 1 开始 |
+| `content` | string | 由全文位置映射切出的此页 Markdown |
+
+路径参数：`file_id`（string，必填）。没有查询参数或请求体。
+
 请求示例：
 
 ```bash
-curl "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/content"
+curl -H "Authorization: Bearer <API_KEY>" "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/content"
 ```
 
 响应示例：
@@ -1258,7 +1712,7 @@ curl "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/content"
 
 ### 3.17 `GET /file/{file_id}/extraction` 查询字段提取结果
 
-返回 `extraction_result` 中该文件的字段提取结果，并左连接字段配置补充 `field_name`。输出会把模型自报页码提升为顶层 `pages`，并派生 `source_pages`。
+返回 `extraction_result` 中该文件的字段提取结果，名称优先使用文件配置快照，再回退当前配置；按快照 priority、field_id 排序。输出会把模型自报页码提升为顶层 `pages`，并派生 `source_pages`。
 
 | 项 | 说明 |
 |---|---|
@@ -1274,6 +1728,7 @@ curl "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/content"
 |---|---|---|
 | `file_id` | string | 文件 ID |
 | `field_id` | string | 字段 ID |
+| `version` | integer | 本结果实际配置版本，历史缺值回退 1 |
 | `field_name` | string/null | 字段名；配置被删时可能为 `null` |
 | `extracted_value` | string | 抽取值；失败字段通常为空串 |
 | `reason` | string/null | 模型理由或异常说明 |
@@ -1281,10 +1736,12 @@ curl "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/content"
 | `source_pages` | integer[] | 可用页码，优先 `pages`，无则从 `source_refs` 命中页派生；恒为数组 |
 | `source_refs` | object/null | 溯源结构，含文本/表格命中、bbox、VL 元数据等 |
 
+路径参数：`file_id`（string，必填）。没有查询参数或请求体。
+
 请求示例：
 
 ```bash
-curl "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/extraction"
+curl -H "Authorization: Bearer <API_KEY>" "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/extraction"
 ```
 
 响应示例：
@@ -1297,6 +1754,7 @@ curl "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/extraction"
     {
       "file_id": "3f2a7d4b0c2e45a98e0d6a5c1b8f9340",
       "field_id": "company_name",
+      "version": 1,
       "field_name": "公司名称",
       "extracted_value": "示例科技有限公司",
       "reason": "正文第 1 页公司基本情况处明确写明公司名称。",
@@ -1321,7 +1779,7 @@ curl "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/extraction"
 
 ### 3.18 `GET /file/{file_id}/analysis` 查询逻辑分析结果
 
-返回 `analysis_result` 中该文件的分析结果，并左连接规则配置补充 `rule_name` 与 `rule_type`。
+返回 `analysis_result` 中该文件的分析结果，名称和类型优先使用与结果版本一致的文件快照，否则查历史版本，最后回退当前规则配置；没有显式排序保证。
 
 | 项 | 说明 |
 |---|---|
@@ -1337,6 +1795,7 @@ curl "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/extraction"
 |---|---|---|
 | `file_id` | string | 文件 ID |
 | `rule_id` | string | 规则 ID |
+| `version` | integer | 本结果实际配置版本，历史缺值回退 1 |
 | `rule_name` | string/null | 规则名；配置被删时可能为 `null` |
 | `rule_type` | string/null | 规则类型：`judge` / `calc` / `custom`；配置被删时可能为 `null` |
 | `result_value` | string | judge/calc/custom 结果 |
@@ -1344,10 +1803,12 @@ curl "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/extraction"
 | `reason` | string/null | 判断/计算/生成理由 |
 | `source_refs` | object/null | 依赖字段溯源，启用 web_search 时含 `_web_search` |
 
+路径参数：`file_id`（string，必填）。没有查询参数或请求体。
+
 请求示例：
 
 ```bash
-curl "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/analysis"
+curl -H "Authorization: Bearer <API_KEY>" "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/analysis"
 ```
 
 响应示例：
@@ -1360,6 +1821,7 @@ curl "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/analysis"
     {
       "file_id": "3f2a7d4b0c2e45a98e0d6a5c1b8f9340",
       "rule_id": "profit_positive",
+      "version": 1,
       "rule_name": "是否盈利",
       "rule_type": "judge",
       "result_value": "true",
@@ -1375,7 +1837,7 @@ curl "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/analysis"
 
 ### 3.19 `GET /file/{file_id}/detail` 查询完整文件详情
 
-在 `/status` 的基础上返回六阶段全部开始/结束时间戳，适合前端时间线和排障。
+在 /status 基础上返回实参快照、所选版本及六阶段时间。此接口不内嵌内容、表格、分块、抽取或分析结果，需分别查询。
 
 | 项 | 说明 |
 |---|---|
@@ -1385,10 +1847,41 @@ curl "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/analysis"
 | 响应 | `ResponseWrapper<FileDetailResponse>` |
 | 副作用 | 无 |
 
+路径参数：`file_id`（string，必填）。没有查询参数或请求体。
+
+响应字段（路径相对于 `data`，公共信封见第 1 章）：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `file_id` | string | 文件 ID |
+| `file_name` | string | 上传时的文件名 |
+| `file_size` | integer | 原始文件大小，单位字节 |
+| `progress` | string | queued、六阶段运行态、*_failed 或 complete，兼容遗留状态 |
+| `type_id` | string | 文档类型 ID，历史空值回退 default |
+| `input_params` | object<string,string>/null | 上传时默认值与实参合并后的字符串快照；无入参/旧文件可能为 null |
+| `config_versions` | object<string,object<string,integer>> | 本文件选定的字段、规则版本映射，含配置快照中的禁用项 |
+| `error` | string/null | 文件级错误信息，无错误时通常为 null |
+| `create_time` | string(date-time)/null | ISO 8601 创建时间，当前不附加时区偏移 |
+| `updated_at` | string(date-time)/null | ISO 8601 最后更新时间 |
+| `start_parsing_time` | string(date-time)/null | parsing 阶段开始时间；未执行/重置时 null |
+| `end_parsing_time` | string(date-time)/null | parsing 阶段结束时间；未执行/重置时 null |
+| `start_tableing_time` | string(date-time)/null | tableing 阶段开始时间；未执行/重置时 null |
+| `end_tableing_time` | string(date-time)/null | tableing 阶段结束时间；未执行/重置时 null |
+| `start_chunking_time` | string(date-time)/null | chunking 阶段开始时间；未执行/重置时 null |
+| `end_chunking_time` | string(date-time)/null | chunking 阶段结束时间；未执行/重置时 null |
+| `start_embedding_time` | string(date-time)/null | embedding 阶段开始时间；未执行/重置时 null |
+| `end_embedding_time` | string(date-time)/null | embedding 阶段结束时间；未执行/重置时 null |
+| `start_extracting_time` | string(date-time)/null | extracting 阶段开始时间；未执行/重置时 null |
+| `end_extracting_time` | string(date-time)/null | extracting 阶段结束时间；未执行/重置时 null |
+| `start_analyzing_time` | string(date-time)/null | analyzing 阶段开始时间；未执行/重置时 null |
+| `end_analyzing_time` | string(date-time)/null | analyzing 阶段结束时间；未执行/重置时 null |
+| `config_versions.field_versions` | object<string,integer> | field_id → 正整数版本；无字段为 {} |
+| `config_versions.rule_versions` | object<string,integer> | rule_id → 正整数版本；无规则为 {} |
+
 请求示例：
 
 ```bash
-curl "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/detail"
+curl -H "Authorization: Bearer <API_KEY>" "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/detail"
 ```
 
 响应示例：
@@ -1403,6 +1896,8 @@ curl "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/detail"
     "file_size": 2048576,
     "progress": "complete",
     "type_id": "default",
+    "input_params": null,
+    "config_versions": {"field_versions":{"company_name":1},"rule_versions":{}},
     "error": null,
     "create_time": "2026-08-07T09:30:00",
     "updated_at": "2026-08-07T09:33:30",
@@ -1429,484 +1924,548 @@ curl "http://localhost:5019/file/3f2a7d4b0c2e45a98e0d6a5c1b8f9340/detail"
 
 ### 3.20 `GET /file/stats` 文件处理统计
 
-处理统计（概览 KPI / 状态分布 / 类型排行 / 处理趋势 / 阶段耗时）。
+统计所有文档类型与项目，不接受 type_id/project_id 筛选；所有指标统一按 files.create_time 落入窗口。无请求体，无副作用。
 
-| 项 | 说明 |
-|---|---|
-| 方法 | `GET` |
-| 路径 | `/file/stats` |
-| 请求体 | 无 |
-| 响应 | `ResponseWrapper<FileStatsResponse>` |
-| 副作用 | 无 |
+| 参数 | 位置 | 类型 | 必填 | 默认 | 说明 |
+|---|---|---|:--:|---|---|
+| `range` | query | string | 否 | 30d | all/1h/24h/today/yesterday/3d/7d/30d/90d/365d；其它值 422。d30/d7/d90 均不是有效值 |
 
-查询参数：
+使用服务进程本地时间。1h/24h 为滚动窗口，today 从今日零点起，yesterday 为昨日零点（含）至今日零点（不含），Nd 从 N-1 天前零点起，all 无下界。1h/24h/today/yesterday/3d 按小时分桶，其余按天。除 yesterday 外查询不设 create_time 上界，返回 end_time 仍为取样 now。
 
-| 参数 | 类型 | 必填 | 默认 | 说明 |
-|---|---|:--:|---|---|
-| `range` | string | 否 | `d30` | 时间窗口：`d7`/`d30`/`d90`/`all` |
+响应字段（相对于 data）：
 
-**说明：**
-
-- 不受顶部项目、文档类型选择器影响（统计全部类型）
-- `range` 时间窗口按 `files.create_time` 过滤，**统一作用于全部 6 组指标**
-- 共 4 条聚合查询（状态分布、类型×项目、趋势、阶段耗时），无 N+1
-
-请求示例：
-
-```bash
-curl "http://localhost:5019/file/stats?range=d30"
-```
-
----
-## 4. 字段提取接口 `/extraction`
-
-字段配置决定 extracting 阶段从哪里找资料、是否调用 LLM/VL、如何把模型输出解析为 `{reason, value, pages}`。字段配置按 `type_id` 隔离，但 `field_id` 在当前实现里是全局唯一。
-
-字段来源类型：
-
-| `source_type` | 说明 | 关键配置 |
+| 字段 | 类型 | 说明 |
 |---|---|---|
-| `table` | 从 tableing 阶段抽出的 HTML 表格里匹配表名，再抽取字段 | `table_match_type`、`table_match_keywords`、`table_extract_prompt` |
-| `text` | 从 Markdown 全文或分块中检索上下文，再抽取字段 | `search_type`、`search_config`、`text_extract_prompt` |
-| `vl` | 直接读取 `uploads/{file_id}.pdf` 调视觉模型抽取 | `vl_method`、`vl_config`、`vl_extract_prompt` |
+| `overview` | object | 概览对象 |
+| `status_distribution` | object[] | 状态分布，按 count 降序 |
+| `by_project` | object[] | 项目分布，按 count 降序；未分组 key=__ungrouped__，也计作一个项目组 |
+| `by_type` | object[] | 类型分布，按 count 降序 |
+| `trend` | object[] | 按时间桶升序，仅返回有数据的桶，空桶由调用方补零 |
+| `stage_durations` | object[] | 六阶段耗时，按固定管线顺序 |
+| `range` | string | 时间窗口回显 |
+| `granularity` | string | hour/day |
+| `start_time` | string(date-time)/null | 窗口起点，all 为 null |
+| `end_time` | string(date-time)/null | yesterday 为今日零点，其余为采样 now |
 
-### 4.1 `GET /extraction/match-prompt-defaults` 获取提示词模板默认值
 
-返回后端内置的章节匹配、表格匹配和 VL 辅助提示词模板。前端用它渲染默认值、做“恢复默认”和“是否改过”判断。
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `overview.total_files` | integer | 窗口内文件总数 |
+| `overview.completed` | integer | 窗口中当前 complete 的文件数 |
+| `overview.failed` | integer | 窗口中当前六种 *_failed 的文件数 |
+| `overview.processing` | integer | 窗口中 queued/运行态/遗留运行态文件数 |
+| `overview.total_size` | integer | 窗口文件原始总大小，字节 |
+| `overview.success_rate` | number | completed/total_files×100，保留两位小数，无文件为 0 |
+| `overview.avg_total_seconds` | number/null | 每文件六阶段时长之和的平均；缺失阶段按 0，全部文件计入分母，不含排队；无文件 null |
+| `overview.type_count` | integer | 窗口内出现的类型数量 |
+| `overview.project_count` | integer | 窗口内出现的项目组数，包含未分组 |
 
-| 项 | 说明 |
-|---|---|
-| 方法 | `GET` |
-| 路径 | `/extraction/match-prompt-defaults` |
-| 请求体 | 无 |
-| 响应 | `ResponseWrapper<object>` |
-| 副作用 | 无 |
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `status_distribution[].key` | string | 分组标识：progress/项目ID/类型ID |
+| `status_distribution[].label` | string | 状态为原 progress；项目/类型为名称，无名称则回退 ID |
+| `status_distribution[].count` | integer | 该分组或时间桶文件数 |
+| `status_distribution[].size` | integer | 该分组原始文件字节数 |
+
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `by_project[].key` | string | 分组标识：progress/项目ID/类型ID |
+| `by_project[].label` | string | 状态为原 progress；项目/类型为名称，无名称则回退 ID |
+| `by_project[].count` | integer | 该分组或时间桶文件数 |
+| `by_project[].size` | integer | 该分组原始文件字节数 |
+
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `by_type[].key` | string | 分组标识：progress/项目ID/类型ID |
+| `by_type[].label` | string | 状态为原 progress；项目/类型为名称，无名称则回退 ID |
+| `by_type[].count` | integer | 该分组或时间桶文件数 |
+| `by_type[].size` | integer | 该分组原始文件字节数 |
+
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `trend[].date` | string | day: YYYY-MM-DD；hour: YYYY-MM-DD HH:00 |
+| `trend[].count` | integer | 该分组或时间桶文件数 |
+| `trend[].completed` | integer | 在该桶创建的文件中当前已完成数量 |
+| `trend[].failed` | integer | 在该桶创建的文件中当前失败数量 |
+
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `stage_durations[].stage` | string | 六阶段名称 |
+| `stage_durations[].samples` | integer | 本阶段起止时间均非空的样本数 |
+| `stage_durations[].avg_seconds` | number | 平均秒数，无样本 0 |
+| `stage_durations[].min_seconds` | number | 最短秒数，无样本 0 |
+| `stage_durations[].max_seconds` | number | 最长秒数，无样本 0 |
+| `stage_durations[].total_seconds` | number | 总秒数，无样本 0 |
 
 请求示例：
 
 ```bash
-curl "http://localhost:5019/extraction/match-prompt-defaults"
+curl -H "Authorization: Bearer <API_KEY>" "http://localhost:5019/file/stats?range=30d"
 ```
 
-响应示例：
+响应示例（窗口无数据，阶段项仍为六项）：
 
 ```json
 {
   "code": 200,
   "message": "success",
   "data": {
-    "section": "请从以下章节列表中选择最相关的章节...",
-    "table": "请从以下表格列表中选择最相关的表格...",
-    "output_instruction": "请只输出 JSON...",
-    "vl_batch": "你正在分批阅读 PDF...",
-    "vl_locate": "请在缩略图网格中定位关键页..."
+    "overview": {
+      "total_files": 0,
+      "completed": 0,
+      "failed": 0,
+      "processing": 0,
+      "total_size": 0,
+      "success_rate": 0,
+      "avg_total_seconds": null,
+      "type_count": 0,
+      "project_count": 0
+    },
+    "status_distribution": [],
+    "by_project": [],
+    "by_type": [],
+    "trend": [],
+    "stage_durations": [
+      {
+        "stage": "parsing",
+        "samples": 0,
+        "avg_seconds": 0,
+        "min_seconds": 0,
+        "max_seconds": 0,
+        "total_seconds": 0
+      },
+      {
+        "stage": "tableing",
+        "samples": 0,
+        "avg_seconds": 0,
+        "min_seconds": 0,
+        "max_seconds": 0,
+        "total_seconds": 0
+      },
+      {
+        "stage": "chunking",
+        "samples": 0,
+        "avg_seconds": 0,
+        "min_seconds": 0,
+        "max_seconds": 0,
+        "total_seconds": 0
+      },
+      {
+        "stage": "embedding",
+        "samples": 0,
+        "avg_seconds": 0,
+        "min_seconds": 0,
+        "max_seconds": 0,
+        "total_seconds": 0
+      },
+      {
+        "stage": "extracting",
+        "samples": 0,
+        "avg_seconds": 0,
+        "min_seconds": 0,
+        "max_seconds": 0,
+        "total_seconds": 0
+      },
+      {
+        "stage": "analyzing",
+        "samples": 0,
+        "avg_seconds": 0,
+        "min_seconds": 0,
+        "max_seconds": 0,
+        "total_seconds": 0
+      }
+    ],
+    "range": "30d",
+    "granularity": "day",
+    "start_time": "2026-10-27T00:00:00",
+    "end_time": "2026-11-25T12:00:00"
   }
 }
 ```
 
-注意事项：该接口不查库，返回的是运行代码中的系统默认模板。
+阶段样本由数据库 TIMESTAMPDIFF(SECOND,start,end) 计算为整秒，聚合结果保留两位小数；起止时间不全的记录不计入该阶段样本。趋势是创建批次的当前状态，不能当成按完成时间统计的吞吐量。
+
+---
+
+## 4. 字段提取接口 `/extraction`
+
+本组接口统一受会话 / Bearer API Key / IP 白名单保护。以下 `<API_KEY>` 是调用方已有密钥占位符，`field.json`、`debug.json` 是本地 UTF-8 JSON 文件。保存字段不会自动重跑旧文件。
+
+### 4.1 `GET /extraction/match-prompt-defaults` 获取提示词模板默认值
+
+无路径参数、查询参数或请求体；返回运行代码的默认模板，不读取用户保存的字段配置。
+
+```bash
+curl 'http://localhost:5019/extraction/match-prompt-defaults' \
+  -H 'Authorization: Bearer <API_KEY>'
+```
+
+`data` 输出参数：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `section` | string | 章节 LLM 匹配模板 |
+| `table` | string | 表格 LLM 匹配模板 |
+| `output_instruction` | string | 匹配序号输出要求；不是字段提取的 JSON 输出约束 |
+| `vl_batch` | string | VL 逐批扫描模板 |
+| `vl_locate` | string | VL 缩略图定位模板 |
+
+响应示例（字符串为节选）：
+
+```json
+{"code":200,"message":"success","data":{"section":"请根据章节列表选择相关章节…","table":"请根据表格列表选择相关表格…","output_instruction":"请只返回匹配序号…","vl_batch":"根据历史摘要继续阅读本批页面…","vl_locate":"根据网格页面定位关键信息…"}}
+```
 
 ### 4.2 `GET /extraction/fields` 查询字段配置
 
-按 `priority` 升序返回字段配置。`type_id` 为空时返回所有类型的字段。
-
-| 项 | 说明 |
-|---|---|
-| 方法 | `GET` |
-| 路径 | `/extraction/fields` |
-| 请求体 | 无 |
-| 响应 | `ResponseWrapper<ExtractionFieldResponse[]>` |
-| 副作用 | 无 |
-
-查询参数：
-
-| 参数 | 类型 | 必填 | 默认 | 说明 |
-|---|---|:--:|---|---|
-| `type_id` | string | 否 | `""` | 按文档类型精确过滤；空串返回全量 |
-
-请求示例：
-
-```bash
-curl "http://localhost:5019/extraction/fields?type_id=financial_report"
-```
-
-响应示例：
-
-```json
-{
-  "code": 200,
-  "message": "success",
-  "data": [
-    {
-      "field_id": "company_name",
-      "type_id": "financial_report",
-      "field_name": "公司名称",
-      "source_type": "text",
-      "enabled": 1,
-      "priority": 0,
-      "use_llm": 1,
-      "table_name_pattern": null,
-      "table_match_type": null,
-      "table_match_keywords": null,
-      "table_match_max_results": null,
-      "table_system_prompt": null,
-      "table_match_prompt": null,
-      "table_extract_prompt": null,
-      "search_type": "context",
-      "search_config": {"keywords": ["公司名称"], "context_after": 200},
-      "text_system_prompt": null,
-      "text_extract_prompt": "从内容提取公司名称：\n<search_result>命中片段</search_result>\n输出 JSON。",
-      "vl_method": null,
-      "vl_config": null,
-      "vl_system_prompt": null,
-      "vl_extract_prompt": null,
-      "is_advanced": 0,
-      "depend_fields": null,
-      "created_at": "2026-08-07T09:00:00",
-      "updated_at": "2026-08-07T09:00:00"
-    }
-  ]
-}
-```
-
-### 4.3 `POST /extraction/fields` 新增/更新字段配置
-
-按 `field_id` upsert 字段配置。若已存在字段属于其它 `type_id`，返回 409。该接口只修改配置，不自动重跑已有文件；要让旧文件使用新配置，需要调用 `/file/{file_id}/retry/extracting` 或从更早阶段重试。
-
-| 项 | 说明 |
-|---|---|
-| 方法 | `POST` |
-| 路径 | `/extraction/fields` |
-| Content-Type | `application/json` |
-| 响应 | `ResponseWrapper<{field_id}>` |
-| 副作用 | 新增或更新 `extraction_field` |
-
-通用请求体参数：
-
-| 字段 | 类型 | 必填 | 默认 | 说明 |
-|---|---|:--:|---|---|
-| `field_id` | string | 是 | 无 | 字段 ID，`^[a-zA-Z0-9_]+$`，最长 100，全局唯一 |
-| `type_id` | string | 否 | `default` | 文档类型 ID |
-| `field_name` | string | 是 | 无 | 字段显示名，最长 200 |
-| `source_type` | string | 是 | 无 | `table` / `text` / `vl` |
-| `enabled` | integer | 否 | `1` | 是否启用，1/0 |
-| `priority` | integer | 否 | `0` | 执行优先级，越小越先 |
-| `use_llm` | integer | 否 | `1` | text/table 是否走 LLM 二次抽取；`0` 表示直接返回检索原文。VL 不受此开关影响 |
-| `is_advanced` | integer | 否 | `0` | 是否进阶字段。进阶字段在普通字段完成后执行，可引用普通字段结果 |
-| `depend_fields` | string[] | 否 | `null` | 请求传入会被服务端扫描结果覆盖；响应中返回实际依赖 |
-
-table 字段参数：
-
-| 字段 | 类型 | 必填 | 默认 | 说明 |
-|---|---|:--:|---|---|
-| `table_name_pattern` | string | 否 | `null` | 表名匹配模式，兼容旧配置 |
-| `table_match_type` | string | 否 | `null` | `exact` / `fuzzy` / `contains` / `llm` |
-| `table_match_keywords` | string[] | 否 | `null` | 匹配关键词列表，通常优先于 `table_name_pattern` |
-| `table_match_max_results` | integer | 否 | `null` | 最多命中表数；空或 0 表示不限 |
-| `table_system_prompt` | string | 否 | `null` | 表格抽取 system prompt |
-| `table_match_prompt` | string | 否 | `null` | LLM 表格匹配模板；`table_match_type=llm` 且非空时必须包含 `{table_list}` |
-| `table_extract_prompt` | string | 条件必填 | `null` | `source_type=table` 且 `use_llm=1` 时必填，并必须包含 `<search_result>标签</search_result>` |
-
-text 字段参数：
-
-| 字段 | 类型 | 必填 | 默认 | 说明 |
-|---|---|:--:|---|---|
-| `search_type` | string | 否 | `context` 逻辑兜底 | `context` / `section` / `rule` / `chunk_db` / `vector_db` / `page` |
-| `search_config` | object | 否 | `{}` | 检索配置，键随 `search_type` 变化 |
-| `text_system_prompt` | string | 否 | `null` | 文本抽取 system prompt |
-| `text_extract_prompt` | string | 条件必填 | `null` | `source_type=text` 且 `use_llm=1` 时必填，并必须包含 `<search_result>标签</search_result>` |
-
-常参见本文内 `search_config`：
-
-| `search_type` | 常用键 | 说明 |
-|---|---|---|
-| `context` | `keywords`、`context_before`、`context_after`、`max_results`、`sort_order` | 关键词命中并截取前后文 |
-| `section` | `section_pattern`、`section_match_type`/`match_type`、`threshold`、`max_results`、`section_match_prompt` | 匹配章节标题；LLM 匹配模板必须含 `{section_list}` |
-| `rule` | `keywords`、`stop_words`、`direction`、`min_length`、`max_length`、`max_results` | 从关键词到停止词边界截取 |
-| `chunk_db` | `keywords`、`keyword_filter`、`max_results`/`top_k` | MySQL 分块检索 |
-| `vector_db` | `query_text`、`top_k`、`score_threshold` | Milvus 语义检索 |
-| `page` | `page_range`、`max_length`、`page_source_field`、`max_pages` | 按页切 Markdown；进阶字段可由来源字段页码联动 |
-
-VL 字段参数：
-
-| 字段 | 类型 | 必填 | 默认 | 说明 |
-|---|---|:--:|---|---|
-| `vl_method` | string | 条件必填 | `null` | `vl_model` / `vl_progressive` / `vl_locate`；`source_type=vl` 必填 |
-| `vl_config` | object | 否 | `{}` | VL 方法配置 |
-| `vl_system_prompt` | string | 否 | `null` | VL system prompt |
-| `vl_extract_prompt` | string | 条件必填 | `null` | `source_type=vl` 必填，并必须包含 `reason` 与 `value` 关键字；实际发送时固定要求先 reason 后 value |
-
-常参见本文内 `vl_config`：
-
-| 方法 | 常用键 | 说明 |
-|---|---|---|
-| 全部 | `page_range`、`max_pages`、`max_pixels`、`page_source_field` | 页范围、候选页上限、像素上限、进阶字段页码联动 |
-| `vl_model` | 无额外必填 | 指定页一次送入 VL |
-| `vl_progressive` | `field_hints`、`batch_size`、`batch_prompt_template` | 分批扫描并累积伪历史；自定义模板需含 `{field_hints}`、`{page_label}`、`{total_pages}`、`{history}` |
-| `vl_locate` | `field_hints`、`grid_pages`、`grid_cols`、`max_concurrent`、`key_pages_limit`、`fallback_pages`、`locate_prompt_template` | 缩略图定位关键页再高清抽取；定位模板需含 `{field_hints}`、`{page_labels}`、`{position_map}`、`{grid_rows}`、`{grid_cols}` |
-
-text 字段请求示例：
-
-```json
-{
-  "field_id": "company_name",
-  "type_id": "financial_report",
-  "field_name": "公司名称",
-  "source_type": "text",
-  "enabled": 1,
-  "priority": 0,
-  "use_llm": 1,
-  "search_type": "context",
-  "search_config": {"keywords": ["公司名称"], "context_before": 50, "context_after": 200, "max_results": 3},
-  "text_extract_prompt": "从以下内容提取公司名称，输出 JSON：\n<search_result>命中片段</search_result>\n请先输出 reason，再输出 value；必须包含 reason 和 value。"
-}
-```
-
-table 字段请求示例：
-
-```json
-{
-  "field_id": "total_assets",
-  "type_id": "financial_report",
-  "field_name": "资产总额",
-  "source_type": "table",
-  "table_match_type": "contains",
-  "table_match_keywords": ["资产负债表"],
-  "table_match_max_results": 2,
-  "table_extract_prompt": "从表格中提取资产总额，输出 JSON：\n<search_result>资产负债表</search_result>\n请先输出 reason，再输出 value；必须包含 reason 和 value。"
-}
-```
-
-VL 字段请求示例：
-
-```json
-{
-  "field_id": "signature_date",
-  "type_id": "contract",
-  "field_name": "签署日期",
-  "source_type": "vl",
-  "vl_method": "vl_locate",
-  "vl_config": {"page_range": "all", "field_hints": "寻找签署页、盖章页或日期", "grid_pages": 6, "key_pages_limit": 3},
-  "vl_extract_prompt": "请从关键页面提取签署日期，先输出 reason，再输出 value；返回 JSON，必须包含 reason 和 value。"
-}
-```
-
-curl 示例：
-
-```bash
-curl -X POST http://localhost:5019/extraction/fields \
-  -H "Content-Type: application/json" \
-  -d @field.json
-```
-
-响应示例：
-
-```json
-{"code": 200, "message": "字段配置已创建", "data": {"field_id": "company_name"}}
-```
-
-错误与校验：
-
-| 状态 | 条件 | 说明 |
-|---|---|---|
-| `400` | 进阶字段引用不存在字段、引用其它进阶字段、被引用普通字段试图改为进阶字段 | 业务校验失败 |
-| `409` | `field_id` 已被其它 `type_id` 占用 | 当前实现要求全局唯一 |
-| `422` | ID 正则不合法、提示词缺 `reason/value` 等 | Pydantic 校验失败 |
-
-进阶字段说明：
-
-- `is_advanced=1` 时，字段在普通字段全部抽完后执行。
-- 配置文本中可用 `<field_result>字段ID</field_result>` 引用同类型普通字段结果。
-- 服务端会扫描配置并写入 `depend_fields`，请求体传入值会被覆盖。
-- 进阶字段只能引用普通字段，不能引用另一个进阶字段。
-- `search_type=page` 或 VL 配置可用 `page_source_field` 根据来源字段的模型自报页码联动目标页。
-
-### 4.4 `DELETE /extraction/fields/{field_id}` 删除字段配置
-
-硬删除字段配置。历史 `extraction_result` 不级联清理；因此旧文件结果仍可从 `/file/{file_id}/extraction` 读到，但 `field_name` 可能变为 `null`。
-
-| 项 | 说明 |
-|---|---|
-| 方法 | `DELETE` |
-| 路径 | `/extraction/fields/{field_id}` |
-| 查询参数 | `force` 可选 |
-| 响应 | `ResponseWrapper<null>` |
-| 副作用 | 删除 `extraction_field` 记录 |
-
-路径和查询参数：
+按 `priority` 升序返回当前最新版本的字段配置，不分页，不过滤禁用字段；同优先级顺序未在该路由中额外保证。
 
 | 参数 | 位置 | 类型 | 必填 | 默认 | 说明 |
 |---|---|---|:--:|---|---|
-| `field_id` | path | string | 是 | 无 | 字段 ID |
-| `force` | query | boolean | 否 | `false` | 字段被进阶字段引用时，默认 409；`true` 强制删除 |
-
-请求示例：
+| `type_id` | query | string | 否 | `""` | 非空时精确过滤文档类型；空串返回全部类型 |
 
 ```bash
-curl -X DELETE "http://localhost:5019/extraction/fields/company_name?force=false"
+curl 'http://localhost:5019/extraction/fields?type_id=financial_report' \
+  -H 'Authorization: Bearer <API_KEY>'
 ```
 
-响应示例：
+`data` 是数组；每个元素包含 4.3 请求字段表中的全部配置字段，并附加：
+
+| 输出字段 | 类型 | 说明 |
+|---|---|---|
+| `version` | integer | 当前最新版本，至少 1 |
+| `available_versions` | integer[] | 可用版本号升序；未迁移的旧记录至少返回当前版本 |
+| `created_at`、`updated_at` | string/null | 字段主记录的创建 / 更新时间，ISO 日期时间 |
+
+实际实现边界：列表构造 `ExtractionFieldResponse` 时没有传入 `extra_params`，因此本接口该键返回默认 `null`；要读取保存的完整指标模型参数，请读取 4.8 / 4.9 的 `config.extra_params`。列表不是所有历史配置的快照。
+
+响应示例（仅展示关键字段，其余字段仍按 4.3 返回）：
 
 ```json
-{"code": 200, "message": "字段配置已删除", "data": null}
+{"code":200,"message":"success","data":[{"field_id":"company_name","type_id":"financial_report","field_name":"公司名称","source_type":"text","enabled":1,"priority":0,"use_llm":1,"empty_retry_enabled":false,"empty_retry_count":2,"search_type":"context","search_config":{"keywords":["公司名称"]},"text_extract_prompt":"提取公司名称：<search_result>公司名称</search_result>","is_advanced":0,"depend_fields":null,"extra_params":null,"version":2,"available_versions":[1,2],"created_at":"2026-11-01T09:00:00","updated_at":"2026-11-25T09:00:00"}]}
 ```
 
-错误：
+### 4.3 `POST /extraction/fields` 新增字段 / 新版本 / 修改指定版本
 
-| 状态 | 条件 |
+请求体为 JSON `ExtractionFieldCreate`。这是完整配置提交，省略的可选字段使用模型默认值，不是 PATCH 合并。`field_id` 全局唯一；同 ID 不能跨类型复用。
+
+通用请求字段：
+
+| 字段 | 类型 | 必填 | 默认 | 约束与说明 |
+|---|---|:--:|---|---|
+| `field_id` | string | 是 | 无 | `^[a-zA-Z0-9_]+$`，最长 100 |
+| `type_id` | string | 否 | `"default"` | `^[a-zA-Z0-9_-]+$`，最长 64 |
+| `version` | integer/null | 否 | `null` | 严格正整数，不能传字符串、布尔值；省略 / null：新字段建 V1，已存在字段建最新号 + 1；指定：修改已有版本，不能借此跳号新增 |
+| `field_name` | string | 是 | 无 | 显示名，最长 200；模型未设置最小长度 |
+| `source_type` | string | 是 | 无 | `table` / `text` / `vl` |
+| `enabled` | integer | 否 | `1` | 运行时启用标记；该模型未声明 0/1 数值范围 |
+| `priority` | integer | 否 | `0` | 小值优先；普通字段全部结束后才执行进阶字段 |
+| `use_llm` | integer | 否 | `1` | 仅值为 0 时 text/table 跳过最终抽取 LLM，直接返回检索原文；表名 / 章节 LLM 匹配仍可能调用模型；VL 恒调用视觉模型 |
+| `empty_retry_enabled` | boolean | 否 | `false` | 开启正常空值重试；模型异常不作为正常空值追加重试 |
+| `empty_retry_count` | integer | 否 | `2` | 1–10，追加尝试次数，最多总执行次数为 `1 + count` |
+| `is_advanced` | integer | 否 | `0` | 非零表示进阶字段；该模型未限制为 0/1 |
+| `depend_fields` | string[]/null | 否 | `null` | 进阶字段由服务端扫描配置重算；普通字段保存传入值但不据此触发进阶解析 |
+| `extra_params` | object/null | 否 | `null` | 本指标模型参数浅合并覆盖请求级 / 全局模型参数；禁止键 `model`、`messages`、`stream`；其它扩展键能否生效由模型供应商决定 |
+
+表格来源请求字段（均可为 null）：
+
+| 字段 | 类型 | 默认 | 条件与说明 |
+|---|---|---|---|
+| `table_name_pattern` | string/null | `null` | 匹配词后备；同时决定检索结果占位符 label，空时 label 为 `表格` |
+| `table_match_type` | string/null | `null` | `exact` / `fuzzy` / `contains` / `llm`；运行时空值按 contains |
+| `table_match_keywords` | string[]/null | `null` | 非空优先作为匹配词，否则使用 `table_name_pattern`；非 llm 时作为 Python 正则校验 |
+| `table_match_max_results` | integer/null | `null` | 表格候选重排后的上限；null / 0 不限；请求模型未声明数值下界，建议正整数 |
+| `table_system_prompt` | string/null | `null` | 最终抽取 system prompt |
+| `table_match_prompt` | string/null | `null` | llm 匹配自定义模板；非空必须含 `{table_list}`，留空用系统默认 |
+| `table_extract_prompt` | string/null | `null` | table 且 `use_llm!=0` 时必填，含至少一个 `<search_result>标签</search_result>`；label 需对应 `table_name_pattern` 或 `表格` |
+
+文本来源请求字段：
+
+| 字段 | 类型 | 默认 | 条件与说明 |
+|---|---|---|---|
+| `search_type` | string/null | `null` | `context` / `section` / `rule` / `chunk_db` / `bm25` / `vector_db` / `page` / `hybrid`；运行时空值按 context |
+| `search_config` | object/null | `null` | 详细键、默认值和配方见附录字段提取配置手册；是自由 JSON 对象，不能将建议值都视作 Pydantic 约束 |
+| `text_system_prompt` | string/null | `null` | 最终抽取 system prompt |
+| `text_extract_prompt` | string/null | `null` | text 且 `use_llm!=0` 时必填并含搜索占位符；bm25 / vector_db 每条非空 query 均需同名占位符；hybrid 固定包含 `<search_result>混合检索结果</search_result>` |
+
+VL 来源请求字段：
+
+| 字段 | 类型 | 默认 | 条件与说明 |
+|---|---|---|---|
+| `vl_method` | string/null | `null` | vl 时必填，`vl_model` / `vl_progressive` / `vl_locate` |
+| `vl_config` | object/null | `null` | 方法配置；自定义 progressive / locate 模板校验必需占位符，详见附录 |
+| `vl_system_prompt` | string/null | `null` | 视觉模型 system prompt |
+| `vl_extract_prompt` | string/null | `null` | vl 时必填，必须含 reason 和 value 字样（大小写不敏感）；服务器追加先 reason 后 value 的输出约束 |
+
+版本行为：新增 Vn 更新主表最新配置；修改历史 V1 不会把 V1 升为最新。文件任务使用其选定配置版本，保存新配置不自动执行任务。历史版本可原位修改，因此版本号代表可选配置版本，并不保证内容永远不可变。
+
+text 配置 `field.json` 示例：
+
+```json
+{"field_id":"company_name","type_id":"financial_report","field_name":"公司名称","source_type":"text","search_type":"context","search_config":{"keywords":["公司名称"],"context_before":50,"context_after":200,"max_results":3},"text_extract_prompt":"提取公司名称：<search_result>公司名称</search_result>，输出 reason、value、pages。","empty_retry_enabled":true,"empty_retry_count":2,"extra_params":{"temperature":0.1}}
+```
+
+table 配置示例（匹配词与占位符 label 分别设置）：
+
+```json
+{"field_id":"total_assets","field_name":"资产总额","source_type":"table","table_name_pattern":"资产负债表","table_match_type":"contains","table_match_keywords":["资产负债表"],"table_match_max_results":2,"table_extract_prompt":"提取资产总额：<search_result>资产负债表</search_result>，输出 reason、value、pages。"}
+```
+
+VL 配置示例：
+
+```json
+{"field_id":"signature_date","field_name":"签署日期","source_type":"vl","vl_method":"vl_locate","vl_config":{"page_range":"all","field_hints":"签署日期、盖章页","grid_pages":6,"key_pages_limit":3},"vl_extract_prompt":"提取签署日期，只返回 reason 和 value。"}
+```
+
+修改指定历史版本时，在完整 `field.json` 对象内增加 `"version":1`。提交：
+
+```bash
+curl -X POST 'http://localhost:5019/extraction/fields' \
+  -H 'Authorization: Bearer <API_KEY>' -H 'Content-Type: application/json' \
+  --data-binary @field.json
+```
+
+输出参数与示例：
+
+| `data` 字段 | 类型 | 说明 |
+|---|---|---|
+| `field_id` | string | 已保存字段 ID |
+| `version` | integer | 本次新建 / 修改版本 |
+| `latest_version` | integer | 保存后最新版本号；修改历史版时可大于 version |
+
+```json
+{"code":200,"message":"指标 公司名称新增版本 V1 成功","data":{"field_id":"company_name","version":1,"latest_version":1}}
+```
+
+| HTTP | 条件 |
 |---|---|
-| `404` | 字段配置不存在 |
-| `409` | 字段被同类型进阶字段引用且未传 `force=true` |
+| `400` | 进阶字段引用同类型中不存在的字段 / 其它进阶字段；被引用普通字段试图改为进阶字段 |
+| `404` | 指定版本但字段不存在，或该版本不存在 |
+| `409` | ID 被其它类型占用，或并发保存版本发生完整性冲突 |
+| `422` | ID、版本号、枚举、提示词占位符、正则、BM25 / hybrid、重试次数、扩展参数校验失败 |
+
+禁用被进阶字段引用的普通字段不拒绝保存，但 `message` 附加警告。进阶依赖反向保护同时检查历史版本。
+
+### 4.4 `DELETE /extraction/fields/{field_id}` 删除字段配置
+
+| 参数 | 位置 | 类型 | 必填 | 默认 | 说明 |
+|---|---|---|:--:|---|---|
+| `field_id` | path | string | 是 | 无 | 全局字段 ID |
+| `force` | query | boolean | 否 | `false` | 同类型进阶字段的当前 / 历史版本引用了该字段时默认 409；true 允许强制删除 |
+
+删除主记录及全部字段配置版本；历史 `extraction_result` 保留，旧结果显示名称可能为 null。强制删除不会自动修复其它字段的悬空引用。
+
+```bash
+curl -X DELETE 'http://localhost:5019/extraction/fields/company_name?force=false' \
+  -H 'Authorization: Bearer <API_KEY>'
+```
+
+`data` 恒为 null；不存在字段返回 HTTP 404。
+
+```json
+{"code":200,"message":"字段配置已删除","data":null}
+```
 
 ### 4.5 `GET /extraction/fields/{field_id}/check` 检查字段 ID 是否存在
 
-保存前查重接口。查的是全局 `field_id`，不是某个 `type_id` 下的局部 ID。
-
-| 参数 | 类型 | 必填 | 说明 |
-|---|---|:--:|---|
-| `field_id` | path string | 是 | 字段 ID |
-
-请求示例：
+| 参数 | 位置 | 类型 | 必填 | 说明 |
+|---|---|---|:--:|---|
+| `field_id` | path | string | 是 | 查询全局 ID，不按类型过滤 |
 
 ```bash
-curl "http://localhost:5019/extraction/fields/company_name/check"
+curl 'http://localhost:5019/extraction/fields/company_name/check' \
+  -H 'Authorization: Bearer <API_KEY>'
 ```
 
-响应示例：
+| `data` 字段 | 类型 | 说明 |
+|---|---|---|
+| `exists` | boolean | 是否存在字段主记录；不存在时正常返回 false |
 
 ```json
-{"code": 200, "message": "success", "data": {"exists": true}}
+{"code":200,"message":"success","data":{"exists":true}}
 ```
 
 ### 4.6 `POST /extraction/test` 字段提取同步调试
 
-用已保存字段配置或临时配置对单个文件执行一次字段提取调试，返回检索结果、提示词、模型输出、解析值、页码等信息。调试结果不落库。
-
-| 项 | 说明 |
-|---|---|
-| 方法 | `POST` |
-| 路径 | `/extraction/test` |
-| Content-Type | `application/json` |
-| 响应 | `ResponseWrapper<ExtractionTestResponse>` |
-| 副作用 | 无；只调用检索/LLM/VL |
-
-请求体参数：
+一次调试一个字段；执行检索和模型调用，但不写 `extraction_result`。输入 JSON；本接口无 `mode` 参数，不提供异步任务。
 
 | 字段 | 类型 | 必填 | 默认 | 说明 |
 |---|---|:--:|---|---|
-| `file_id` | string | 是 | 无 | 目标文件 ID |
-| `model_config` | object | 否 | `null` | 本次调试的请求级模型覆盖；按字段覆盖六个模型分组，未传字段沿用服务器设置，并发仍由服务器控制 |
-| `field_id` | string | 条件 | `null` | 已保存字段配置 ID；与 `config` 二选一 |
-| `config` | object | 条件 | `null` | 临时字段配置，字段名同 `POST /extraction/fields`；与 `field_id` 二选一 |
+| `file_id` | string | 是 | 无 | 必须存在文件；text/table 依赖相应解析产物，VL 依赖物理 PDF |
+| `field_id` | string/null | 条件 | `null` | 已保存字段，必须属于文件类型；与 config 均传时实际优先使用 field_id |
+| `version` | integer/null | 否 | `null` | 严格正整数；field_id 模式默认最新版本，不读取该文件的旧版本选择；临时 config 模式不能指定 |
+| `config` | object/null | 条件 | `null` | 临时配置；只有无非空 field_id 时使用；空对象不算有效配置 |
+| `params` | object | 否 | `{}` | 文件类型定义的实参；合并类型默认值，必填缺失 / 未知键 / 对象数组值等按类型入参规则报错 |
+| `model_config` | object/null | 否 | `null` | 请求级模型配置，见公共约定；指标 extra_params 在其上按键覆盖 |
 
-使用已保存配置示例：
+临时 config 不是完整 `ExtractionFieldCreate` 校验：仅构造抽取字段，默认 `field_id=__test__`、`field_name=测试字段`、`source_type=text`、`use_llm=1`、`is_advanced=0`；明确校验 `empty_retry_*` 与 `extra_params`。不能根据临时调试成功推断正式保存的全部校验一定通过。
 
-```json
-{"file_id": "3f2a7d4b0c2e45a98e0d6a5c1b8f9340", "field_id": "company_name"}
+已保存配置请求及响应：
+
+```bash
+curl -X POST 'http://localhost:5019/extraction/test' \
+  -H 'Authorization: Bearer <API_KEY>' -H 'Content-Type: application/json' \
+  -d '{"file_id":"3f2a7d4b0c2e45a98e0d6a5c1b8f9340","field_id":"company_name","version":1,"params":{}}'
 ```
 
-使用临时配置示例：
-
 ```json
-{
-  "file_id": "3f2a7d4b0c2e45a98e0d6a5c1b8f9340",
-  "config": {
-    "field_id": "__test__",
-    "field_name": "注册资本",
-    "source_type": "text",
-    "search_type": "context",
-    "search_config": {"keywords": ["注册资本"], "context_after": 100},
-    "text_extract_prompt": "提取注册资本：\n<search_result>命中片段</search_result>\n请先输出 reason，再输出 value；输出 JSON，包含 reason/value。"
-  }
-}
+{"code":200,"message":"success","data":{"version":1,"search_results":[{"keyword":"公司名称","position":120,"context":"公司名称：示例科技有限公司","start_pos":100,"end_pos":260}],"llm_input":"提取公司名称：【第1页】公司名称：示例科技有限公司。请按 reason、value、pages 返回 JSON。","llm_output":"示例科技有限公司","extracted_value":"示例科技有限公司","reason":"原文明示公司全称。","pages":[1],"source_pages":[1],"resolved_refs":null,"hybrid":null,"debug_events":null}}
 ```
 
-响应示例：
+临时配置请求（同样 POST /extraction/test）：
 
 ```json
-{
-  "code": 200,
-  "message": "success",
-  "data": {
-    "search_results": [
-      {"type": "context", "keyword": "注册资本", "text": "注册资本：1000万元", "page_num": "2"}
-    ],
-    "llm_input": "提取注册资本：\n<search_result>命中片段</search_result>...",
-    "llm_output": "1000万元",
-    "extracted_value": "1000万元",
-    "reason": "命中片段中直接写明注册资本。",
-    "pages": [2],
-    "source_pages": [2],
-    "resolved_refs": null
-  }
-}
+{"file_id":"3f2a7d4b0c2e45a98e0d6a5c1b8f9340","config":{"source_type":"text","use_llm":0,"search_type":"context","search_config":{"keywords":["注册资本"],"context_before":0,"context_after":100}},"params":{}}
 ```
 
-错误：
+`data` 输出参数：
 
-| 状态 | 条件 |
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `version` | integer | 已选版本；临时配置通常为 1 |
+| `search_results` | object[] | 调试预览；text 常规检索为方法特有结果；table 为该文件全部表格预览（table_name/table_content，内容最多 500 字后加省略号），不等于最终命中表；page 和 VL 同步分支通常为空 |
+| `llm_input` | string | 重建的最终用户提示词；不含独立 system message / PDF 图像；无实际请求可能为空 |
+| `llm_output` | string | 普通 text/table/VL 分支实际写入提取值，不能当原始模型 JSON；hybrid 捕获流时可为 raw_response |
+| `extracted_value` | string | 最终提取值；结构化 value 通常序列化为 JSON 字符串 |
+| `reason` | string | 判定依据或无命中 / 失败信息 |
+| `pages` | integer[] | 模型自报参考页；VL / use_llm=0 / 未返回时 [] |
+| `source_pages` | integer[] | pages 优先，否则从真实命中引用推导；可为空 |
+| `resolved_refs` | object/null | 进阶字段引用 / 页码联动溯源；普通字段 null |
+| `hybrid` | object/null | hybrid 的 strategy / items / 可选 selected_item；通道项结构见附录 |
+| `debug_events` | object[]/null | hybrid 的实际 `{event,data}` 事件序列；普通分支 null |
+
+| HTTP | 条件与边界 |
 |---|---|
-| `400` | 既未传 `field_id` 也未传 `config`；进阶字段引用解析失败 |
-| `404` | 字段配置不存在、文件内容不存在 |
-| `500` | 检索、LLM、VL 调用异常 |
+| `400` | 两种配置均未提供；临时 config 携带顶层 version；类型实参不合法；进阶引用解析失败 |
+| `404` | 前置载入阶段文件、同类型字段或版本不存在 |
+| `422` | 请求模型、模型覆盖参数、临时重试 / extra_params 校验失败 |
+| `500` | 执行 try 块内抛出的异常；该块内自行抛出的“文件内容不存在”404 也会被捕获改为 500 |
+
+底层部分抽取器会将模型异常或无命中转为空值，因此 HTTP 200 不保证抽取成功；同步响应没有 success 字段。
 
 ### 4.7 `POST /extraction/test/stream` 字段提取流式调试
 
-入参与 `/extraction/test` 相同，但通过 SSE 分步返回检索、提示词、模型响应和最终结果。适合前端调试面板实时展示。
+请求体字段、配置优先级、版本与 params 语义同 4.6。返回 `text/event-stream`，每帧形如 `event: 名称`、`data: JSON`，空行分隔。每个事件 data 均附带 `version`；成功结束是 `done`，没有 `ok` 字段。
 
-| 项 | 说明 |
-|---|---|
-| 方法 | `POST` |
-| 路径 | `/extraction/test/stream` |
-| Content-Type | `application/json` |
-| 响应 | `text/event-stream` |
-| 副作用 | 无；只调用检索/LLM/VL |
-
-请求体参数：
-
-| 字段 | 类型 | 必填 | 默认 | 说明 |
-|---|---|:--:|---|---|
-| `model_config` | object | 否 | `null` | 本次流式调试的请求级模型覆盖；支持六个模型分组，字段和约束见 [1.7 请求级模型配置](#17-请求级模型配置-model_config)，未传字段沿用设置，并发仍由服务器控制 |
-| `file_id` | string | 是 | 无 | 目标文件 ID；文本类需已完成 parsing，VL 类需保留对应 PDF |
-| `field_id` | string | 条件 | `null` | 已保存字段配置 ID；与 `config` 二选一 |
-| `config` | object | 条件 | `null` | 临时字段配置；结构同 `POST /extraction/fields`，与 `field_id` 二选一 |
-| `params` | object | 否 | `{}` | 文档类型参数；按字段配置校验并补默认值 |
-
-请求示例：
+| 请求字段 | 类型 / 默认 | 必填与说明 |
+|---|---|---|
+| `file_id` | string，无默认 | 必填，目标文件ID |
+| `field_id` | string/null，null | 已保存配置；非空时优先于config |
+| `version` | integer/null，null | 已保存配置默认最新版本；临时config禁止指定；严格正整数 |
+| `config` | object/null，null | 临时配置，与field_id至少一个有效；校验边界见4.6 |
+| `params` | object，{} | 类型实参，合并类型默认值 |
+| `model_config` | object/null，null | 请求级模型覆盖；指标extra_params按键覆盖其上 |
 
 ```bash
-curl -N -X POST http://localhost:5019/extraction/test/stream \
-  -H "Content-Type: application/json" \
-  -d '{"file_id":"3f2a7d4b0c2e45a98e0d6a5c1b8f9340","field_id":"company_name"}'
+curl -N -X POST 'http://localhost:5019/extraction/test/stream' \
+  -H 'Authorization: Bearer <API_KEY>' -H 'Content-Type: application/json' \
+  -d '{"file_id":"3f2a7d4b0c2e45a98e0d6a5c1b8f9340","field_id":"company_name","version":1}'
 ```
 
-典型事件：
+普通 text / table 且调用最终抽取 LLM 的流示例（片段）：
 
 ```text
-event: search_result
-data: {"results":[...]}
+event: search_results
+data: {"source_type":"text","search_type":"context","results":[{"keyword":"公司名称","context":"公司名称：示例科技有限公司","start_pos":100,"end_pos":260}],"matched_tables":[],"results_by_label":{"公司名称":"【第1页】公司名称：示例科技有限公司"},"version":1}
 
 event: prompt
-data: {"prompt":"..."}
+data: {"system_prompt":"","user_prompt":"提取公司名称：【第1页】公司名称：示例科技有限公司。请返回 reason、value、pages。","version":1}
+
+event: llm_delta
+data: {"content":"{\"reason\":\"原文明示\",\"value\":\"示例科技有限公司\",\"pages\":[1]}","version":1}
 
 event: llm_response
-data: {"response":"..."}
+data: {"raw_response":"{\"reason\":\"原文明示\",\"value\":\"示例科技有限公司\",\"pages\":[1]}","version":1}
 
 event: result
-data: {"extracted_value":"示例科技有限公司","reason":"...","pages":[1]}
+data: {"extracted_value":"示例科技有限公司","reason":"原文明示","pages":[1],"version":1}
 
 event: done
-data: {"ok":true}
+data: {"version":1}
 ```
 
-特殊事件：
+事件输出参数：
 
-- `resolved_refs`：仅进阶字段出现，位于最前，展示 `<field_result>` 引用解析结果和页码联动信息。
-- `pdf_loaded`、`progressive_batch`、`locate_locate`、`locate_extract`：仅 VL 字段调试流出现。
-- `error`：调试过程失败后终止。
+| event | data 字段（另均含 version） | 触发条件 |
+|---|---|---|
+| `resolved_refs` | `_resolved_refs?`、`_page_link?` 等 provenance | 进阶字段，在检索前解析引用 |
+| `match_llm` | `step=prompt,prompt` / `step=delta或reasoning_delta,content` / `step=response,llm_response,matched_indices` / `step=error,error` | 表格 llm 匹配的提示词、模型增量、匹配序号或异常 |
+| `search_results` | `source_type`、`search_type`、`results[]`、`matched_tables[]`、`results_by_label`；hybrid 另有 `hybrid` | 普通检索 / hybrid；不是 search_result 单数 |
+| `prompt` | `system_prompt:string`、`user_prompt:string` | 最终实际用户提示词，VL 也有该事件；use_llm=0 通常跳过 |
+| `llm_reasoning_delta` | `content:string` | 模型返回 reasoning 增量时；供应商不返回则没有 |
+| `llm_delta` | `content:string` | 普通 text/table 或 hybrid 最终 LLM 内容增量 |
+| `llm_response` | `raw_response:string` | 完整原始模型内容字符串；VL 路径无该事件 |
+| `result` | 普通：`extracted_value:string,reason:string,pages:int[]`；VL：`extracted_value,reason,source_refs`；hybrid：上述值及 `source_refs,pages,source_pages` | 正常终态；各分支字段不完全相同，VL 不保证 pages/source_pages |
+| `retry` | `attempt:integer`、`total:integer` | 开启空值重试后追加尝试开始；total 为追加次数预算 |
+| `done` | 除 version 外为空对象 | 成功终止；异常通常只发 error 后结束 |
+| `error` | `message:string`，部分分支另有 `step` | SSE 建连后的执行失败；HTTP 状态通常仍为 200 |
+| `pdf_loaded` | `total_pages`、`vl_method`、`target_pages`、`pages_capped` | VL 原始 PDF 加载后；target_pages 是从 1 开始的候选页数组 |
+| `progressive_batch` | `page_label`、`has_info`、`summary_preview`、`batch_index`、`total_batches` | vl_progressive；batch_index 从 0 开始，summary_preview 最多 100 字符 |
+| `locate_locate` | `phase="locate"`、`grid_idx`、`total_grids`、`page_labels`、`found_pages` | vl_locate 定位进度；grid_idx 从 1 开始，found_pages 为本组命中的 PDF 页码 |
+| `locate_extract` | `phase="extract"`、`key_pages` | vl_locate 将开始对关键页高清提取 |
+| `hybrid_start` | `strategy`、`items[]` | hybrid 开始 |
+| `hybrid_item_start` / `hybrid_item_done` | 单通道状态对象，含 id/index/source_type/method/status/matched/adopted/hit_count/adopted_count/elapsed_ms/source_pages/preview/message/error | hybrid 顺序执行每个通道；fallback 跳过项仍有 item_done |
+| `hybrid_item_progress` | `id`、`event`、`data` | hybrid 内 VL 通道的子进度 |
+| `hybrid_done` | `strategy`、`items[]`、`selected_item` | hybrid 通道执行结束；后续可能还有最终抽取模型事件 |
 
-注意事项：流式调试的 `result` 事件不保证携带完整 `source_refs` 或 `source_pages`；命中页码应看 `search_result` 或 VL 进度事件。
+开启空值重试时可重复出现搜索 / prompt / 模型增量事件，只有最终一次 result / done 对外发布。前置参数、文件、配置载入失败仍走 HTTP 400 / 404 / 422，不保证已经建立 SSE。
+
+### 4.8 `GET /extraction/fields/{field_id}/versions` 查询字段全部版本
+
+| 参数 | 位置 | 类型 | 必填 | 说明 |
+|---|---|---|:--:|---|
+| `field_id` | path | string | 是 | 全局字段 ID，无 type_id 查询过滤 |
+
+```bash
+curl 'http://localhost:5019/extraction/fields/company_name/versions' \
+  -H 'Authorization: Bearer <API_KEY>'
+```
+
+| `data` 字段 | 类型 | 说明 |
+|---|---|---|
+| `field_id` | string | 字段 ID |
+| `latest_version` | integer | 当前最新版本号 |
+| `versions` | object[] | 按 version 降序，不分页 |
+| `versions[].version` | integer | 历史版本号 |
+| `versions[].config` | object | 对应保存的完整字段配置，结构同 4.3；旧记录回退生成的 config 可能另带 version |
+| `versions[].created_at`、`updated_at` | string/null | 该版本的时间戳 |
+
+响应示例（config 只展示关键字段）：
+
+```json
+{"code":200,"message":"success","data":{"field_id":"company_name","latest_version":2,"versions":[{"version":2,"config":{"field_id":"company_name","type_id":"financial_report","field_name":"公司名称","source_type":"text","search_type":"context","search_config":{"keywords":["公司名称"]},"text_extract_prompt":"提取名称：<search_result>公司名称</search_result>","extra_params":{"temperature":0.1}},"created_at":"2026-11-25T09:00:00","updated_at":"2026-11-25T09:00:00"}]}}
+```
+
+不存在字段返回 HTTP 404 `字段配置不存在`。旧主记录没有版本行时，以主记录合成一条当前版本。
+
+### 4.9 `GET /extraction/fields/{field_id}/versions/{version}` 查询指定版本
+
+| 参数 | 位置 | 类型 | 必填 | 说明 |
+|---|---|---|:--:|---|
+| `field_id` | path | string | 是 | 字段 ID |
+| `version` | path | integer | 是 | 版本号；本路由 path 未声明 ge=1，非整数 422，不存在版本 404 |
+
+```bash
+curl 'http://localhost:5019/extraction/fields/company_name/versions/1' \
+  -H 'Authorization: Bearer <API_KEY>'
+```
+
+| `data` 字段 | 类型 | 说明 |
+|---|---|---|
+| `field_id` | string | 字段 ID |
+| `version` | integer | 所查版本 |
+| `config` | object | 该版本完整配置，字段同 4.3；旧主记录可回退提供当前版本 |
+
+响应示例（config 为节选）：
+
+```json
+{"code":200,"message":"success","data":{"field_id":"company_name","version":1,"config":{"field_id":"company_name","type_id":"financial_report","field_name":"公司名称","source_type":"text","search_type":"context","search_config":{"keywords":["公司名称"]},"text_extract_prompt":"提取名称：<search_result>公司名称</search_result>"}}}
+```
 
 ---
 
@@ -1935,7 +2494,7 @@ data: {"ok":true}
 请求示例：
 
 ```bash
-curl "http://localhost:5019/analysis/rules?type_id=financial_report"
+curl "http://localhost:5019/analysis/rules?type_id=financial_report" -H 'Authorization: Bearer <API_KEY>'
 ```
 
 响应示例：
@@ -1953,11 +2512,14 @@ curl "http://localhost:5019/analysis/rules?type_id=financial_report"
       "expression": "净利润为 <field_result>net_profit</field_result>，请判断是否盈利。",
       "system_prompt": "你是财务分析助手。",
       "depend_fields": ["net_profit"],
+      "extra_params": null,
       "web_search": null,
       "is_formatted": 0,
       "output_schema": null,
       "enabled": 1,
       "priority": 0,
+      "version": 1,
+      "available_versions": [1],
       "created_at": "2026-08-07T09:00:00",
       "updated_at": "2026-08-07T09:00:00"
     }
@@ -1965,40 +2527,60 @@ curl "http://localhost:5019/analysis/rules?type_id=financial_report"
 }
 ```
 
+`data[]` 输出字段：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `rule_id/type_id/rule_name/rule_type/expression` | string | 当前最新配置，含义同 5.2 |
+| `system_prompt` | string/null | 系统提示词 |
+| `depend_fields` | string[]/null | 显式依赖字段列表 |
+| `web_search` | object/null | 网络搜索配置，结构同 5.2 |
+| `extra_params` | object/null | 当前列表路由未填充保存值，返回 schema 默认 null；精确读取用版本详情的 config.extra_params |
+| `is_formatted` | integer | 格式化开关 |
+| `output_schema` | object[]/null | 输出字段树 |
+| `enabled/priority` | integer | 启用标志/排序值 |
+| `version` | integer | 最新配置版本，至少 1 |
+| `available_versions` | integer[] | 已有快照版本升序；无子表行的旧数据回退当前版本 |
+| `created_at/updated_at` | datetime string/null | 创建/更新时间 |
+
+列表不分页，不过滤 enabled，也不检查 type_id 是否存在；无匹配时 data=[]。同 priority 项的相对顺序未进一步保证。
+
 ### 5.2 `POST /analysis/rules` 新增/更新分析规则
 
-按 `rule_id` upsert 规则。若同 ID 已存在且属于其它 `type_id`，返回 409。修改规则不会自动重跑历史文件；需要调用 `/file/{file_id}/retry/analyzing`。
+按 `rule_id` 保存完整规则配置。首次创建 V1；已存在且省略 `version` 时新增下一版本；显式指定 `version` 时修改该版本。修改历史版本不覆盖最新配置；修改最新版本会同步当前配置。此接口不是局部 PATCH，未传的可选字段使用 schema 默认值。若同 ID 已存在且属于其它 `type_id`，返回 409。修改规则不会自动重跑历史文件；需要调用 `/file/{file_id}/retry/analyzing`。
 
 | 项 | 说明 |
 |---|---|
 | 方法 | `POST` |
 | 路径 | `/analysis/rules` |
 | Content-Type | `application/json` |
-| 响应 | `ResponseWrapper<{rule_id}>` |
-| 副作用 | 新增或更新 `analysis_rule` |
+| 响应 | `ResponseWrapper<{rule_id,version,latest_version}>` |
+| 副作用 | 写入/修改 analysis_rule_version，并在需要时同步 analysis_rule 当前配置 |
 
 请求体参数：
 
 | 字段 | 类型 | 必填 | 默认 | 说明 |
 |---|---|:--:|---|---|
 | `rule_id` | string | 是 | 无 | 规则 ID，`^[a-zA-Z0-9_]+$`，最长 100，全局唯一 |
-| `type_id` | string | 否 | `default` | 文档类型 ID |
+| `type_id` | string | 否 | `default` | 文档类型 ID，`^[a-zA-Z0-9_-]+$`，最长 64 |
+| `version` | integer/null | 否 | `null` | 严格正整数，不接受布尔、字符串；缺省新增下一版本，指定则修改已有版本 |
 | `rule_name` | string | 是 | 无 | 规则显示名，最长 200 |
 | `rule_type` | string | 是 | 无 | `judge` / `calc` / `custom` |
-| `expression` | string | 是 | 无 | 表达式或提示词，必须包含至少一个 `<field_result>字段ID</field_result>` |
-| `system_prompt` | string | 否 | `null` | `judge` / `custom` 的 system prompt；`calc` 忽略 |
-| `depend_fields` | string[] | 否 | `null` | 依赖字段 ID 列表，执行时取这些字段值 |
-| `web_search` | object | 否 | `null` | `judge` / `custom` 可用的联网搜索配置 |
+| `expression` | string | 是 | 无 | 表达式或提示词，非空时必须包含至少一个 `<field_result>字段ID</field_result>` |
+| `system_prompt` | string/null | 否 | `null` | `judge` / `custom` 的 system prompt；`calc` 忽略 |
+| `depend_fields` | string[]/null | 否 | `null` | 依赖字段 ID 列表，执行时取这些字段值 |
+| `extra_params` | object/null | 否 | `null` | 本规则 LLM 扩展参数，按键覆盖全局 extra_params；键须字符串且禁止 model/messages/stream，其它字段交由模型服务接受或拒绝 |
+| `web_search` | object/null | 否 | `null` | `judge` / `custom` 可用的联网搜索配置 |
 | `is_formatted` | integer | 否 | `0` | `custom` 是否按 `output_schema` 结构化输出 |
-| `output_schema` | object[] | 否 | `null` | `custom` 结构化输出字段树；`is_formatted=1` 时必填且需合法 |
+| `output_schema` | object[]/null | 否 | `null` | 仅 custom 且 is_formatted=1 时要求非空合法字段树 |
 | `enabled` | integer | 否 | `1` | 是否启用 |
-| `priority` | integer | 否 | `0` | 执行优先级，越小越先 |
+| `priority` | integer | 否 | `0` | 配置排序；规则可并发，最终按 priority/rule_id 排列 |
 
-`web_search` 参数：
+`web_search` 常用参数（裸 object；只在开启时验证规则类型、query 和 expression 占位符，其它细节由搜索服务处理）：
 
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|:--:|---|
-| `enabled` | boolean | 是 | 是否启用联网搜索 |
+| `enabled` | boolean | 否 | 缺省视为不启用；web_search 本身是裸对象，不逐项 Pydantic 类型校验 |
 | `query` | string | 启用时必填 | 搜索词，可包含 `<field_result>字段ID</field_result>` |
 | `count` | integer | 否 | 返回结果数 |
 | `freshness` | string | 否 | 时间范围参数，由底层 web search 服务解释 |
@@ -2016,6 +2598,7 @@ judge 示例：
   "expression": "净利润为 <field_result>net_profit</field_result>，请判断公司是否盈利，只返回 true 或 false 并说明理由。",
   "system_prompt": "你是严谨的财务分析助手。",
   "depend_fields": ["net_profit"],
+  "extra_params": {"temperature": 0.1},
   "enabled": 1,
   "priority": 0
 }
@@ -2060,19 +2643,40 @@ custom 结构化输出示例：
 响应示例：
 
 ```json
-{"code": 200, "message": "规则配置已创建", "data": {"rule_id": "profit_positive"}}
+{"code":200,"message":"规则 是否盈利新增版本 V1 成功","data":{"rule_id":"profit_positive","version":1,"latest_version":1}}
 ```
 
 错误与校验：
 
 | 状态 | 条件 |
 |---|---|
-| `409` | `rule_id` 已被其它 `type_id` 占用 |
-| `422` | `expression` 缺 `<field_result>`、`web_search` 配置非法、`output_schema` 结构非法 |
+| `404` | 显式修改的规则或版本不存在 |
+| `409` | rule_id 已被其它类型占用，或并发提交导致版本冲突 |
+| `422` | 非空 `expression` 缺 `<field_result>`、`web_search` 配置非法、`output_schema` 结构非法 |
+
+保存响应 data：`rule_id:string` 为对象 ID、`version:integer` 为本次写入版本、`latest_version:integer` 为当前最新版本；修改历史 V1 时可返回 version=1、latest_version=3。
+
+`depend_fields` 不会从 expression 自动补齐，调用方应保持一致；保存不校验依赖字段或 type_id 是否存在。enabled/priority 为普通整数，常规使用 enabled=0/1；is_formatted 仅 0/1。output_schema 节点的 key 非空且同级唯一；type 为 string/number/boolean/object/array；example 是示例值，desc 是描述；object/array 必须有非空 children，标量不得有非空 children；仅 custom 且 is_formatted=1 时校验字段树。
+
+可执行保存命令（上面的 judge JSON 另示范了 `extra_params`）：
+
+```bash
+curl -X POST 'http://localhost:5019/analysis/rules' -H 'Authorization: Bearer <API_KEY>' -H 'Content-Type: application/json'   -d '{"rule_id":"profit_margin","type_id":"financial_report","rule_name":"净利率","rule_type":"calc","expression":"<field_result>net_profit</field_result> / <field_result>revenue</field_result> * 100","depend_fields":["net_profit","revenue"]}'
+```
+
+修改 V1 时在同一完整请求中增加 `"version":1`；省略 version 再次提交会生成 V2。
+
+保存 data 输出参数表：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `rule_id` | string | 保存的规则 ID |
+| `version` | integer | 本次新建/修改的版本 |
+| `latest_version` | integer | 最新版本，可能大于本次修改的历史版本 |
 
 ### 5.3 `DELETE /analysis/rules/{rule_id}` 删除分析规则
 
-硬删除分析规则。历史 `analysis_result` 不级联清理；旧结果仍可读，但 `rule_name` 可能为 `null`。
+硬删除分析规则及其全部版本。历史 `analysis_result` 不级联清理；旧结果仍可读，但 `rule_name` 可能为 `null`。
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|:--:|---|
@@ -2081,7 +2685,7 @@ custom 结构化输出示例：
 请求示例：
 
 ```bash
-curl -X DELETE "http://localhost:5019/analysis/rules/profit_positive"
+curl -X DELETE "http://localhost:5019/analysis/rules/profit_positive" -H 'Authorization: Bearer <API_KEY>'
 ```
 
 响应示例：
@@ -2092,6 +2696,15 @@ curl -X DELETE "http://localhost:5019/analysis/rules/profit_positive"
 
 错误：`404` 表示规则配置不存在。
 
+输出只有通用信封，成功 `data=null`，没有删除数量。历史结果不删除。
+
+删除输出参数表：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `code/message` | integer/string | 通用成功信封 |
+| `data` | null | 删除无附加负载 |
+
 ### 5.4 `GET /analysis/rules/{rule_id}/check` 检查规则 ID 是否存在
 
 保存前查重接口。查的是全局 `rule_id`。
@@ -2099,7 +2712,7 @@ curl -X DELETE "http://localhost:5019/analysis/rules/profit_positive"
 请求示例：
 
 ```bash
-curl "http://localhost:5019/analysis/rules/profit_positive/check"
+curl "http://localhost:5019/analysis/rules/profit_positive/check" -H 'Authorization: Bearer <API_KEY>'
 ```
 
 响应示例：
@@ -2108,9 +2721,18 @@ curl "http://localhost:5019/analysis/rules/profit_positive/check"
 {"code": 200, "message": "success", "data": {"exists": true}}
 ```
 
+输入：路径 `rule_id:string` 必填，无查询参数和请求体。输出 `data.exists:boolean` 恒存在；不存在返回 false，HTTP 200，不是 404。
+
+输入输出参数表：
+
+| 参数 | 位置 | 类型 | 必填/说明 |
+|---|---|---|---|
+| `rule_id` | path | string | 必填，查询全局规则 ID |
+| `exists` | response data | boolean | 恒存在；不存在返回 false |
+
 ### 5.5 `POST /analysis/test` 逻辑分析同步调试
 
-用已保存规则或临时规则配置，对某文件当前已落库的 `extraction_result` 执行一次分析调试。调试结果不落库。
+用已保存规则或临时规则配置执行同步分析调试。默认使用文件已落库的 extraction_result；re_extract=true 则临时重新提取依赖及前置字段，临时提取与分析结果均不落库。不接受 mode=async；需要实时过程使用 5.7。
 
 | 项 | 说明 |
 |---|---|
@@ -2126,13 +2748,16 @@ curl "http://localhost:5019/analysis/rules/profit_positive/check"
 |---|---|:--:|---|---|
 | `file_id` | string | 是 | 无 | 目标文件 ID，依赖字段值来自该文件的 `extraction_result` |
 | `model_config` | object | 否 | `null` | 本次调试的请求级模型覆盖；按字段覆盖六个模型分组，未传字段沿用服务器设置，并发仍由服务器控制 |
-| `rule_id` | string | 条件 | `null` | 已保存规则 ID；与 `config` 二选一 |
-| `config` | object | 条件 | `null` | 临时规则配置；与 `rule_id` 二选一 |
+| `rule_id` | string/null | 条件 | `null` | 已保存且属于文件类型的规则；同传 config 时优先使用 rule_id |
+| `version` | integer/null | 否 | `null` | 已保存规则的严格正整数版本，不传取最新；临时 config 不能同时传顶层 version |
+| `config` | object/null | 条件 | `null` | 无 rule_id 时使用的临时运行配置，必须含 rule_type、expression，建议显式声明 depend_fields |
+| `re_extract` | boolean | 否 | `false` | 临时重提取规则依赖字段，不写提取/分析结果或文件状态 |
+| `params` | object | 否 | `{}` | 按类型定义校验并补默认值；调试不自动继承上传时 input_params |
 
 请求示例：
 
 ```bash
-curl -X POST http://localhost:5019/analysis/test \
+curl -X POST http://localhost:5019/analysis/test -H 'Authorization: Bearer <API_KEY>' \
   -H "Content-Type: application/json" \
   -d '{"file_id":"3f2a7d4b0c2e45a98e0d6a5c1b8f9340","rule_id":"profit_positive"}'
 ```
@@ -2144,6 +2769,7 @@ curl -X POST http://localhost:5019/analysis/test \
   "code": 200,
   "message": "success",
   "data": {
+    "version": 1,
     "input_values": {"net_profit": "5000000"},
     "expression_resolved": "净利润为 5000000，请判断公司是否盈利，只返回 true 或 false 并说明理由。",
     "result_value": "true",
@@ -2157,12 +2783,38 @@ curl -X POST http://localhost:5019/analysis/test \
 | 状态 | 条件 |
 |---|---|
 | `400` | 既未传 `rule_id` 也未传 `config` |
-| `404` | 规则不存在 |
-| `500` | LLM、计算、web_search 或内部执行异常 |
+| `404` | 文件、规则、版本不存在，或规则不属于文件类型 |
+| `400` | 临时 config 指定顶层 version；params 未知或缺必填等业务校验 |
+| `422` | schema/model_config/extra_params 非法；执行时服务产生 error（依赖值、计算、模型等） |
+| `500` | 未转成服务 error 的异常，例如临时 config 缺少必要运行属性 |
+
+同步调试 data 输出表：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `version` | integer | 实际规则版本；临时配置默认 1 |
+| `input_values` | object<string,string> | depend_fields 对应输入，缺失值为空字符串 |
+| `expression_resolved` | string | 替换 param/field_result 的表达式，取联网结果注入前的事件值 |
+| `result_value` | string | judge 通常 true/false 字符串；calc 数值字符串；custom 文本或 JSON 序列化字符串 |
+| `reason` | string | 判断依据或计算公式 |
+
+临时配置示例：
+
+```bash
+curl -X POST 'http://localhost:5019/analysis/test' -H 'Authorization: Bearer <API_KEY>' -H 'Content-Type: application/json'   -d '{"file_id":"3f2a7d4b0c2e45a98e0d6a5c1b8f9340","config":{"rule_type":"calc","expression":"<field_result>net_profit</field_result> / 10000","depend_fields":["net_profit"]},"re_extract":false,"params":{}}'
+```
+
+假设文件提取净利润为 5000000：
+
+```json
+{"code":200,"message":"success","data":{"version":1,"input_values":{"net_profit":"5000000"},"expression_resolved":"5000000 / 10000","result_value":"500","reason":"计算公式: 5000000 / 10000 = 500"}}
+```
+
+临时 config 不要求 rule_id/rule_name，但必须提供运行需要的 rule_type/expression；支持 depend_fields/system_prompt/web_search/is_formatted/output_schema/extra_params。它是裸对象，不经过 AnalysisRuleCreate 全量校验，缺必要属性可能 500。rule_id 与 config 同传时前者优先，不是模型强制互斥。
 
 ### 5.6 `POST /analysis/run` 独立逻辑分析执行
 
-不依赖文件处理管线，直接对外部传入字段值或某文件已落库提取结果执行启用规则。支持批量 `items`、`sync` / `async` / `stream` 三种模式。
+不依赖文件处理管线，直接对外部传入字段值或某文件已落库提取结果执行规则（默认仅启用规则，显式点名可执行禁用规则）。支持批量 `items`、`sync` / `async` / `stream` 三种模式。
 
 #### `items` 与 `results` 为什么都是列表
 
@@ -2204,25 +2856,27 @@ curl -X POST http://localhost:5019/analysis/test \
 | `model_config` | object | 否 | `null` | 同一批次所有 items 共用的请求级模型覆盖；字段与约束见 1.7 |
 | `source` | string | 否 | `values` | `values` 使用请求字段值；`file` 从文件 `extraction_result` 读取 |
 | `persist` | boolean | 否 | `false` | 是否写入 `analysis_result`；仅 `source=file` 可用 |
-| `callback_url` | string | 否 | `null` | 可选，仅提供时发送异步回调 |
-| `callback_mode` | string | 否 | `full` | 回调粒度：`full` 推送每条 `rule_done`；`simple` 跳过 `rule_done`，只推任务开始与一次 `task_done` |
+| `callback_url` | HTTP(S) URL/null | 否 | `null` | 仅 async 使用，sync/stream 忽略，但均须通过 URL 类型校验 |
+| `callback_mode` | string | 否 | `full` | full/simple，仅控制 async 回调；simple 跳过 rule_done，仍有开始和 task_done/task_failed；stream 忽略 |
+| `rule_versions` | object | 否 | `{}` | {rule_id:严格正整数版本}，未列出用最新；ID 必须属于本批实际类型且版本存在，否则执行前 HTTP 400；版本选择不替代 rule_ids 筛选 |
 | `items` | object[] | 是 | 无 | 待分析的业务对象列表，至少 1 个；一个元素代表一个业务对象，响应按请求顺序逐项对应 |
 
 `items[]` 参数：
 
 | 字段 | 类型 | 必填 | 默认 | 说明 |
 |---|---|:--:|---|---|
-| `type_id` | string | 条件 | `null` | `source=values` 必填；`source=file` 可省略，省略时取 `files.type_id` |
-| `biz_id` | string | 是 | 无 | 调用方业务 ID，原样回传 |
-| `field_values` | object | 条件 | `{}` | `source=values` 使用；`source=file` 禁传 |
+| `type_id` | string/null | 条件 | `null` | `^[a-zA-Z0-9_-]+$`，最长 64；`source=values` 必填；`source=file` 可省略，省略时取 `files.type_id` |
+| `biz_id` | string | 是 | 无 | 原始长度 1–200 字符，随后去首尾空白且不可全空；回传清理后的值，允许重复，建议唯一 |
+| `field_values` | object<string,string> | 否 | `{}` | values 模式可省略为空；值必须字符串。file 模式省略或空对象均可，非空对象被拒绝 |
 | `rule_ids` | string[]/null | 否 | `null` | 不传/null 跑全部启用规则；空数组不跑；非空只跑指定规则 |
-| `file_id` | string | 条件 | `null` | `source=file` 必填；`source=values` 禁传 |
+| `file_id` | string/null | 条件 | `null` | 1–64 字符；source=file 必填，source=values 不得传非空值 |
+| `params` | object | 否 | `{}` | item 专属类型参数，值必须是标量（含 null）；对象/数组使整批 422。未知参数/缺必填为 item.error；file 模式先继承上传 input_params 再逐键覆盖 |
 
 `rule_ids` 语义：
 
 | 取值 | 执行范围 | 缺依赖处理 |
 |---|---|---|
-| 不传 / `null` | 该类型全部启用规则 | 静默跳过依赖不满足的规则 |
+| 不传 / `null` | 该类型全部启用规则 | `depend_fields` 的每个键须被 field_values 覆盖；缺键静默跳过。键齐但值为空仍会选中，再由执行校验产生失败结果 |
 | `[]` | 不执行任何规则 | 返回空 `results` |
 | `['a','b']` | 只跑指定规则，无视 `enabled` 开关 | 缺依赖会产出 `success=false` 结果；该类型下不存在的 ID 进入 `unknown_rule_ids` |
 
@@ -2274,8 +2928,8 @@ curl -X POST http://localhost:5019/analysis/test \
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `item_index` | integer | 对应请求 `items[]` 的零基下标 |
-| `biz_id` | string | 请求中的业务 ID 原样回传，用于关联输入和结果 |
-| `type_id` | string | 实际使用的文档类型 ID |
+| `biz_id` | string | 回传去首尾空白后的业务 ID，用于关联输入和结果 |
+| `type_id` | string | 实际使用的文档类型 ID；文件不存在且请求未传 type_id 的 item 错误中为 `""` |
 | `total` | integer | 当前对象实际执行的规则数，等于 `results` 长度 |
 | `succeeded` | integer | `results[]` 中 `success=true` 的数量 |
 | `failed` | integer | `results[]` 中 `success=false` 的数量；`succeeded + failed = total` |
@@ -2288,11 +2942,12 @@ curl -X POST http://localhost:5019/analysis/test \
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `rule_id` / `rule_name` | string | 本条结果对应的规则 ID / 名称 |
+| `version` | integer | 实际规则版本，未指定取最新 |
 | `rule_type` | string | `judge` / `calc` / `custom` |
 | `result` | string | 规则执行结果；执行失败时通常为空字符串 |
 | `reason` | string | 规则理由或执行失败原因 |
 | `input_values` | object | 本条规则实际使用的依赖字段值 `{field_id: value}` |
-| `source_refs` | object/null | 依赖字段溯源；`source=values` 通常为 `null`，`source=file` 可包含提取溯源 |
+| `source_refs` | object/null | values 模式可有 _params/_web_search；file 模式还合并依赖字段提取溯源，键为 field_id |
 | `success` | boolean | 本条规则是否执行成功，不等同于 judge 规则的 true/false 业务结论 |
 | `index` | integer | 本条规则在当前对象中的执行序号，从 1 开始 |
 | `total` | integer | 当前对象实际执行的规则总数，与外层 item 的 `total` 相同 |
@@ -2316,6 +2971,7 @@ curl -X POST http://localhost:5019/analysis/test \
         "results": [
           {
             "rule_id": "profit_positive",
+            "version": 1,
             "rule_name": "是否盈利",
             "rule_type": "judge",
             "result": "true",
@@ -2328,10 +2984,11 @@ curl -X POST http://localhost:5019/analysis/test \
           },
           {
             "rule_id": "profit_margin",
+            "version": 1,
             "rule_name": "净利率",
             "rule_type": "calc",
-            "result": "0.0333333333",
-            "reason": "计算成功",
+            "result": "3.33",
+            "reason": "计算公式: 5000000 / 150000000 * 100 = 3.33",
             "input_values": {"net_profit": "5000000", "revenue": "150000000"},
             "source_refs": null,
             "success": true,
@@ -2352,6 +3009,7 @@ curl -X POST http://localhost:5019/analysis/test \
         "results": [
           {
             "rule_id": "profit_positive",
+            "version": 1,
             "rule_name": "是否盈利",
             "rule_type": "judge",
             "result": "false",
@@ -2364,10 +3022,11 @@ curl -X POST http://localhost:5019/analysis/test \
           },
           {
             "rule_id": "profit_margin",
+            "version": 1,
             "rule_name": "净利率",
             "rule_type": "calc",
-            "result": "-0.0125",
-            "reason": "计算成功",
+            "result": "-1.25",
+            "reason": "计算公式: -100000 / 8000000 * 100 = -1.25",
             "input_values": {"net_profit": "-100000", "revenue": "8000000"},
             "source_refs": null,
             "success": true,
@@ -2394,7 +3053,7 @@ curl -X POST http://localhost:5019/analysis/test \
 异步请求示例：
 
 ```bash
-curl -X POST http://localhost:5019/analysis/run \
+curl -X POST http://localhost:5019/analysis/run -H 'Authorization: Bearer <API_KEY>' \
   -H "Content-Type: application/json" \
   -d '{"mode":"async","callback_url":"http://127.0.0.1:9000/callback","items":[{"type_id":"financial_report","biz_id":"doc-001","field_values":{"net_profit":"5000000"}}]}'
 ```
@@ -2413,7 +3072,53 @@ curl -X POST http://localhost:5019/analysis/run \
 | HTTP `200` + item `error` | `source=file` 时文件不存在、文件类型不一致、无提取结果 | 单个 item 失败不影响批次其它 item |
 | HTTP `500` | 批量执行外层异常 | sync 模式抛出 |
 
-独立分析异步任务另提供 `GET /analysis/tasks/{task_id}`：响应 `data` 包含 `task_id`、`status`、`result`、`error`、`created_at`、`updated_at`；状态为 `queued/analyzing/complete/analysis_failed`，不存在返回 404。所有 async 任务均保存状态及完整结果，与 `callback_url` 和 `persist` 无关。已完成结果在服务重启后保留，中断任务会标记为失败；任务记录暂不自动过期。`sync/stream` 和功能上线前的任务编号不可查询。详细说明见 [独立分析接口](api/analysis.md#查询独立分析异步任务)。
+独立分析异步任务另提供 `GET /analysis/tasks/{task_id}`：响应 `data` 包含 `task_id`、`status`、`result`、`error`、`created_at`、`updated_at`；状态为 `queued/analyzing/complete/analysis_failed`，不存在返回 404。所有 async 任务均保存状态及完整结果，与 `callback_url` 和 `persist` 无关。已完成结果在服务重启后保留，中断任务会标记为失败；任务记录暂不自动过期。`sync/stream` 和功能上线前的任务编号不可查询。完整字段及查询例见 5.8。
+
+sync 单对象的完整调用（假设已保存 5.2 中 profit_margin V1，精度 2）：
+
+```bash
+curl -X POST 'http://localhost:5019/analysis/run' -H 'Authorization: Bearer <API_KEY>' -H 'Content-Type: application/json'   -d '{"mode":"sync","items":[{"type_id":"financial_report","biz_id":"doc-001","field_values":{"net_profit":"5000000","revenue":"150000000"},"rule_ids":["profit_margin"]}]}'
+```
+
+```json
+{"code":200,"message":"逻辑分析完成","data":{"total_items":1,"items":[{"item_index":0,"biz_id":"doc-001","type_id":"financial_report","total":1,"succeeded":1,"failed":0,"results":[{"rule_id":"profit_margin","version":1,"rule_name":"净利率","rule_type":"calc","result":"3.33","reason":"计算公式: 5000000 / 150000000 * 100 = 3.33","input_values":{"net_profit":"5000000","revenue":"150000000"},"source_refs":null,"success":true,"index":1,"total":1}],"unknown_rule_ids":[],"error":null}]}}
+```
+
+stream 单对象请求（mode 位于 JSON 请求体）：
+
+```bash
+curl -N -X POST 'http://localhost:5019/analysis/run' -H 'Authorization: Bearer <API_KEY>' -H 'Content-Type: application/json'   -d '{"mode":"stream","items":[{"type_id":"financial_report","biz_id":"doc-001","field_values":{"net_profit":"5000000","revenue":"150000000"},"rule_ids":["profit_margin"]}]}'
+```
+
+```text
+event: analyzing
+data: {"task_id":"b8d67f3b0d3f4c3d9f6b1c2a4e5f6789","status":"analyzing"}
+
+event: rule_done
+data: {"task_id":"b8d67f3b0d3f4c3d9f6b1c2a4e5f6789","status":"analyzing","event":"rule_done","data":{"rule_id":"profit_margin","version":1,"rule_name":"净利率","rule_type":"calc","result":"3.33","reason":"计算公式: 5000000 / 150000000 * 100 = 3.33","input_values":{"net_profit":"5000000","revenue":"150000000"},"source_refs":null,"success":true,"index":1,"total":1,"item_index":0,"biz_id":"doc-001"}}
+
+event: task_done
+data: {"task_id":"b8d67f3b0d3f4c3d9f6b1c2a4e5f6789","status":"complete","event":"task_done","data":{"total_items":1,"items":[{"item_index":0,"biz_id":"doc-001","type_id":"financial_report","total":1,"succeeded":1,"failed":0,"results":[{"rule_id":"profit_margin","version":1,"rule_name":"净利率","rule_type":"calc","result":"3.33","reason":"计算公式: 5000000 / 150000000 * 100 = 3.33","input_values":{"net_profit":"5000000","revenue":"150000000"},"source_refs":null,"success":true,"index":1,"total":1}],"unknown_rule_ids":[],"error":null}]}}
+```
+
+| 模式/事件 | 输出字段 | 说明 |
+|---|---|---|
+| async 受理 | `code:200,message:string,data.task_id:string` | 不返回最终 items，用 task_id 查询 5.8 |
+| SSE/回调开始 | `task_id:string,status:analyzing` | 没有 event/data 键 |
+| SSE/回调 rule_done | `task_id,status,event:rule_done,data:object` | data 为逐规则输出表另加 item_index（零基）、biz_id；没有 type_id |
+| SSE/回调 task_done | `task_id,status:complete,event:task_done,data:object` | data 是完整批次结果，结构同同步 data |
+| SSE/回调 task_failed | `task_id,status:analysis_failed,event:task_failed,data.error:string` | 任务级异常，区别于 success=false 的单规则失败 |
+
+失败流示例：
+
+```text
+event: task_failed
+data: {"task_id":"b8d67f3b0d3f4c3d9f6b1c2a4e5f6789","status":"analysis_failed","event":"task_failed","data":{"error":"RuntimeError: 规则加载失败"}}
+```
+
+item 与 item 内规则均可并发；按 priority/rule_id 分配从 1 起的 index，rule_done 按完成顺序到达，最终 results 按 index 排序，items 保持请求顺序。规则异常变 success=false，不中断其它规则；item.error 和 unknown_rule_ids 不计入 failed，不能仅凭 failed=0 判断批次全部成功。
+
+persist=true upsert 实际执行的规则（包含失败规则的空结果），未执行规则的旧结果保留；不改变 files.progress/阶段时间。stream 断开连接会取消 worker；需要断线后查询结果应使用 async。sync/stream 也创建调用日志，但仅 async 创建任务表记录。
 
 ### 5.7 `POST /analysis/test/stream` 逻辑分析流式调试
 
@@ -2431,132 +3136,210 @@ curl -X POST http://localhost:5019/analysis/run \
 
 | 字段 | 类型 | 必填 | 默认 | 说明 |
 |---|---|:--:|---|---|
-| `model_config` | object | 否 | `null` | 本次流式调试的请求级模型覆盖；支持六个模型分组，字段和约束见 [1.7 请求级模型配置](#17-请求级模型配置-model_config)，未传字段沿用设置，并发仍由服务器控制 |
+| `model_config` | object | 否 | `null` | 本次流式调试的请求级模型覆盖；支持六个模型分组，字段和约束见 [1.7 请求级模型配置](#1-7-请求级模型配置-modelconfig)，未传字段沿用设置，并发仍由服务器控制 |
 | `file_id` | string | 是 | 无 | 目标文件 ID；依赖字段值来自该文件的 `extraction_result` |
-| `rule_id` | string | 条件 | `null` | 已保存规则 ID；与 `config` 二选一 |
-| `config` | object | 条件 | `null` | 临时规则配置；结构同 `POST /analysis/rules`，与 `rule_id` 二选一 |
+| `rule_id` | string/null | 条件 | `null` | 已保存且属于文件类型的规则；同传 config 时优先使用 rule_id |
+| `version` | integer/null | 否 | `null` | 已保存规则的严格正整数版本，不传取最新；临时 config 不能同时传顶层 version |
+| `config` | object/null | 条件 | `null` | 临时运行配置，校验边界同 5.5；不是保存接口的全量 schema 校验 |
 | `re_extract` | boolean | 否 | `false` | 是否按规则依赖字段重新执行字段提取 |
 | `params` | object | 否 | `{}` | 文档类型参数；按字段配置校验并补默认值 |
 
 请求示例：
 
 ```bash
-curl -N -X POST http://localhost:5019/analysis/test/stream \
+curl -N -X POST http://localhost:5019/analysis/test/stream -H 'Authorization: Bearer <API_KEY>' \
   -H "Content-Type: application/json" \
   -d '{"file_id":"3f2a7d4b0c2e45a98e0d6a5c1b8f9340","rule_id":"profit_positive"}'
 ```
 
-典型事件：
+事件 data 均为对象，路由对每条事件补 `version`（实际分析规则版本）。它不同于 analysis/run：没有 task_id/status/event 外层信封。
+
+| 事件 | 条件 | data 字段（统一 version 之外） |
+|---|---|---|
+| `extraction_started` | re_extract=true | `total:integer` |
+| `extraction_field` | re_extract=true，每字段完成 | 临时提取项，见下说明 |
+| `extraction_done` | re_extract=true | `total/succeeded/failed:integer` |
+| `input_values` | 取得依赖值 | `input_values:{field_id:string},depend_fields:string[]` |
+| `resolved_expression` | 解析表达式 | `original_expression:string,resolved_expression:string` |
+| `web_search` | judge/custom 启用搜索 | `query:string,results:object[],error?:string` |
+| `prompt` | judge/custom | `system_prompt:string,user_prompt:string` |
+| `llm_reasoning_delta` | 模型提供推理片段 | `content:string` |
+| `llm_delta` | 模型正文增量 | `content:string`，按到达顺序拼接 |
+| `llm_response` | 模型正文完成 | `raw_response:string` |
+| `result` | 成功 | `result_value:string,reason:string` |
+| `done` | 成功结束 | 无其它键，实际如 {"version":1} |
+| `error` | 运行失败 | `message:string`，随后结束，不保证有 done |
+
+extraction_field 包含 field_id、field_name、value、reason、pages、source_pages、source_refs、success、index、total、is_direct_dependency（boolean，是否规则直接依赖，而非自动补齐的前置字段）。该事件的 version 也被路由设为分析规则版本，不能据它推断字段配置版本。
+
+`web_search.results[]` 的每项固定含 `name/url/siteName/datePublished/summary` 五个 string 键；缺信息用空串，summary 兜底远端 snippet。事件和 `_web_search` 溯源保留结构化列表；注入 prompt 的文本才应用字符数和 token 上限。搜索异常时 `results=[]` 且有 `error:string`，仍继续调用模型。`resolved_expression.original_expression` 已经过本次 params 替换，并非保存配置的原始字面量。
+
+calc 流示例（对应 profit_margin V1，精度 2）：
 
 ```text
 event: input_values
-data: {"input_values":{"net_profit":"5000000"}}
+data: {"input_values":{"net_profit":"5000000","revenue":"150000000"},"depend_fields":["net_profit","revenue"],"version":1}
 
 event: resolved_expression
-data: {"expression":"净利润为 5000000..."}
-
-event: prompt
-data: {"prompt":"..."}
-
-event: llm_response
-data: {"response":"..."}
+data: {"original_expression":"<field_result>net_profit</field_result> / <field_result>revenue</field_result> * 100","resolved_expression":"5000000 / 150000000 * 100","version":1}
 
 event: result
-data: {"result_value":"true","reason":"净利润大于 0"}
+data: {"result_value":"3.33","reason":"计算公式: 5000000 / 150000000 * 100 = 3.33","version":1}
 
 event: done
-data: {"ok":true}
+data: {"version":1}
 ```
 
-注意事项：`calc` 类型不产生 `prompt` / `llm_response`；启用网络搜索时可能出现 `web_search` 事件。
-
----
-
+judge/custom 常见顺序为 input_values → resolved_expression → [web_search] → prompt → [llm_reasoning_delta/llm_delta 多次] → llm_response → result → done。calc 不产生 prompt/llm_*。建流前文件/版本/参数错误仍走 HTTP 400/404/422；建流后服务处理的失败走 HTTP 200 SSE error。
 
 ### 5.8 `GET /analysis/tasks/{task_id}` 查询独立分析任务
 
-查询 `/analysis/run` 异步模式创建的分析任务状态和结果。
+只查询 analysis/run 的 async 任务，无请求体。任务先提交 queued 再响应；状态提交后才发送对应回调。MySQL 中的任务无自动过期 TTL，已完成结果重启后保留；重启将 queued/analyzing 标记 analysis_failed。sync/stream 的事件任务号没有任务表记录，查询返回 404。
 
-| 项 | 说明 |
-|---|---|
-| 方法 | `GET` |
-| 路径 | `/analysis/tasks/{task_id}` |
-| 请求体 | 无 |
-| 响应 | `AnalysisTaskQueryResponse` |
-| 副作用 | 无 |
+| 参数 | 位置 | 类型 | 必填 | 说明 |
+|---|---|---|:--:|---|
+| `task_id` | path | string | 是 | async 受理返回的 32 位十六进制编号；路径不额外校验格式 |
 
-路径参数：
-
-| 参数 | 类型 | 必填 | 说明 |
-|---|---|:--:|---|
-| `task_id` | string | 是 | 任务 ID，由 `/analysis/run` 返回 |
-
-**说明：**
-
-- 任务状态：`queued` / `analyzing` / `complete` / `analysis_failed`
-- 所有 async 任务均保存状态及完整结果，与 `callback_url` 和 `persist` 无关
-- 已完成结果在服务重启后保留，中断任务会标记为失败
-- 任务记录暂不自动过期
-- `sync/stream` 模式和功能上线前的任务编号不可查询，返回 404
-
-请求示例：
+| data 字段 | 类型 | 说明 |
+|---|---|---|
+| `task_id` | string | 任务号 |
+| `status` | string | queued/analyzing/complete/analysis_failed |
+| `result` | object/null | complete 时为 5.6 完整 {total_items,items[]}；其它状态 null |
+| `error` | string/null | 任务级异常/重启中断；单规则失败在 result 内 |
+| `created_at/updated_at` | datetime string | 创建/最后变更时间 |
 
 ```bash
-curl "http://localhost:5019/analysis/tasks/task_abc123"
+curl 'http://localhost:5019/analysis/tasks/b8d67f3b0d3f4c3d9f6b1c2a4e5f6789' -H 'Authorization: Bearer <API_KEY>'
 ```
 
-响应示例（进行中）：
+进行中：
+
+```json
+{"code":200,"message":"success","data":{"task_id":"b8d67f3b0d3f4c3d9f6b1c2a4e5f6789","status":"analyzing","result":null,"error":null,"created_at":"2026-11-25T10:30:00","updated_at":"2026-11-25T10:30:01"}}
+```
+
+完成示例（该对象没有匹配规则；有单规则失败时任务也可 complete）：
+
+```json
+{"code":200,"message":"success","data":{"task_id":"b8d67f3b0d3f4c3d9f6b1c2a4e5f6789","status":"complete","result":{"total_items":1,"items":[{"item_index":0,"biz_id":"doc-001","type_id":"financial_report","total":0,"succeeded":0,"failed":0,"results":[],"unknown_rule_ids":[],"error":null}]},"error":null,"created_at":"2026-11-25T10:30:00","updated_at":"2026-11-25T10:30:08"}}
+```
+
+任务级失败示例：
+
+```json
+{"code":200,"message":"success","data":{"task_id":"b8d67f3b0d3f4c3d9f6b1c2a4e5f6789","status":"analysis_failed","result":null,"error":"RuntimeError: 规则加载失败","created_at":"2026-11-25T10:30:00","updated_at":"2026-11-25T10:30:08"}}
+```
+
+未知任务 HTTP 404：{"detail":"独立分析任务不存在"}。
+
+### 5.9 `GET /analysis/rules/{rule_id}/versions` 查询规则版本列表
+
+路径 rule_id:string 必填，无查询参数和请求体。规则不存在返回 HTTP 404。按 version 倒序返回；无版本子表行的历史数据回退当前版本。
+
+| data 字段 | 类型 | 说明 |
+|---|---|---|
+| `rule_id` | string | 规则 ID |
+| `latest_version` | integer | 最新版本，至少 1 |
+| `versions` | object[] | 倒序版本列表 |
+| `versions[].version` | integer | 快照版本 |
+| `versions[].config` | object | 完整规则配置，字段见 5.2；可能含旧配置值 |
+| `versions[].created_at/updated_at` | datetime string/null | 版本创建/最后修改时间 |
+
+```bash
+curl 'http://localhost:5019/analysis/rules/profit_margin/versions' -H 'Authorization: Bearer <API_KEY>'
+```
+
+版本列表完整响应示例：
 
 ```json
 {
-  "code": 0,
+  "code": 200,
   "message": "success",
   "data": {
-    "task_id": "task_abc123",
-    "status": "analyzing",
-    "result": null,
-    "error": null,
-    "created_at": "2026-10-14T10:30:00",
-    "updated_at": "2026-10-14T10:30:05"
+    "rule_id": "profit_margin",
+    "latest_version": 1,
+    "versions": [
+      {
+        "version": 1,
+        "config": {
+          "rule_id": "profit_margin",
+          "type_id": "financial_report",
+          "rule_name": "净利率",
+          "rule_type": "calc",
+          "expression": "<field_result>net_profit</field_result> / <field_result>revenue</field_result> * 100",
+          "system_prompt": null,
+          "depend_fields": [
+            "net_profit",
+            "revenue"
+          ],
+          "extra_params": null,
+          "web_search": null,
+          "is_formatted": 0,
+          "output_schema": null,
+          "enabled": 1,
+          "priority": 1
+        },
+        "created_at": "2026-11-25T10:00:00",
+        "updated_at": "2026-11-25T10:00:00"
+      }
+    ]
   }
 }
 ```
 
-响应示例（完成）：
+### 5.10 `GET /analysis/rules/{rule_id}/versions/{version}` 查询规则版本详情
+
+| 参数 | 位置 | 类型 | 必填 | 说明 |
+|---|---|---|:--:|---|
+| `rule_id` | path | string | 是 | 规则 ID |
+| `version` | path | integer | 是 | 版本号；仅整数路径校验，非整数 422，0/负数若不存在则 404 |
+
+| data 字段 | 类型 | 说明 |
+|---|---|---|
+| `rule_id` | string | 规则 ID |
+| `version` | integer | 所查版本 |
+| `config` | object | 完整规则配置快照，字段同 5.2 |
+
+```bash
+curl 'http://localhost:5019/analysis/rules/profit_margin/versions/1' -H 'Authorization: Bearer <API_KEY>'
+```
+
+版本详情完整响应示例：
 
 ```json
 {
-  "code": 0,
+  "code": 200,
   "message": "success",
   "data": {
-    "task_id": "task_abc123",
-    "status": "complete",
-    "result": {
-      "total": 3,
-      "succeeded": 3,
-      "failed": 0,
-      "results": [
-        {
-          "rule_id": "RULE_001",
-          "rule_name": "金额合规性",
-          "result": true,
-          "reason": "金额在允许范围内",
-          "success": true
-        }
-      ]
-    },
-    "error": null,
-    "created_at": "2026-10-14T10:30:00",
-    "updated_at": "2026-10-14T10:30:08"
+    "rule_id": "profit_margin",
+    "version": 1,
+    "config": {
+      "rule_id": "profit_margin",
+      "type_id": "financial_report",
+      "rule_name": "净利率",
+      "rule_type": "calc",
+      "expression": "<field_result>net_profit</field_result> / <field_result>revenue</field_result> * 100",
+      "system_prompt": null,
+      "depend_fields": [
+        "net_profit",
+        "revenue"
+      ],
+      "extra_params": null,
+      "web_search": null,
+      "is_formatted": 0,
+      "output_schema": null,
+      "enabled": 1,
+      "priority": 1
+    }
   }
 }
 ```
 
----
+规则或该版本不存在返回 HTTP 404；两个版本查询接口均无副作用。config 通常保存 5.2 中除 version 外的完整配置；旧数据回退生成的 config 可能额外带 version。版本号以外层 version 为准。
 
 ## 6. 文档类型接口 `/doctype`
 
-文档类型用于隔离不同格式文件的字段配置和分析规则。每个文件绑定一个 `type_id`；抽取和分析阶段只读取该类型下启用的字段/规则。配置不共享，复制和导入都会产生独立副本。
+文档类型用于隔离不同格式文件的字段配置和分析规则。每个文件绑定一个 `type_id`；管线读取该类型下启用配置；独立分析显式点名 rule_ids 时可执行禁用规则。配置不共享，复制和导入都会产生独立副本。
 
 当前源码仍包含项目归类相关接口（`/doctype/projects`、`/doctype/batch_assign_project`），本文档按源码当前状态记录。
 
@@ -2579,14 +3362,14 @@ curl "http://localhost:5019/analysis/tasks/task_abc123"
 | `q` | string | 否 | `null` | 模糊搜索 `type_id` / `type_name` |
 | `scope` | string | 否 | `all` | `all` 全部；`template` 模板含默认类型；`copy` 非模板且非默认 |
 | `project_id` | string | 否 | `null` | 指定项目；`__ungrouped__` 表示未分组 |
-| `page` | integer | 否 | `null` | 与 `page_size` 同传才分页 |
+| `page` | integer | 否 | `null` | ≥1；与 page_size 同传才分页，单传仍校验范围但不分页 |
 | `page_size` | integer | 否 | `null` | 1-500；与 `page` 同传才分页 |
 | `sort` | string | 否 | `created_at` | `created_at` 降序或 `type_name` 升序；默认类型恒置顶 |
 
 请求示例：
 
 ```bash
-curl "http://localhost:5019/doctype/list?q=财务&scope=all&page=1&page_size=20&sort=created_at"
+curl "http://localhost:5019/doctype/list?q=财务&scope=all&page=1&page_size=20&sort=created_at" -H 'Authorization: Bearer <API_KEY>'
 ```
 
 分页响应示例：
@@ -2624,8 +3407,47 @@ curl "http://localhost:5019/doctype/list?q=财务&scope=all&page=1&page_size=20&
 非分页响应示例：
 
 ```json
-{"code": 200, "message": "success", "data": [{"type_id": "default", "type_name": "默认类型", "file_count": 0, "field_count": 0, "rule_count": 0}]}
+{
+  "code": 200,
+  "message": "success",
+  "data": [
+    {
+      "type_id": "default",
+      "type_name": "默认类型",
+      "description": null,
+      "max_parse_pages": null,
+      "enable_embedding": 1,
+      "is_default": 1,
+      "enabled": 1,
+      "is_template": 0,
+      "parent_type_id": null,
+      "project_id": null,
+      "project_name": null,
+      "created_at": "2026-11-25T09:00:00",
+      "updated_at": "2026-11-25T09:00:00",
+      "file_count": 0,
+      "field_count": 0,
+      "rule_count": 0
+    }
+  ]
+}
 ```
+
+输出字段（分页时在 data.items[]，非分页时直接在 data[]）：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `type_id/type_name` | string | 类型标识和名称 |
+| `description` | string/null | 描述 |
+| `max_parse_pages` | integer/null | MinerU 解析页数上限 |
+| `enable_embedding` | integer | embedding 开关 0/1 |
+| `is_default/enabled/is_template` | integer | 默认类型、启用、模板标记 |
+| `parent_type_id` | string/null | copy_from 最近一次记录的来源类型 |
+| `project_id/project_name` | string/null | 归属项目及其名称 |
+| `created_at/updated_at` | datetime string/null | 创建/更新时间 |
+| `file_count/field_count/rule_count` | integer | 此类型关联文件、当前字段配置、当前规则配置数量，不是版本数量 |
+
+分页 data 还包含 `total:integer`，为过滤后全部类型数；没有 page/page_size/total_pages 回显。q 是 SQL LIKE 模糊匹配，%/_ 在实现中没有额外转义；空 q/project_id 不过滤，未知项目或无命中返回空列表。sort/scope 非枚举值、分页越界 HTTP 422。列表不按 enabled 过滤。
 
 ### 6.2 `POST /doctype` 新增/更新文档类型
 
@@ -2645,16 +3467,16 @@ curl "http://localhost:5019/doctype/list?q=财务&scope=all&page=1&page_size=20&
 |---|---|:--:|---|---|
 | `type_id` | string | 是 | 无 | 类型 ID，`^[a-zA-Z0-9_-]+$`，最长 64 |
 | `type_name` | string | 是 | 无 | 类型显示名，最长 200 |
-| `description` | string | 否 | `null` | 描述 |
-| `max_parse_pages` | integer | 否 | `null` | 解析页数上限；空表示不限制 |
+| `description` | string/null | 否 | `null` | 描述 |
+| `max_parse_pages` | integer/null | 否 | `null` | 解析页数上限，非空时 ≥1；null 表示不限 |
 | `enable_embedding` | integer | 否 | `1` | 是否执行 embedding 阶段，1/0 |
 | `enabled` | integer | 否 | `1` | 类型是否启用 |
-| `project_id` | string | 否 | `null` | 仅新建时生效；`null` 表示未分组 |
+| `project_id` | string/null | 否 | `null` | 仅新建时生效；`null` 表示未分组 |
 
 请求示例：
 
 ```bash
-curl -X POST http://localhost:5019/doctype \
+curl -X POST http://localhost:5019/doctype -H 'Authorization: Bearer <API_KEY>' \
   -H "Content-Type: application/json" \
   -d '{"type_id":"financial_report","type_name":"财务报告","description":"上市公司年报","enable_embedding":1}'
 ```
@@ -2667,9 +3489,17 @@ curl -X POST http://localhost:5019/doctype \
 
 错误：`422` 表示 `type_id`、`type_name`、`max_parse_pages` 等字段校验失败。
 
+data 输出只有 `type_id:string`。新建返回“类型已创建”，更新返回“类型已更新”。enabled 是普通整数；enable_embedding 约束 0–1。type_name 仅最长 200，无最短长度校验。新建 project_id 直接写入，当前实现未显式验证项目存在；归类已有类型应使用 6.16。省略可选字段会按默认值覆盖，不是局部更新。
+
+输出参数表：
+
+| data 字段 | 类型 | 说明 |
+|---|---|---|
+| `type_id` | string | 新建或更新的类型 ID |
+
 ### 6.3 `PUT /doctype/{type_id}` 更新文档类型，可改 ID
 
-更新类型基础配置。若请求体 `type_id` 与路径 `type_id` 不同，则执行类型改名，并级联更新 `files`、`extraction_field`、`analysis_rule` 的 `type_id`，以及子类型的 `parent_type_id`。
+更新类型基础配置。若请求体 `type_id` 与路径 `type_id` 不同，则执行类型改名，并级联更新 `files`、`extraction_field`、`analysis_rule` 的 `type_id`，以及子类型的 parent_type_id；配置版本行的 type_id 与快照内 type_id 同步更新。
 
 | 项 | 说明 |
 |---|---|
@@ -2726,6 +3556,20 @@ curl -X POST http://localhost:5019/doctype \
 | `404` | 类型不存在 |
 | `409` | 新 `type_id` 已存在 |
 
+可执行更新请求：
+
+```bash
+curl -X PUT 'http://localhost:5019/doctype/financial_report' -H 'Authorization: Bearer <API_KEY>' -H 'Content-Type: application/json' -d '{"type_id":"annual_report","type_name":"年度报告","max_parse_pages":80,"enable_embedding":1,"enabled":1}'
+```
+
+| data 字段 | 类型 | 说明 |
+|---|---|---|
+| `old_type_id/type_id` | string | 原 ID / 新 ID |
+| `renamed` | boolean | ID 是否变化 |
+| `updated_files/updated_fields/updated_rules/updated_children` | integer | 各项级联更新数量；ID 未变时均 0，不包含版本行数 |
+
+当前改名实现没有迁移 type_param.type_id，也不改已上传文件 input_params/config_snapshot 的内容；存在入参定义时改名后定义仍绑定旧 ID，新类型上传和独立分析的参数校验可能因此失败。它不修改 field_id/rule_id/file_id。
+
 ### 6.4 `DELETE /doctype/{type_id}` 删除文档类型
 
 删除单个类型。默认类型不可删；模板类型当前源码也禁止删除，需先 demote。有关联文件、字段或规则时，默认返回 409；`force=true` 时级联删除。
@@ -2738,7 +3582,7 @@ curl -X POST http://localhost:5019/doctype \
 请求示例：
 
 ```bash
-curl -X DELETE "http://localhost:5019/doctype/annual_report?force=true"
+curl -X DELETE "http://localhost:5019/doctype/annual_report?force=true" -H 'Authorization: Bearer <API_KEY>'
 ```
 
 响应示例：
@@ -2759,6 +3603,13 @@ curl -X DELETE "http://localhost:5019/doctype/annual_report?force=true"
 | `404` | 类型不存在 |
 | `409` | 模板禁止删除；或有关联数据但未 `force=true` |
 
+| data 字段 | 类型 | 说明 |
+|---|---|---|
+| `type_id` | string | 已删除类型 |
+| `deleted_files/deleted_fields/deleted_rules` | integer | 级联删除的文件/当前字段/当前规则数；没有这些数据时 0 |
+
+force 删除包括字段/规则版本和 TypeParam；只有入参定义的普通类型无须 force 也可删除。Milvus 与物理 PDF 的清理失败只记日志，不使数据库删除回滚。删除不递归删除子类型，也不清空其它类型的 parent_type_id。
+
 ### 6.5 `POST /doctype/batch_delete` 批量删除文档类型
 
 对每个 `type_id` 复用单删逻辑，逐条记录成功/失败，最后统一提交。单条失败不会中断其它类型处理。
@@ -2773,7 +3624,7 @@ curl -X DELETE "http://localhost:5019/doctype/annual_report?force=true"
 请求示例：
 
 ```bash
-curl -X POST http://localhost:5019/doctype/batch_delete \
+curl -X POST http://localhost:5019/doctype/batch_delete -H 'Authorization: Bearer <API_KEY>' \
   -H "Content-Type: application/json" \
   -d '{"type_ids":["annual_report","missing_type"],"force":true}'
 ```
@@ -2793,6 +3644,18 @@ curl -X POST http://localhost:5019/doctype/batch_delete \
   }
 }
 ```
+
+输出字段：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `data.deleted` | integer | 成功项数量 |
+| `data.results` | object[] | 按请求顺序返回逐项结果 |
+| `results[].type_id/ok` | string/boolean | 请求 ID / 成功标志 |
+| `results[].reason` | string，失败时存在 | 默认类型、模板、缺失、有数据未 force 等原因 |
+| `results[].deleted_files/deleted_fields/deleted_rules` | integer，成功时存在 | 各删除数量 |
+
+空 type_ids 合法，返回 results=[]/deleted=0。业务拒绝为 HTTP 200 的 ok=false，不意味着捕获全部数据库异常；未处理的执行/提交错误仍可能使整次请求失败。
 
 ### 6.6 `POST /doctype/{type_id}/copy_from` 从源类型复制配置
 
@@ -2843,6 +3706,7 @@ curl -X POST http://localhost:5019/doctype/batch_delete \
     "skipped_fields": 0,
     "copied_rules": 3,
     "skipped_rules": 0,
+    "copied_params": 1,
     "missing_dependencies": ["净利率::revenue"]
   }
 }
@@ -2852,7 +3716,24 @@ curl -X POST http://localhost:5019/doctype/batch_delete \
 
 - 规则表达式中的 `<field_result>旧field_id</field_result>` 会按复制映射改成新字段 ID。
 - 进阶字段配置内的字段引用和 `page_source_field` 也会重映射。
-- 未随字段一起复制的依赖不会静默丢弃，会进入 `missing_dependencies`。
+- 未一起复制的依赖进入 missing_dependencies，提示词中未映射的引用保持原样；规则 depend_fields 仅保留本次映射成功的 ID，缺失项不会保留在列表。
+- 即使 field_ids/rule_ids 为空，源类型的全部入参仍复制；按 param_key 覆盖目标同名定义。
+- copy_from 不复制历史版本，只取当前配置建立独立对象。
+
+完整请求：
+
+```bash
+curl -X POST 'http://localhost:5019/doctype/annual_report/copy_from' -H 'Authorization: Bearer <API_KEY>' -H 'Content-Type: application/json' -d '{"source_type_id":"financial_template","field_ids":["company_name","net_profit"],"rule_ids":null,"on_conflict":"rename"}'
+```
+
+| data 字段 | 类型 | 说明 |
+|---|---|---|
+| `copied_fields/skipped_fields` | integer | 本次新建/跳过字段数 |
+| `copied_rules/skipped_rules` | integer | 本次新建/跳过规则数 |
+| `copied_params` | integer | 源参数定义数，含覆盖的同名参数；不受 field_ids/rule_ids 限制 |
+| `missing_dependencies` | string[] | “规则名::源字段ID”或“进阶字段名::源字段ID”，调用方应处理 |
+
+source/target 相同 HTTP 400；任一类型不存在 404；on_conflict 非 rename/skip 为 422。选择列表中不存在的字段/规则 ID 会直接没有匹配，不单独报错。skip 以目标中已有“源ID基部_四位数字”副本判断，按 ID 而非名称；跳过字段不会用于本次规则映射。目标非默认类型记录 parent_type_id；目标未分组且源有项目时继承项目，目标已有项目则保留。默认类型不修改血缘/项目。
 
 ### 6.7 `GET /doctype/{type_id}/export` 导出类型配置
 
@@ -2861,7 +3742,7 @@ curl -X POST http://localhost:5019/doctype/batch_delete \
 请求示例：
 
 ```bash
-curl "http://localhost:5019/doctype/financial_report/export"
+curl "http://localhost:5019/doctype/financial_report/export" -H 'Authorization: Bearer <API_KEY>'
 ```
 
 响应示例：
@@ -2877,6 +3758,7 @@ curl "http://localhost:5019/doctype/financial_report/export"
     "max_parse_pages": null,
     "enable_embedding": 1,
     "version": 1,
+    "params": [],
     "fields": [
       {
         "field_id": "company_name",
@@ -2885,18 +3767,46 @@ curl "http://localhost:5019/doctype/financial_report/export"
         "enabled": 1,
         "priority": 0,
         "use_llm": 1,
+        "empty_retry_enabled": false,
+        "empty_retry_count": 2,
+        "is_advanced": 0,
+        "depend_fields": null,
+        "extra_params": null,
+        "table_name_pattern": null,
+        "table_match_type": null,
+        "table_match_keywords": null,
+        "table_match_max_results": null,
+        "table_system_prompt": null,
+        "table_match_prompt": null,
+        "table_extract_prompt": null,
         "search_type": "context",
-        "search_config": {"keywords": ["公司名称"]},
-        "text_extract_prompt": "..."
+        "search_config": {
+          "keywords": [
+            "公司名称"
+          ]
+        },
+        "text_system_prompt": null,
+        "text_extract_prompt": "从 <search_result>公司名称</search_result> 提取公司名称",
+        "vl_method": null,
+        "vl_config": null,
+        "vl_system_prompt": null,
+        "vl_extract_prompt": null
       }
     ],
     "rules": [
       {
-        "rule_id": "profit_positive",
-        "rule_name": "是否盈利",
+        "rule_id": "company_present",
+        "rule_name": "公司名称是否有效",
         "rule_type": "judge",
-        "expression": "净利润 <field_result>net_profit</field_result>",
-        "depend_field_names": ["净利润"],
+        "expression": "公司名称为 <field_result>company_name</field_result>，请判断是否为有效公司名称。",
+        "system_prompt": null,
+        "web_search": null,
+        "extra_params": null,
+        "is_formatted": 0,
+        "output_schema": null,
+        "depend_field_names": [
+          "公司名称"
+        ],
         "enabled": 1,
         "priority": 0
       }
@@ -2906,6 +3816,52 @@ curl "http://localhost:5019/doctype/financial_report/export"
 ```
 
 错误：`404` 表示类型不存在。
+
+输入只有 path `type_id:string` 必填，无 query/body。返回是带信封的 JSON，导入时应取 `data`，不能把整份响应直接作为 payload。
+
+导出 data 顶层参数表（也作为 import.payload 的结构）：
+
+| 字段 | 类型 | 导入必填/默认 | 说明 |
+|---|---|---|---|
+| `type_id/type_name` | string | 必填 | 源 ID/名称；未经过 DocTypeCreate 的正则/长度校验 |
+| `description` | string/null | null | 描述 |
+| `max_parse_pages` | integer/null | null | 非空须 ≥1 |
+| `enable_embedding` | integer | 1 | 0/1 |
+| `version` | integer | 1 | 导出格式版本，当前固定 1；不是规则/字段配置版本 |
+| `params` | object[] | [] | 入参定义，完整字段同 6.9；导入按 param_key 覆盖 |
+| `fields` | object[] | [] | 当前字段配置，不含历史版本，字段见下 |
+| `rules` | object[] | [] | 当前规则配置，不含历史版本，字段见下 |
+
+fields[] 参数表（导出始终包含各模型键，不相关值通常 null）：
+
+| 字段 | 类型 | 导入必填/默认 | 说明 |
+|---|---|---|---|
+| `field_id/field_name/source_type` | string | 必填 | 源字段 ID/名称/来源类型 |
+| `enabled/priority/use_llm` | integer | 1/0/1 | 启用、排序、文本/表格二次抽取开关 |
+| `empty_retry_enabled/empty_retry_count` | boolean/integer | false/2 | 空值重试，次数 1–10 |
+| `is_advanced/depend_fields` | integer/string[]或null | 0/null | 进阶字段及源字段依赖 ID |
+| `extra_params` | object/null | null | 模型扩展参数，拒绝 model/messages/stream |
+| `table_name_pattern/table_match_type` | string/null | null | 表名及匹配方法 |
+| `table_match_keywords` | string[]/null | null | 表名匹配关键词 |
+| `table_match_max_results` | integer/null | null | 匹配表数 |
+| `table_system_prompt/table_match_prompt/table_extract_prompt` | string/null | null | 表格提示词 |
+| `search_type/search_config` | string或null/object或null | null | 文本检索方法及配置，见提取配置附录 |
+| `text_system_prompt/text_extract_prompt` | string/null | null | 文本提示词 |
+| `vl_method/vl_config` | string或null/object或null | null | VL 方法及配置 |
+| `vl_system_prompt/vl_extract_prompt` | string/null | null | VL 提示词 |
+
+rules[] 参数表：
+
+| 字段 | 类型 | 导入必填/默认 | 说明 |
+|---|---|---|---|
+| `rule_id/rule_name/rule_type/expression` | string | 必填 | 源规则 ID/名称/类型/表达式 |
+| `system_prompt` | string/null | null | 系统提示词 |
+| `web_search/extra_params` | object/null | null | 网络搜索/模型扩展参数 |
+| `is_formatted/output_schema` | integer/对象数组或null | 0/null | 结构化输出开关及字段树 |
+| `depend_field_names` | string[] | [] | 以字段名称表达依赖；export 只保留能在源类型找到的依赖名 |
+| `enabled/priority` | integer | 1/0 | 启用标志、排序 |
+
+导出不包含项目/模板/血缘标记，也不包含文件和执行结果。历史字段/规则版本不在导出范围；字段搜索配置和规则字段树结构详见对应配置章节。上例列出了该字段和规则的完整导出键。
 
 ### 6.8 `POST /doctype/import` 从 JSON 载荷导入配置
 
@@ -2964,6 +3920,23 @@ curl "http://localhost:5019/doctype/financial_report/export"
 | `422` | 导入载荷结构不符合 Pydantic schema |
 
 
+可执行导入请求（空配置也合法）：
+
+```bash
+curl -X POST 'http://localhost:5019/doctype/import' -H 'Authorization: Bearer <API_KEY>' -H 'Content-Type: application/json' -d '{"target_type_id":"financial_report_copy","create_type_if_missing":true,"on_conflict":"rename","payload":{"type_id":"financial_report","type_name":"财务报告副本","version":1,"params":[],"fields":[],"rules":[]}}'
+```
+
+| data 字段 | 类型 | 说明 |
+|---|---|---|
+| `target_type_id` | string | 最终目标 ID |
+| `created_type` | boolean | 是否自动新建类型 |
+| `copied_fields/skipped_fields/copied_rules/skipped_rules` | integer | 新建/跳过数量 |
+| `missing_dependencies` | string[] | 未能映射的规则依赖名或进阶字段依赖 ID |
+
+import 的 rename/skip 冲突按目标中的字段名/规则名判断；rename 名称追加“ (副本)”“ (副本2)”，ID 仅全局冲突时追加 _copy/_copy_2；copy_from 按源 ID 生成四位数字副本，两者不同。规则 depend_field_names 按名称映射；expression/web_search.query 的源字段 ID 通过源ID→新ID映射重写，跳过的同名字段可回退目标已存字段。参数按 param_key 覆盖，不受 on_conflict 影响，响应不返回 copied_params。
+
+导入仅创建/追加当前配置，不迁移历史版本；目标已存在时不更新类型基础配置。当前实现不记录 parent_type_id、不继承 project_id、不导入模板标记。payload.version 当前未做格式版本分支。ExportFieldItem/ExportRuleItem/TypeParamItem 是较宽松载荷模型，不能假定获得各保存接口的全部配置校验；例如导入参数键不受 TypeParamUpsert 的正则和长度约束；text/table 且 use_llm!=0 时仍在导入业务层校验 search_result 占位符，非法 HTTP 400。
+
 ### 6.9 `GET /doctype/{type_id}/params` 查询类型入参定义
 
 查询文档类型的入参定义列表。
@@ -2991,14 +3964,14 @@ curl "http://localhost:5019/doctype/financial_report/export"
 请求示例：
 
 ```bash
-curl "http://localhost:5019/doctype/contract/params"
+curl "http://localhost:5019/doctype/contract/params" -H 'Authorization: Bearer <API_KEY>'
 ```
 
 响应示例：
 
 ```json
 {
-  "code": 0,
+  "code": 200,
   "message": "success",
   "data": [
     {
@@ -3015,6 +3988,17 @@ curl "http://localhost:5019/doctype/contract/params"
 
 ---
 
+data 为数组，不分页。类型不存在时当前实现不返回 404，而返回 []。
+
+| data[] 字段 | 类型 | 说明 |
+|---|---|---|
+| `param_key/param_name` | string | 标识/显示名 |
+| `description/default_value` | string/null | 描述/默认值 |
+| `required` | integer | 必填标志，0/1 |
+| `priority` | integer | 排序，先 priority 再 param_key |
+
+上传与执行中的 params 要按本清单传标量实参；未知 key 和缺必填会被拒绝，实参统一规范成字符串（null 变 `""`，布尔变 `"True"`/`"False"`）。required 检查是否提供该键或非空默认值，不强制实参非空；显式空串/null 会覆盖默认值。
+
 ### 6.10 `POST /doctype/{type_id}/params` 新增/更新类型入参
 
 按 `param_key` 新增或更新一条入参定义。
@@ -3024,7 +4008,7 @@ curl "http://localhost:5019/doctype/contract/params"
 | 方法 | `POST` |
 | 路径 | `/doctype/{type_id}/params` |
 | 请求体 | `TypeParamUpsert` |
-| 响应 | `ResponseWrapper<TypeParamItem>` |
+| 响应 | `ResponseWrapper<{type_id,param_key}>` |
 | 副作用 | 插入或更新 `type_param` 表记录 |
 
 路径参数：
@@ -3038,9 +4022,9 @@ curl "http://localhost:5019/doctype/contract/params"
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|:--:|---|
 | `param_key` | string | 是 | 参数标识，字母数字下划线，1-64字符 |
-| `param_name` | string | 是 | 参数显示名称 |
-| `description` | string | 否 | 参数说明 |
-| `default_value` | string | 否 | 默认值 |
+| `param_name` | string | 是 | 参数显示名称，1–200 字符 |
+| `description` | string/null | 否 | 参数说明，默认 null |
+| `default_value` | string/null | 否 | 默认 null；缺省且默认值为空才判缺失；显式提供空串或 null 实参仍视作已提供，required 不强制非空 |
 | `required` | integer | 否 | 是否必填，0/1，默认0 |
 | `priority` | integer | 否 | 排序优先级，默认0 |
 
@@ -3053,7 +4037,10 @@ curl "http://localhost:5019/doctype/contract/params"
 请求示例：
 
 ```bash
-curl -X POST "http://localhost:5019/doctype/contract/params"   -H "Content-Type: application/json"   -d '{
+curl -X POST "http://localhost:5019/doctype/contract/params" \
+  -H 'Authorization: Bearer <API_KEY>' \
+  -H "Content-Type: application/json" \
+  -d '{
     "param_key": "supplier_name",
     "param_name": "供应商名称",
     "required": 0,
@@ -3062,6 +4049,19 @@ curl -X POST "http://localhost:5019/doctype/contract/params"   -H "Content-Type:
 ```
 
 ---
+
+响应示例及输出表：
+
+| data 字段 | 类型 | 说明 |
+|---|---|---|
+| `type_id` | string | 所属类型 |
+| `param_key` | string | 保存的稳定参数键 |
+
+```json
+{"code":200,"message":"入参已保存","data":{"type_id":"contract","param_key":"supplier_name"}}
+```
+
+schema 错误返回 422；未传的可选值按 null/0 覆盖。此接口不提供参数重命名，换 param_key 会新增另一条定义。
 
 ### 6.11 `DELETE /doctype/{type_id}/params/{param_key}` 删除类型入参
 
@@ -3091,27 +4091,37 @@ curl -X POST "http://localhost:5019/doctype/contract/params"   -H "Content-Type:
 **说明：**
 
 - 如果参数仍被字段或规则引用，且 `force=false`，返回 409
-- `force=true` 强制删除，引用处的占位符会渲染为空字符串
+- `force=true` 强制删除定义；执行时引用的键若不在实际 params 映射中，占位符渲染为空字符串
 - 入参不存在返回 404
 
 请求示例：
 
 ```bash
-curl -X DELETE "http://localhost:5019/doctype/contract/params/supplier_name?force=true"
+curl -X DELETE "http://localhost:5019/doctype/contract/params/supplier_name?force=true" -H 'Authorization: Bearer <API_KEY>'
 ```
 
 ---
 
+| data 字段 | 类型 | 说明 |
+|---|---|---|
+| `type_id/param_key` | string | 已删除定义的类型和键 |
+
+```json
+{"code":200,"message":"入参已删除","data":{"type_id":"contract","param_key":"supplier_name"}}
+```
+
+删除不改历史文件 input_params，也不改字段/规则或历史版本里的 param 占位符。新上传和调试不能再传已删除的键；不在实际 params 映射中的引用替换为空串。文件管线重试可能继续使用保留的 input_params；独立分析 source=file 会把该映射重新按当前参数定义校验，保留的旧键反而可能产生 item.error。删除引用检查只扫当前字段/规则，不检查历史版本。
+
 ### 6.12 `GET /doctype/{type_id}/config_version` 查询配置版本
 
-查询类型配置的当前版本标识（基于字段和规则的最后更新时间生成）。
+查询字段与规则各自的数量及最大更新时间，用于变更探针；它不是字段/规则配置版本号，也不是上传时的配置快照。
 
 | 项 | 说明 |
 |---|---|
 | 方法 | `GET` |
 | 路径 | `/doctype/{type_id}/config_version` |
 | 请求体 | 无 |
-| 响应 | `ResponseWrapper<ConfigVersionResponse>` |
+| 响应 | `ResponseWrapper<{type_id,fields:{count,latest},rules:{count,latest}}>` |
 | 副作用 | 无 |
 
 路径参数：
@@ -3122,34 +4132,40 @@ curl -X DELETE "http://localhost:5019/doctype/contract/params/supplier_name?forc
 
 **说明：**
 
-- 版本标识由字段和规则的最后更新时间戳生成（Unix毫秒）
-- 用于前端判断配置是否变更，决定是否重新加载
-- 类型不存在返回 404
+- 每组返回 count + latest（ISO datetime 或 null），不是 Unix 毫秒版本串
+- 用于前端比较配置是否变更；类型入参、类型基础配置和项目变更不在探测范围
+- 不校验类型是否存在；不存在或没有配置时也 HTTP 200，count=0/latest=null
 
 请求示例：
 
 ```bash
-curl "http://localhost:5019/doctype/contract/config_version"
+curl "http://localhost:5019/doctype/contract/config_version" -H 'Authorization: Bearer <API_KEY>'
 ```
 
 响应示例：
 
 ```json
 {
-  "code": 0,
+  "code": 200,
   "message": "success",
   "data": {
     "type_id": "contract",
-    "version": "1728892345678",
-    "field_count": 15,
-    "rule_count": 8,
-    "last_updated": "2026-10-14T15:32:25"
+    "fields": {"count": 15, "latest": "2026-11-25T15:32:25"},
+    "rules": {"count": 8, "latest": "2026-11-25T15:30:00"}
   }
 }
 ```
 
 ---
 
+
+| data 字段 | 类型 | 说明 |
+|---|---|---|
+| `type_id` | string | 请求类型 |
+| `fields.count/rules.count` | integer | 当前字段/规则数 |
+| `fields.latest/rules.latest` | datetime string/null | 各表 MAX(updated_at)，空表为 null |
+
+该探针不是加锁快照，也不保证同一时间戳精度内的所有更新都能区分；精确版本选择应使用字段/规则版本接口。
 
 ### 6.13 `GET /doctype/projects` 查询项目列表
 
@@ -3158,7 +4174,7 @@ curl "http://localhost:5019/doctype/contract/config_version"
 请求示例：
 
 ```bash
-curl "http://localhost:5019/doctype/projects"
+curl "http://localhost:5019/doctype/projects" -H 'Authorization: Bearer <API_KEY>'
 ```
 
 响应示例：
@@ -3180,6 +4196,17 @@ curl "http://localhost:5019/doctype/projects"
 }
 ```
 
+无请求参数、无请求体，不分页，按项目 created_at 升序。输出 data[]：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `project_id/project_name` | string | ID/显示名称 |
+| `description` | string/null | 描述 |
+| `type_count` | integer | project_id 精确相等的类型数，含模板和副本 |
+| `created_at/updated_at` | datetime string/null | 创建/更新时间 |
+
+没有项目时 data=[]。
+
 ### 6.14 `POST /doctype/projects` 新增/更新项目
 
 按 `project_id` upsert 项目。更新项目只改名称和描述，不影响成员类型。
@@ -3190,12 +4217,12 @@ curl "http://localhost:5019/doctype/projects"
 |---|---|:--:|---|---|
 | `project_id` | string | 是 | 无 | 项目 ID，`^[a-zA-Z0-9_-]+$`，最长 64 |
 | `project_name` | string | 是 | 无 | 项目显示名，最长 200 |
-| `description` | string | 否 | `null` | 描述 |
+| `description` | string/null | 否 | `null` | 描述 |
 
 请求示例：
 
 ```bash
-curl -X POST http://localhost:5019/doctype/projects \
+curl -X POST http://localhost:5019/doctype/projects -H 'Authorization: Bearer <API_KEY>' \
   -H "Content-Type: application/json" \
   -d '{"project_id":"finance_project","project_name":"财务项目","description":"财报模板集合"}'
 ```
@@ -3206,6 +4233,14 @@ curl -X POST http://localhost:5019/doctype/projects \
 {"code": 200, "message": "项目已创建", "data": {"project_id": "finance_project"}}
 ```
 
+输出 `data.project_id:string`，创建消息“项目已创建”，更新消息“项目已更新”。没有查询参数；project_name 仅最长 200，不校验非空。请求校验失败 HTTP 422。
+
+输出参数表：
+
+| data 字段 | 类型 | 说明 |
+|---|---|---|
+| `project_id` | string | 新建或更新项目 ID |
+
 ### 6.15 `DELETE /doctype/projects/{project_id}` 删除项目
 
 删除项目本身，并把成员类型的 `project_id` 置空。不会删除任何文档类型、文件或配置。
@@ -3213,7 +4248,7 @@ curl -X POST http://localhost:5019/doctype/projects \
 请求示例：
 
 ```bash
-curl -X DELETE "http://localhost:5019/doctype/projects/finance_project"
+curl -X DELETE "http://localhost:5019/doctype/projects/finance_project" -H 'Authorization: Bearer <API_KEY>'
 ```
 
 响应示例：
@@ -3223,6 +4258,15 @@ curl -X DELETE "http://localhost:5019/doctype/projects/finance_project"
 ```
 
 错误：`404` 表示项目不存在。
+
+输入只有必填路径 project_id:string；无 query/body。输出 `data.project_id:string`；未知项目 HTTP 404。仅清空成员 doc_type.project_id，再删除项目，不删除类型、字段、规则、文件。
+
+路径与输出参数表：
+
+| 参数 | 位置 | 类型 | 必填/说明 |
+|---|---|---|---|
+| `project_id` | path | string | 必填，待删除项目 |
+| `project_id` | response data | string | 已删除项目 ID |
 
 ### 6.16 `POST /doctype/batch_assign_project` 批量归类类型到项目
 
@@ -3253,6 +4297,18 @@ curl -X DELETE "http://localhost:5019/doctype/projects/finance_project"
 
 错误：`404` 表示 `project_id` 非空但项目不存在。
 
+| data 字段 | 类型 | 说明 |
+|---|---|---|
+| `requested` | integer | 请求 type_ids 长度，含重复 |
+| `affected` | integer | 血缘闭包排除默认类型后目标集合的大小 |
+| `project_id` | string/null | 设置的目标项目，null 表示移出 |
+
+project_id 省略/null 表示未分组；非空值要求项目存在，否则 404；type_ids 可为空。沿 parent_type_id 传递查找全部后代，去重后统一归类，默认类型跳过。当前实现不逐条校验 type_id 是否存在，affected 用目标集合大小计算，并非数据库 rowcount；含未知 ID 时该数可能大于实际更新数量。
+
+```bash
+curl -X POST 'http://localhost:5019/doctype/batch_assign_project' -H 'Authorization: Bearer <API_KEY>' -H 'Content-Type: application/json' -d '{"type_ids":["financial_report"],"project_id":"finance_project"}'
+```
+
 ### 6.17 `POST /doctype/{type_id}/promote` 标记为模板
 
 把普通类型或副本类型标记为模板，设置 `is_template=1`。保留 `parent_type_id`。
@@ -3260,7 +4316,7 @@ curl -X DELETE "http://localhost:5019/doctype/projects/finance_project"
 请求示例：
 
 ```bash
-curl -X POST "http://localhost:5019/doctype/financial_report/promote"
+curl -X POST "http://localhost:5019/doctype/financial_report/promote" -H 'Authorization: Bearer <API_KEY>'
 ```
 
 响应示例：
@@ -3276,6 +4332,12 @@ curl -X POST "http://localhost:5019/doctype/financial_report/promote"
 | `400` | 默认类型无需标记 |
 | `404` | 类型不存在 |
 
+| 输出 | 类型 | 说明 |
+|---|---|---|
+| `data.type_id` | string | 已标记的类型；完整信封见上例 |
+
+仅接受路径 type_id，无请求体。标记不复制配置、不改变 parent_type_id/project_id；默认类型 HTTP 400，类型不存在 404。
+
 ### 6.18 `POST /doctype/{type_id}/demote` 取消模板标记
 
 把类型的 `is_template` 设置为 0，不影响血缘和配置。
@@ -3283,7 +4345,7 @@ curl -X POST "http://localhost:5019/doctype/financial_report/promote"
 请求示例：
 
 ```bash
-curl -X POST "http://localhost:5019/doctype/financial_report/demote"
+curl -X POST "http://localhost:5019/doctype/financial_report/demote" -H 'Authorization: Bearer <API_KEY>'
 ```
 
 响应示例：
@@ -3301,480 +4363,498 @@ curl -X POST "http://localhost:5019/doctype/financial_report/demote"
 
 ---
 
+
+| data 字段 | 类型 | 说明 |
+|---|---|---|
+| `type_id` | string | 已取消标记的类型 |
+
+两个模板标记接口均只有路径 type_id:string，无 query/body；成功输出 `data.type_id:string`。已处于目标标记仍成功，parent_type_id 和项目归属保持原值。未知类型 404；默认类型 400。模板不能 force 删除，必须先 demote。
+
 ## 7. 向量检索接口 `/search`
 
 ### 7.1 `POST /search` 向量相似度检索
 
-把 `query` 发送到 embedding 服务生成向量，再到 Milvus 检索相似分块。可限定单个文件，也可跨全部已向量化文件检索。
+JSON 请求；调用 embedding 服务生成查询向量后直接调用 Milvus ANN 检索。不写库，仅同步 JSON 响应；本接口不提供 mode、回调或 SSE，也不接受请求级 model_config。它与字段抽取内部 `search_type=vector_db` 的单文件子块全量打分、映射父块、重排流程不同。
 
-| 项 | 说明 |
-|---|---|
-| 方法 | `POST` |
-| 路径 | `/search` |
-| Content-Type | `application/json` |
-| 响应 | `ResponseWrapper<SearchResultItem[]>` |
-| 副作用 | 调用 embedding 和 Milvus 检索，不写库 |
-
-请求体参数：
-
-| 字段 | 类型 | 必填 | 默认 | 说明 |
-|---|---|:--:|---|---|
-| `query` | string | 是 | 无 | 检索文本；空串通常返回空数组 |
-| `file_id` | string/null | 否 | `null` | 限定某个文件；空则跨全部文件 |
-| `top_k` | integer | 否 | `10` | 返回条数 |
-| `score_threshold` | number/null | 否 | `null` | 相似度阈值，低于阈值过滤；空则不过滤 |
+| 字段 | 位置 | 类型 | 必填 | 默认 | 实际约束与含义 |
+|---|---|---|:--:|---|---|
+| `query` | body | string | 是 | 无 | 检索文本；空串 / 全空白直接返回 [] |
+| `file_id` | body | string/null | 否 | `null` | 非空时过滤单个文件，未传 / 空串跨全部已入库向量；不按 type_id 自动隔离，路由不先查 MySQL 文件是否存在 |
+| `top_k` | body | integer | 否 | `10` | Milvus limit；当前请求模型未声明范围，建议正整数，非法值可能在底层报错 |
+| `score_threshold` | body | number/null | 否 | `null` | 直接丢弃 score 小于阈值的命中；请求模型未限制 0–1；默认不做该项过滤 |
 
 请求示例：
 
 ```bash
-curl -X POST http://localhost:5019/search \
-  -H "Content-Type: application/json" \
+curl -X POST 'http://localhost:5019/search' \
+  -H 'Authorization: Bearer <API_KEY>' -H 'Content-Type: application/json' \
   -d '{"query":"公司注册资本是多少","file_id":"3f2a7d4b0c2e45a98e0d6a5c1b8f9340","top_k":5,"score_threshold":0.5}'
 ```
 
-响应示例：
+`data` 是命中数组。路由实际直接返回 Milvus 标量字段，而非以 `SearchResultItem` 裁剪，因此含下列完整键：
 
-```json
-{
-  "code": 200,
-  "message": "success",
-  "data": [
-    {
-      "chunk_id": "9f86d081884c7d659a2feaa0c55ad015",
-      "file_id": "3f2a7d4b0c2e45a98e0d6a5c1b8f9340",
-      "chunk_index": 3,
-      "chunk_content": "注册资本：1000万元。",
-      "score": 0.87,
-      "page_num": "2"
-    }
-  ]
-}
-```
-
-注意事项：
-
-- 只有完成 embedding 阶段且类型 `enable_embedding=1` 的文件才有向量数据。
-- `score` 的取值和含义取决于 Milvus metric 配置；现有文档按 COSINE 相似度理解为越大越相似。
-- 如果 embedding 服务或 Milvus 不可用，接口可能返回 500 或底层异常信息。
-
----
-
-
-## 8. 系统设置接口 `/settings`
-
-运行时配置管理和会话认证接口。
-
-### 8.1 `POST /settings/login` 管理员登录
-
-兼容登录路径，推荐 `/auth/login`；使用账号和密码进行管理员认证，须携带 `X-Requested-With: XMLHttpRequest`。
-
-| 项 | 说明 |
-|---|---|
-| 方法 | `POST` |
-| 路径 | `/settings/login` |
-| 请求体 | `LoginRequest` |
-| 响应 | `ResponseWrapper` |
-| 副作用 | 创建会话并设置 Cookie |
-
-请求体字段：
-
-| 字段 | 类型 | 必填 | 说明 |
-|---|---|:--:|---|
-| `password` | string | 是 | 管理员密码 |
-| `username` | string | 是 | 管理员账号，默认 admin |
-
-**说明：**
-
-- 账号与密码哈希在 `configs/config.yaml` 的 `settings.username/password_hash` 中配置；旧明文密码启动时自动迁移
-- 未配置密码时禁止登录，接口仍然受保护
-- 会话默认 30 分钟，使用 HttpOnly + SameSite=Strict Cookie
-- 会话存储在单进程内存中，重启后失效
-- 密码错误返回 401
-
-请求示例：
-
-```bash
-curl -X POST "http://localhost:5019/auth/login" -H "Content-Type: application/json" -H "X-Requested-With: XMLHttpRequest" -c cookies.txt -d '{"username": "admin", "password": "your_admin_password"}'
-```
-
----
-
-### 8.2 `GET /settings/session` 查询会话状态
-
-检查当前会话是否有效。
-
-| 项 | 说明 |
-|---|---|
-| 方法 | `GET` |
-| 路径 | `/settings/session` |
-| 请求体 | 无 |
-| 响应 | `ResponseWrapper<SessionStatus>` |
-| 副作用 | 无 |
-
-**说明：**
-
-- 未认证或会话过期返回 `{"authenticated": false}`
-- 有效会话返回过期时间
-
-请求示例：
-
-```bash
-curl "http://localhost:5019/settings/session"   --cookie "session=<session_token>"
-```
+| 输出字段 | 类型 | 说明 |
+|---|---|---|
+| `chunk_id` | string | 当前向量记录的子块 ID |
+| `file_id` | string | 文件 ID |
+| `parent_chunk_id` | string | MySQL 父分块 ID；外部检索本接口不会把子块合并回父块 |
+| `chunk_index` | integer | 继承 MySQL 父分块序号，不是子块的全局连续编号 |
+| `total_chunks` | integer | 继承 MySQL 父分块总数，不等于 Milvus 子块记录总数 |
+| `chunk_content` | string | 此记录保存的检索文本 |
+| `start_pos`、`end_pos` | integer | 继承父块的 Markdown 全文半开区间坐标，未细化为子块边界 |
+| `page_num` | string | 单页 / 区间 / 空串 |
+| `score` | number | `hit.distance` 原值；默认 COSINE 下越大越相似 |
 
 响应示例：
 
 ```json
-{
-  "code": 0,
-  "message": "success",
-  "data": {
-    "authenticated": true,
-    "expires_at": "2026-10-14T16:30:00"
-  }
-}
+{"code":200,"message":"success","data":[{"chunk_id":"9f86d081884c7d659a2feaa0c55ad015","file_id":"3f2a7d4b0c2e45a98e0d6a5c1b8f9340","parent_chunk_id":"e6d081884c7d659a2feaa0c55ad01500","chunk_index":3,"total_chunks":20,"chunk_content":"注册资本：1000万元。","start_pos":3500,"end_pos":3523,"page_num":"2","score":0.87}]}
 ```
 
+空文本、查询向量化返回空、向量库无匹配记录均可正常返回：
+
+```json
+{"code":200,"message":"success","data":[]}
+```
+
+HTTP 422 表示缺少 query 或请求类型不合法；未被客户端内部处理的 embedding / Milvus 异常可导致 HTTP 500。只有实际执行过 embedding 且未被清理的文件有向量；关闭类型 enable_embedding 后新处理文件可能没有可检索向量。
+
+当前阈值过滤固定为 `score >= score_threshold`，未按 metric_type 自动反转；默认 COSINE 适用。若改成 L2，不能把此参数解释为“距离上限”。
+
 ---
+
+## 8. 管理员认证与系统设置 `/auth`、`/settings`
+
+所有受保护接口统一接受有效管理员 Cookie、Bearer API Key 或 IP 白名单；设置、删除、日志、访问控制管理接口使用相同准入规则。以下示例中的 `<API_KEY>` 必须替换为创建接口返回的完整 `xj_...` 密钥。登录接口与会话查询的公开仅指不要求已有身份，仍执行来源检查。
+
+### 8.1 `POST /auth/login` 管理员登录（兼容 `POST /settings/login`）
+
+请求为 `application/json`。必须带 `X-Requested-With: XMLHttpRequest`，即使通过命令行登录也一样。`/settings/login` 为已弃用兼容入口，参数、Cookie 与响应和 `/auth/login` 相同。
+
+| 参数 | 位置 | 类型 | 必填 | 默认 / 约束 | 说明 |
+|---|---|---|:--:|---|---|
+| `username` | body | string | 是 | 长度 1–80 | 与 `settings.username` 精确匹配；不自动去空白 |
+| `password` | body | string | 是 | 长度 1–1024 | 管理员密码；未配置凭证时拒绝登录 |
+| `X-Requested-With` | header | string | 是 | `XMLHttpRequest` | 缺失或不匹配返回 403 |
+
+```bash
+curl -i -c cookies.txt -X POST 'http://localhost:5019/auth/login' \
+  -H 'Content-Type: application/json' \
+  -H 'X-Requested-With: XMLHttpRequest' \
+  -d '{"username":"admin","password":"<ADMIN_PASSWORD>"}'
+```
+
+```json
+{"code":200,"message":"登录成功","data":{"authenticated":true}}
+```
+
+| 输出 | 类型 | 说明 |
+|---|---|---|
+| `data.authenticated` | boolean | 登录成功固定为 `true` |
+| `Set-Cookie: xijuan_session` | 响应头 | 随机会话值，`Path=/; HttpOnly; SameSite=Strict`，`Secure` 由 `settings.secure_cookie` 控制 |
+| `Max-Age` | Cookie 属性 | `settings.session_minutes × 60` 秒，模型默认 300 分钟；从登录时固定计时，不滑动续期 |
+
+账号/密码错误返回 401；同一来源 IP 连续失败达到 5 次返回 429 并锁定 5 分钟（失败记录超 5 分钟会重置）；来源不合法或安全头缺失返回 403；格式错误返回 422。重新登录会撤销本请求携带的旧 Cookie 会话；退出、到期、凭证变化和进程重启会使相应旧会话失效。会话保存在当前进程内存中。
+
+兼容调用示例：
+
+```bash
+curl -c cookies.txt 'http://localhost:5019/settings/login' \
+  -H 'Content-Type: application/json' -H 'X-Requested-With: XMLHttpRequest' \
+  -d '{"username":"admin","password":"<ADMIN_PASSWORD>"}'
+```
+
+### 8.2 `GET /auth/session` 查询 Cookie 会话（兼容 `GET /settings/session`）
+
+无路径、查询参数或请求体。可选 Cookie `xijuan_session`；无 Cookie 或失效时仍返回 HTTP 200。本接口只检查管理员 Cookie，提供有效 API Key 不会令 `authenticated` 变为 `true`。兼容路径已标记 deprecated。
+
+```bash
+curl -b cookies.txt 'http://localhost:5019/auth/session'
+curl -b cookies.txt 'http://localhost:5019/settings/session'
+```
+
+```json
+{"code":200,"message":"success","data":{"authenticated":false}}
+```
+
+| 输出 | 类型 | 说明 |
+|---|---|---|
+| `data.authenticated` | boolean | Cookie 是否对应当前进程中尚未过期且凭证未变化的管理员会话 |
 
 ### 8.3 `GET /settings/config` 读取运行时配置
 
-读取当前运行时配置，敏感字段（如 API key）只返回是否已配置。设置响应中的 `options.tokenizer.encoding` 由本地可加载的编码文件动态生成。
-
-| 项 | 说明 |
-|---|---|
-| 方法 | `GET` |
-| 路径 | `/settings/config` |
-| 请求体 | 无 |
-| 响应 | `ResponseWrapper<ConfigSnapshot>` |
-| 副作用 | 无 |
-| 权限 | 需要登录 |
-
-查询参数：
-
-| 参数 | 类型 | 必填 | 默认 | 说明 |
-|---|---|:--:|---|---|
-| `sections` | string | 否 | 全部 | 逗号分隔的配置节列表 |
-
-**说明：**
-
-- 允许读取的节包括 `tokenizer`；本地可用编码通过 `options.tokenizer.encoding` 返回，编码目录和元数据格式见 `tokenizers/tiktoken/README.md`
-- 敏感字段（`api_key`, `password` 等）返回 `{"configured": true/false}`
-- `embedding` 只返回 `base_url`, `api_key`, `model_name`
-- 未登录返回 401
-
-请求示例：
+无业务参数、无请求体；需统一鉴权。响应不会返回任何完整 API Key。
 
 ```bash
-curl "http://localhost:5019/settings/config?sections=embedding,vl_model"   --cookie "session=<session_token>"
+curl 'http://localhost:5019/settings/config' -H 'Authorization: Bearer <API_KEY>'
 ```
 
-响应示例：
+| 输出 | 类型 | 说明 |
+|---|---|---|
+| `data.version` | string | 整个 YAML 文档经当前进程密钥计算的 64 位十六进制版本令牌；写配置和访问控制时作为 `base_version` |
+| `data.config` | object | 开放分组的完整校验后配置；各字段见附录配置手册 |
+| `data.config.<group>.api_key` | object | 仅 `{"configured": true/false}`；兼容密钥别名同样脱敏 |
+| `data.readonly.embedding` | string[] | 固定包含 `embedding_dim,batch_size,timeout,retry_count` |
+| `data.options.tokenizer.encoding` | object[] | 当前本地 Tokenizer 可选编码；每项 value/label 均为 string，分别为保存值和显示文字 |
+
+开放组为 `mineru, chunking, tokenizer, embedding, extraction, table_name_validation, analysis, agent, rerank, vl_model, web_search, callback, storage, concurrency`。不返回 `server/mysql/milvus/settings/access_control`。旧并发字段 `table_name_validation.max_concurrency`、`analysis.max_concurrency`、`vl_model.global_max_concurrency` 不出现在配置读取结果中；新并发设置见 `concurrency`。
+
+以下为**响应结构节选**；实际 `config` 同时包含上述全部开放组。
 
 ```json
-{
-  "code": 0,
-  "message": "success",
-  "data": {
-    "embedding": {
-      "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
-      "api_key": {"configured": true},
-      "model_name": "text-embedding-v4"
-    },
-    "vl_model": {
-      "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
-      "api_key": {"configured": true},
-      "model_name": "qwen-vl-max-latest",
-      "global_max_concurrency": 8
-    }
-  }
-}
+{"code":200,"message":"success","data":{"version":"<VERSION>","config":{"embedding":{"base_url":"http://localhost:8000/v1","model":"bge-large-zh","model_name":"bge-large-zh","api_key":{"configured":false},"embedding_dim":1024,"batch_size":32,"timeout":60,"retry_count":3}},"readonly":{"embedding":["embedding_dim","batch_size","timeout","retry_count"]},"options":{"tokenizer":{"encoding":[{"value":"o200k_base","label":"o200k_base"}]}}}}
 ```
 
----
+读取或校验磁盘配置失败返回 500。`version` 不是配置历史号，也不是字段/规则版本，进程重启后应重新获取。
 
 ### 8.4 `PATCH /settings/config` 更新运行时配置
 
-热更新运行时配置，原子性写入 YAML 文件并重载内存配置。
+请求为 JSON，只更新显式提供的字段。根对象和 `secrets` 操作对象禁止未知键。
 
-| 项 | 说明 |
-|---|---|
-| 方法 | `PATCH` |
-| 路径 | `/settings/config` |
-| 请求体 | `ConfigUpdate` |
-| 响应 | `ResponseWrapper<ConfigSnapshot>` |
-| 副作用 | 更新配置文件和内存配置，重建 VL 并发信号量 |
-| 权限 | 需要登录 |
+| 参数 | 位置 | 类型 | 必填 | 默认 / 约束 | 说明 |
+|---|---|---|:--:|---|---|
+| `base_version` | body | string | 是 | 非空 | 最近读取的 `data.version`，使用乐观锁防止覆盖并发修改 |
+| `changes` | body | object | 否 | `{}` | `分组 -> 字段 -> 新值`；只允许上节开放组 |
+| `secrets` | body | object | 否 | `{}` | `group.api_key -> 操作对象`；密钥不能放入 `changes` |
+| `secrets.<path>.action` | body | string | 是 | `keep/replace/clear` | 保留、替换、清空 |
+| `secrets.<path>.value` | body | string/null | 否 | `null` | `replace` 必须提供非空白字符串；其他动作不使用 |
 
-请求体字段：
-
-| 字段 | 类型 | 必填 | 说明 |
-|---|---|:--:|---|
-| `updates` | object | 是 | 配置节更新字典 |
-
-**说明：**
-
-- 允许更新的节同 `GET /settings/config`
-- 敏感字段支持三种操作：
-  - `{"keep": true}` - 保持原值
-  - `{"value": "new_secret"}` - 替换为新值
-  - `{"clear": true}` - 清空
-- 使用 `ruamel.yaml` 保留 YAML 注释和顺序
-- 先验证完整配置（Pydantic），再原子替换文件
-- 更新后立即生效，正在执行的任务不受影响
-- 更新 `tokenizer.encoding` 时校验词表和元数据；设置页可从本地可用选项中切换，新请求立即使用新编码
-- 配置错误返回 400，未登录返回 401
-
-请求示例：
+`embedding` 只可写 `base_url/model/api_key`（`model_name` 为 `model` 别名），API Key 仍须放 `secrets`。其他开放组接受各自模型定义中的字段，并对完整配置联合校验。支持 `extraction/table_name_validation` 的 `llm_base_url/llm_model/llm_api_key/llm_timeout/llm_retry_count` 兼容别名；建议只使用规范键。密钥操作可用路径：`analysis.api_key, agent.api_key, embedding.api_key, extraction.api_key, rerank.api_key, table_name_validation.api_key, vl_model.api_key, web_search.api_key`。
 
 ```bash
-curl -X PATCH "http://localhost:5019/settings/config"   -H "Content-Type: application/json"   --cookie "session=<session_token>"   -d '{
-    "updates": {
-      "vl_model": {
-        "api_key": {"value": "sk-new-key"},
-        "global_max_concurrency": 12
-      },
-      "embedding": {
-        "api_key": {"keep": true},
-        "model_name": "text-embedding-v5"
-      }
-    }
-  }'
+curl -X PATCH 'http://localhost:5019/settings/config' \
+  -H 'Authorization: Bearer <API_KEY>' -H 'Content-Type: application/json' \
+  -d '{"base_version":"<VERSION>","changes":{"analysis":{"temperature":0.1},"mineru":{"queue_width":2},"concurrency":{"global_pipeline":4}},"secrets":{"analysis.api_key":{"action":"replace","value":"<MODEL_API_KEY>"},"extraction.api_key":{"action":"keep"},"rerank.api_key":{"action":"clear"}}}'
 ```
 
----
+HTTP 200 时 `message=配置已保存并即时生效`，`data` 的完整输出表与 8.3 相同，携带新 `version`、完整脱敏 `config`、`readonly`、`options`。请用返回的新版本继续下一次修改。下例为成功响应节选（实际 config 包含全部开放组）。
 
-### 8.5 `POST /settings/logout` 退出登录
+```json
+{"code":200,"message":"配置已保存并即时生效","data":{"version":"<NEW_VERSION>","config":{"analysis":{"temperature":0.1,"api_key":{"configured":true}}},"readonly":{"embedding":["embedding_dim","batch_size","timeout","retry_count"]},"options":{"tokenizer":{"encoding":[{"value":"o200k_base","label":"o200k_base"}]}}}}
+```
 
-注销当前会话。
+```json
+{"detail":"配置已被其他管理员修改，请重新加载"}
+```
 
-| 项 | 说明 |
-|---|---|
-| 方法 | `POST` |
-| 路径 | `/settings/logout` |
-| 请求体 | 无 |
-| 响应 | `ResponseWrapper` |
-| 副作用 | 删除会话并清除 Cookie |
+上例为 HTTP 409 冲突响应。未知组/字段、只读字段、在 `changes` 内写密钥、无效密钥操作、无效配置与 Tokenizer 返回 422；写入失败返回 500。配置保留 YAML 注释和顺序并原子替换，成功后更新当前进程配置及并发限制器；运行中的调用不被强制重启。手工修改 YAML 需重启生效。`access_control` 使用下列专用接口，`trusted_proxies/allowed_origins` 只能通过 YAML 配置。
 
-**说明：**
+### 8.5 `POST /auth/logout` 退出登录（兼容 `POST /settings/logout`）
 
-- 清除服务端会话记录
-- 设置过期 Cookie 通知客户端清除
-- 未登录时调用也返回成功
-
-请求示例：
+无业务请求体。需统一鉴权；Cookie 写请求带安全头。API Key/IP 调用也能通过鉴权，但只撤销本请求携带的管理员 Cookie，不吊销 Key/IP。两个路径均删除 `xijuan_session`，同时清理旧 `settings_session` Cookie。
 
 ```bash
-curl -X POST "http://localhost:5019/settings/logout"   --cookie "session=<session_token>"
+curl -X POST -b cookies.txt -c cookies.txt 'http://localhost:5019/auth/logout' \
+  -H 'X-Requested-With: XMLHttpRequest'
+curl -X POST 'http://localhost:5019/settings/logout' -H 'Authorization: Bearer <API_KEY>'
+```
+
+```json
+{"code":200,"message":"已退出登录","data":{"authenticated":false}}
+```
+
+| 输出字段 | 类型 | 说明 |
+|---|---|---|
+| `data.authenticated` | boolean | 固定 false，表示本请求携带的管理员会话已退出 |
+
+注销后再次调用受保护接口需重新登录、有效 Key 或白名单。
+
+### 8.6 `GET /settings/access` 读取访问控制
+
+无业务参数；需统一鉴权。完整 Key 和 Key 哈希均不返回。
+
+```bash
+curl 'http://localhost:5019/settings/access' -H 'Authorization: Bearer <API_KEY>'
+```
+
+```json
+{"code":200,"message":"success","data":{"version":"<VERSION>","api_keys":[{"id":"0123456789abcdef","name":"业务系统","enabled":true,"hint":"xj_…ABcd","created_at":"2026-11-25T08:00:00Z","expires_at":null}],"ip_allowlist":[{"id":"fedcba9876543210","name":"内网","enabled":true,"network":"10.0.0.0/24"}]}}
+```
+
+以下结构供全部访问控制接口共用；写入接口返回更新后的完整集合。
+
+| 输出 | 类型 | 说明 |
+|---|---|---|
+| `data.version` | string | 与设置配置共用整个 YAML 版本锁 |
+| `data.api_keys` | object[] | 全部 Key 元数据，包含已禁用和已过期条目 |
+| `data.api_keys[].id` | string | 服务端生成的 16 位小写十六进制条目 ID |
+| `data.api_keys[].name` | string | 去首尾空白后的名称，非空，最长 80 |
+| `data.api_keys[].enabled` | boolean | 是否启用；创建默认为 `true` |
+| `data.api_keys[].hint` | string | 仅 `xj_…` 加密钥末 4 位 |
+| `data.api_keys[].created_at` | datetime | 带时区，重新生成 Key 时同时刷新 |
+| `data.api_keys[].expires_at` | datetime/null | 带时区的到期时间，`null` 表示无固定到期日 |
+| `data.ip_allowlist` | object[] | 白名单，含 `id/name/enabled/network` |
+| `data.ip_allowlist[].network` | string | 规范 CIDR，如单 IPv4 为 `/32`、单 IPv6 为 `/128` |
+| `data.key` | string | **仅创建/重新生成 Key 响应存在**，完整 `xj_...`，只展示一次 |
+
+访问控制版本冲突的 HTTP 409 正文为 `{"detail":"配置已变化，请重新加载后重试"}`，与普通配置更新的冲突文案不同。
+
+所有访问控制写入请求为 JSON 且拒绝未知键，`base_version` 必填、长度 1–128。版本冲突 409；条目不存在、非法网络、过去的到期日、配置校验错误 422；读写失败 500。`api_keys/ip_allowlist` 各最多 200 条。
+
+### 8.7 `POST /settings/access/keys` 创建 API Key
+
+| 参数 | 位置 | 类型 | 必填 | 默认 / 约束 | 说明 |
+|---|---|---|:--:|---|---|
+| `base_version` | body | string | 是 | 长度 1–128 | 上次读取版本 |
+| `name` | body | string | 是 | 长度 1–80，禁止纯空白 | 创建后响应会去首尾空白 |
+| `expires_at` | body | datetime/null | 否 | `null` | 非空时须带时区，且晚于服务器当前时间 |
+
+```bash
+curl 'http://localhost:5019/settings/access/keys' \
+  -H 'Authorization: Bearer <API_KEY>' -H 'Content-Type: application/json' \
+  -d '{"base_version":"<VERSION>","name":"报表服务","expires_at":null}'
+```
+
+```json
+{"code":200,"message":"success","data":{"version":"<NEW_VERSION>","api_keys":[{"id":"0123456789abcdef","name":"报表服务","enabled":true,"hint":"xj_…ABcd","created_at":"2026-11-25T08:00:00Z","expires_at":null}],"ip_allowlist":[],"key":"<NEW_FULL_API_KEY>"}}
+```
+
+输出表见 8.6；`data.key` 为完整密钥，只在本次响应返回，落盘仅保存 SHA256 哈希。
+
+### 8.8 `POST /settings/access/allowlist` 创建 IP 白名单
+
+| 参数 | 位置 | 类型 | 必填 | 默认 / 约束 | 说明 |
+|---|---|---|:--:|---|---|
+| `base_version` | body | string | 是 | 长度 1–128 | 整体配置版本 |
+| `name` | body | string | 是 | 长度 1–80，非纯空白 | 名称 |
+| `network` | body | string | 是 | 最长 80 | 单 IPv4/IPv6 或规范 CIDR；不支持端口，CIDR 必须对齐网络地址 |
+
+```bash
+curl 'http://localhost:5019/settings/access/allowlist' \
+  -H 'Authorization: Bearer <API_KEY>' -H 'Content-Type: application/json' \
+  -d '{"base_version":"<VERSION>","name":"集成服务器","network":"192.0.2.8"}'
+```
+
+```json
+{"code":200,"message":"success","data":{"version":"<NEW_VERSION>","api_keys":[],"ip_allowlist":[{"id":"fedcba9876543210","name":"集成服务器","enabled":true,"network":"192.0.2.8/32"}]}}
+```
+
+输出表见 8.6。白名单允许该来源访问全部受保护接口；匹配不区分来源端口。
+
+### 8.9 `PATCH /settings/access/{kind}/{entry_id}` 启用/禁用条目
+
+| 参数 | 位置 | 类型 | 必填 | 默认 / 约束 | 说明 |
+|---|---|---|:--:|---|---|
+| `kind` | path | string | 是 | `keys/allowlist` | Key 或白名单 |
+| `entry_id` | path | string | 是 | 已有条目 ID | 非完整密钥 |
+| `base_version` | body | string | 是 | 长度 1–128 | 当前版本 |
+| `enabled` | body | boolean | 是 | 无默认 | 本接口只改启用状态，不支持改名或改到期时间 |
+
+```bash
+curl -X PATCH 'http://localhost:5019/settings/access/keys/0123456789abcdef' \
+  -H 'Authorization: Bearer <API_KEY>' -H 'Content-Type: application/json' \
+  -d '{"base_version":"<VERSION>","enabled":false}'
+```
+
+响应与 8.6 完整集合结构相同（新 `version`，目标条目 `enabled=false`），不返回 `key`。禁用当前调用的凭证会影响后续请求及持续日志流。
+
+```json
+{"code":200,"message":"success","data":{"version":"<NEW_VERSION>","api_keys":[{"id":"0123456789abcdef","name":"业务系统","enabled":false,"hint":"xj_…ABcd","created_at":"2026-11-25T08:00:00Z","expires_at":null}],"ip_allowlist":[]}}
+```
+
+### 8.10 `DELETE /settings/access/{kind}/{entry_id}` 删除条目
+
+DELETE 在此接口需要 JSON 请求体。
+
+| 参数 | 位置 | 类型 | 必填 | 约束 / 说明 |
+|---|---|---|:--:|---|
+| `kind` | path | string | 是 | keys 或 allowlist |
+| `entry_id` | path | string | 是 | 要删除的条目 ID |
+| `base_version` | body | string | 是 | 长度 1–128，当前配置版本 |
+
+```bash
+curl -X DELETE 'http://localhost:5019/settings/access/allowlist/fedcba9876543210' \
+  -H 'Authorization: Bearer <API_KEY>' -H 'Content-Type: application/json' \
+  -d '{"base_version":"<VERSION>"}'
+```
+
+```json
+{"code":200,"message":"success","data":{"version":"<NEW_VERSION>","api_keys":[],"ip_allowlist":[]}}
+```
+
+输出表见 8.6；目标从集合中移除，不返回 `key`。删除不存在的条目为 422。
+
+### 8.11 `POST /settings/access/keys/{entry_id}/rotate` 重新生成密钥
+
+| 参数 | 位置 | 类型 | 必填 | 约束 / 说明 |
+|---|---|---|:--:|---|
+| `entry_id` | path | string | 是 | 已有 Key 条目 ID |
+| `base_version` | body | string | 是 | 长度 1–128，当前配置版本 |
+
+```bash
+curl -X POST 'http://localhost:5019/settings/access/keys/0123456789abcdef/rotate' \
+  -H 'Authorization: Bearer <API_KEY>' -H 'Content-Type: application/json' \
+  -d '{"base_version":"<VERSION>"}'
+```
+
+响应结构和输出表同 8.7，含新 `data.key`、新 hint/created_at 和新配置版本。保留条目 ID、名称、启用状态、到期时间；旧密钥立即失效。禁用或已过期条目不会因为 rotate 自动恢复可用。
+
+```json
+{"code":200,"message":"success","data":{"version":"<NEW_VERSION>","api_keys":[{"id":"0123456789abcdef","name":"业务系统","enabled":true,"hint":"xj_…Wxyz","created_at":"2026-11-25T09:00:00Z","expires_at":null}],"ip_allowlist":[],"key":"<NEW_FULL_API_KEY>"}}
 ```
 
 ---
 
 ## 9. 运行时监控接口 `/runtime`
 
-查询系统运行时状态。
-
 ### 9.1 `GET /runtime/concurrency` 查询并发池状态
 
-查询 VL 模型全局并发池的当前状态。
+读取**当前 worker / 当前事件循环**的并发池快照和内存压力历史；多进程之间不聚合，重启后清空。无请求体。需要统一鉴权。
 
-| 项 | 说明 |
-|---|---|
-| 方法 | `GET` |
-| 路径 | `/runtime/concurrency` |
-| 请求体 | 无 |
-| 响应 | `ResponseWrapper<ConcurrencyStatus>` |
-| 副作用 | 无 |
-
-**说明：**
-
-- 返回 VL 模型调用的并发上限、当前活跃数、等待队列长度
-- 上限由 `vl_model.global_max_concurrency` 配置（默认 8）
-- 通过 `utils/vl_client.py` 的 `asyncio.Semaphore` 控制
-
-请求示例：
+| 参数 | 位置 | 类型 | 必填 | 默认 / 约束 | 说明 |
+|---|---|---|:--:|---|---|
+| `window` | query | string | 否 | `60s` | `60s/5m/30m`；其他字符串回退 `60s`，不返回 422 |
 
 ```bash
-curl "http://localhost:5019/runtime/concurrency"
+curl 'http://localhost:5019/runtime/concurrency?window=5m' -H 'Authorization: Bearer <API_KEY>'
 ```
 
-响应示例：
+| 输出 | 类型 | 说明 |
+|---|---|---|
+| `data.updated_at` | datetime string | 快照生成时间，含服务器时区偏移 |
+| `data.scope` | string | 固定 `single-process` |
+| `data.summary.active` | integer | 下列汇总池的活跃令牌数之和，可能同一工作项占多个池 |
+| `data.summary.capacity` | integer | 汇总池容量之和 |
+| `data.summary.queued` | integer | 汇总池排队数之和 |
+| `data.summary.hot_pools` | integer | 状态为 `pressure/saturated` 的汇总池数 |
+| `data.summary.total_wait_p95_ms` | number | 汇总池端到端等待 P95 的最大值，不是分位数相加 |
+| `data.pools` | object[] | 8 个展示的全局业务/模型池，加 `mineru_parse`、`global_pipeline` |
+| `data.pools[].id/label/group` | string | 程序标识、中文名称、显示分组 |
+| `data.pools[].scope` | string | `global` |
+| `data.pools[].limit/active/queued/completed` | integer | 容量、当前持有量、等待数、累计释放令牌数（含执行失败后正常释放） |
+| `data.pools[].gate_wait_p95_ms` | number | 最近最多 256 次取得令牌的当前闸门等待 P95，毫秒 |
+| `data.pools[].total_wait_p95_ms` | number | 从工作项起点至取得当前闸门令牌的总等待 P95 |
+| `data.pools[].status` | string | `idle/normal/pressure/saturated/offline` |
+| `data.pools[].constraints` | string[] | 该池还依赖的其他池 ID |
+| `data.pools[].tasks` | object[] | 正在持有令牌的工作项元数据；可有 `file_id/file_name/stage/field_id/rule_id/task_id/model/index`，各键按上下文存在 |
+| `data.pools[].connected` | boolean | 仅管线和 MinerU 展示池输出，当前为 `true`；不是外部服务连通性探测 |
+| `data.pools[].note` | string | 仅管线和 MinerU 池的调度说明 |
+| `data.events` | object[] | 最近最多 20 个展示池事件，按新到旧排序；单文件池事件已过滤 |
+| `data.events[].pool_id/type/at/context` | string/string/number/object | 池标识、事件类型（`queued/acquired/complete`）、Unix 秒、同 `tasks` 的上下文 |
+| `data.events[].wait_ms` | number | 仅等待后取得令牌的 `acquired` 事件存在，为当前闸门等待毫秒数 |
+| `data.history.window/window_seconds/bucket_seconds` | string/integer/integer | 实际窗口及其秒数、桶宽：`60s=1秒`、`5m=5秒`、`30m=30秒` |
+| `data.history.interval_ms` | integer | 1000，后台每秒采样 |
+| `data.history.retention_seconds` | integer | 1800，最多保留 30 分钟 |
+| `data.history.windows` | string[] | `["60s","5m","30m"]` |
+| `data.history.points` | (object/null)[] | 恒 60 桶，从旧到新；缺失采样左侧补 `null` |
+| `data.history.points[].at/overall/pools` | number/integer/object | 该桶末次采样 Unix 时间、总压力百分比、池 ID 到百分比的映射；桶内取峰值 |
+
+汇总池为 `global_llm/global_embedding/global_vl/global_rerank/global_table_validation/global_extraction/global_analysis/independent_analysis/mineru_parse`；`global_pipeline` 单独展示，不计入 summary。`task_table_validation/task_extraction/task_file_analysis/task_embedding` 仍限流，但不作为独立池卡片输出。状态顺序：未连接 `offline`；`active>=limit 且 queued>0` 为 `saturated`；`active=0` 为 `idle`；利用率至少 75% 或排队至少 2 为 `pressure`；其余 `normal`。
+
+历史利用率按 `round(active / limit × 100)` 计算并限制在 0–100；overall 使用 summary 的活跃量/容量。历史按最近 60/300/1800 个采样点分桶，采样循环目标间隔为 1 秒，调度延迟时不应视为严格按墙钟每秒补点。三个 P95 字段不是请求耗时。
+
+以下示例仅节选一个池和一个历史桶；实际 `pools` 包含上述 10 个池，`history.points` 恒 60 项。
 
 ```json
-{
-  "code": 0,
-  "message": "success",
-  "data": {
-    "max_concurrency": 8,
-    "active_count": 3,
-    "waiting_count": 0,
-    "timestamp": "2026-10-14T15:45:30"
-  }
-}
+{"code":200,"message":"success","data":{"updated_at":"2026-11-25T16:00:00+08:00","scope":"single-process","summary":{"active":1,"capacity":66,"queued":0,"hot_pools":0,"total_wait_p95_ms":2.1},"pools":[{"id":"global_llm","label":"文本 LLM","group":"模型通道","scope":"global","limit":16,"active":1,"queued":0,"completed":4,"gate_wait_p95_ms":0.1,"total_wait_p95_ms":2.1,"status":"normal","constraints":[],"tasks":[{"file_id":"<FILE_ID>","stage":"extracting"}]}],"events":[],"history":{"window":"5m","window_seconds":300,"bucket_seconds":5,"interval_ms":1000,"retention_seconds":1800,"windows":["60s","5m","30m"],"points":[{"at":1795593600.0,"overall":2,"pools":{"global_llm":6}}]}}}
 ```
 
 ---
 
-## 10. 调用日志接口 `/invocations`
+## 10. 业务调用日志接口 `/invocations`
 
-LLM 和 VL 模型调用日志查询接口。
+记录正式上传、指定阶段重试和独立分析的**业务调用**，调试接口不记入此表。它与 `/log` 文本日志分开保存。模型逐次 token 计费、底层请求消息和 VL 图片不属于本接口保证返回的结构。所有接口需统一鉴权。
 
 ### 10.1 `GET /invocations` 分页查询调用日志
 
-分页查询 LLM/VL 调用历史记录。
+无请求体。按 `created_at DESC, log_id DESC` 排序。
 
-| 项 | 说明 |
-|---|---|
-| 方法 | `GET` |
-| 路径 | `/invocations` |
-| 请求体 | 无 |
-| 响应 | `ResponseWrapper<InvocationLogPage>` |
-| 副作用 | 无 |
+| 参数 | 位置 | 类型 | 必填 | 默认 / 约束 | 说明 |
+|---|---|---|:--:|---|---|
+| `page` | query | integer | 否 | 1，≥1 | 页码 |
+| `page_size` | query | integer | 否 | 20，1–100 | 每页条数 |
+| `kind` | query | string | 否 | 空 | 精确过滤，当前业务写入 `file_parse/file_retry/independent_analysis` |
+| `status` | query | string | 否 | 空 | 精确过滤，当前状态 `queued/running/complete/partial_failed/failed` |
+| `q` | query | string | 否 | 空，最长 512 | 去首尾空白后，模糊匹配 file_name/file_id/task_id/log_id；`%/_` 作为普通文本 |
+| `type_id` | query | string | 否 | 空 | 精确过滤文档类型 |
 
-查询参数：
-
-| 参数 | 类型 | 必填 | 默认 | 说明 |
-|---|---|:--:|---|---|
-| `page` | integer | 否 | 1 | 页码（从 1 开始） |
-| `page_size` | integer | 否 | 20 | 每页条数（1-100） |
-| `file_id` | string | 否 | - | 按文件 ID 过滤 |
-| `model_type` | string | 否 | - | 按模型类型过滤（`llm`/`vl`/`embedding`） |
-| `status` | string | 否 | - | 按状态过滤（`success`/`error`） |
-| `start_time` | string | 否 | - | 起始时间（ISO 8601） |
-| `end_time` | string | 否 | - | 结束时间（ISO 8601） |
-
-**说明：**
-
-- 按调用时间倒序返回
-- 每条记录包含：调用 ID、文件 ID、模型类型、状态、tokens、耗时、创建时间
-- 不包含完整请求/响应内容（使用 `GET /invocations/{log_id}` 查看详情）
-
-请求示例：
+`kind/status` 是字符串过滤器，未知值通常查得空列表，不是枚举 422。没有 `file_id/model_type/start_time/end_time` 查询参数；查文件请用 `q`。
 
 ```bash
-curl "http://localhost:5019/invocations?page=1&page_size=20&model_type=llm&status=success"
+curl 'http://localhost:5019/invocations?page=1&page_size=20&kind=file_parse&status=complete&type_id=default' \
+  -H 'Authorization: Bearer <API_KEY>'
 ```
 
-响应示例：
+| 输出 | 类型 | 说明 |
+|---|---|---|
+| `data.items` | object[] | 业务调用摘要，字段见下表 |
+| `data.total/page/page_size` | integer | 总条数、请求页码、页大小；没有 `total_pages` |
+
+摘要结构同时用于详情接口：
+
+| 摘要字段 | 类型 | 说明 |
+|---|---|---|
+| `log_id` | string | 调用日志 ID，当前生成 UUID 十六进制 32 位 |
+| `kind/status` | string | 调用种类、业务执行状态 |
+| `file_id/task_id/type_id` | string/null | 关联文件、独立分析调用编号、类型；不适用时可空。独立分析三种模式都会生成 task_id 且等于 log_id，只有 async 模式会创建可轮询的分析任务 |
+| `file_name/file_size` | string/null、integer/null | 上传文件名称和字节数 |
+| `mode/stage/source` | string/null | 来自保存参数的运行模式、重试阶段、独立分析来源 |
+| `item_count` | integer | 保存参数中的 items 长度，文件调用通常为 0 |
+| `biz_ids` | (string/null)[] | 各 item 的业务标识 |
+| `created_at/updated_at` | datetime | 创建、最近更新时间 |
+| `started_at/finished_at` | datetime/null | 业务执行开始、结束；在途时可为空 |
+| `duration_ms` | integer | 从创建到结束的毫秒数，未结束则到当前时间；包含等待排队时间 |
+| `error` | string/null | 本次调用错误摘要 |
 
 ```json
-{
-  "code": 0,
-  "message": "success",
-  "data": {
-    "items": [
-      {
-        "log_id": "inv_abc123",
-        "file_id": "file_xyz",
-        "model_type": "llm",
-        "model_name": "qwen-max",
-        "status": "success",
-        "prompt_tokens": 1500,
-        "completion_tokens": 300,
-        "total_tokens": 1800,
-        "duration_ms": 2345,
-        "created_at": "2026-10-14T15:30:00"
-      }
-    ],
-    "total": 156,
-    "page": 1,
-    "page_size": 20
-  }
-}
+{"code":200,"message":"success","data":{"items":[{"log_id":"0123456789abcdef0123456789abcdef","kind":"file_parse","status":"complete","file_id":"<FILE_ID>","task_id":null,"type_id":"default","file_name":"report.pdf","file_size":1024,"mode":"async","stage":null,"source":null,"item_count":0,"biz_ids":[],"created_at":"2026-11-25T16:00:00","started_at":"2026-11-25T16:00:01","finished_at":"2026-11-25T16:00:04","updated_at":"2026-11-25T16:00:04","duration_ms":4000,"error":null}],"total":1,"page":1,"page_size":20}}
 ```
-
----
 
 ### 10.2 `GET /invocations/{log_id}` 查询调用详情
 
-查询单条调用记录的完整信息（包含请求和响应内容）。
+| 参数 | 位置 | 类型 | 必填 | 说明 |
+|---|---|---|:--:|---|
+| `log_id` | path | string | 是 | 上述调用 ID；不存在返回 404 |
 
-| 项 | 说明 |
-|---|---|
-| 方法 | `GET` |
-| 路径 | `/invocations/{log_id}` |
-| 请求体 | 无 |
-| 响应 | `ResponseWrapper<InvocationDetail>` |
-| 副作用 | 无 |
-
-路径参数：
-
-| 参数 | 类型 | 必填 | 说明 |
-|---|---|:--:|---|
-| `log_id` | string | 是 | 调用记录 ID |
-
-**说明：**
-
-- 返回完整的请求参数和响应内容
-- 对于 VL 调用，包含 base64 图片（可能很大）
-- 错误调用包含错误信息和堆栈
-- 记录不存在返回 404
-
-请求示例：
+无查询参数和请求体。
 
 ```bash
-curl "http://localhost:5019/invocations/inv_abc123"
+curl 'http://localhost:5019/invocations/0123456789abcdef0123456789abcdef' -H 'Authorization: Bearer <API_KEY>'
 ```
 
-响应示例：
+`data` 包含 10.1 全部摘要字段，并增加：
+
+| 输出 | 类型 | 说明 |
+|---|---|---|
+| `data.request_input` | object/null | 按调用种类保存的原始业务输入，结构见下文；请求级模型密钥替换为 `***` |
+| `data.parameters` | object/null | 本次调用参数（mode/stage/source/items 等，按调用种类变化） |
+| `data.stage_times` | object | 文件调用的六阶段时间；无数据为 `{}` |
+| `data.stage_times.<stage>.start/end` | datetime/null | 阶段起止时间；stage 为六阶段名 |
+| `data.stage_times.<stage>.duration_ms` | integer/null | 文件调用结束后的快照包含此键；在途实时覆盖的阶段对象只含 start/end |
+| `data.result` | object/null | 业务结果快照，可能含 extraction/analysis；尚未保存为 null |
+| `data.progress` | string | 仅 queued/running 且关联文件仍存在时附加，文件实时进度 |
+
+`request_input` 按调用种类区分：正式上传为 `{file:"xxx",query:[[键,值],...],form:[[键,值],...]}`，文件字节不写入日志；重试为 `{path:{file_id,stage},query:[[键,值],...]}`；独立分析为 `{body:原始JSON对象,raw_body:原始JSON字符串,query:[[键,值],...]}`。`parameters` 保存服务器解析后的参数；独立分析会包含请求模型的默认字段，和未补默认值的 `request_input.body` 不一定相同。
+
+下例为**详情新增字段节选**，实际响应还含 10.1 的摘要字段。
 
 ```json
-{
-  "code": 0,
-  "message": "success",
-  "data": {
-    "log_id": "inv_abc123",
-    "file_id": "file_xyz",
-    "model_type": "llm",
-    "model_name": "qwen-max",
-    "status": "success",
-    "request": {
-      "messages": [{"role": "user", "content": "..."}],
-      "temperature": 0.1
-    },
-    "response": {
-      "choices": [{"message": {"content": "..."}}]
-    },
-    "prompt_tokens": 1500,
-    "completion_tokens": 300,
-    "duration_ms": 2345,
-    "created_at": "2026-10-14T15:30:00"
-  }
-}
+{"code":200,"message":"success","data":{"log_id":"0123456789abcdef0123456789abcdef","task_id":"0123456789abcdef0123456789abcdef","kind":"independent_analysis","status":"complete","request_input":{"body":{"mode":"sync","items":[{"type_id":"default","biz_id":"order-1","field_values":{"income":"100"}}]},"raw_body":"{\"mode\":\"sync\",\"items\":[{\"type_id\":\"default\",\"biz_id\":\"order-1\",\"field_values\":{\"income\":\"100\"}}]}","query":[]},"parameters":{"mode":"sync","source":"values","persist":false,"callback_url":null,"callback_mode":"full","rule_versions":{},"model_config":null,"items":[{"type_id":"default","biz_id":"order-1","file_id":null,"field_values":{"income":"100"},"rule_ids":null,"params":{}}]},"stage_times":{},"result":{"analysis":{"total_items":1,"items":[{"item_index":0,"biz_id":"order-1","type_id":"default","total":0,"succeeded":0,"failed":0,"results":[],"unknown_rule_ids":[],"error":null}]}}}}
 ```
 
----
+上例假设 default 类型没有可执行规则，故 items 为 1 项而该项 total 为 0。
 
-### 10.3 `GET /invocations/{log_id}/result.json` 下载调用结果
+文件在途时阶段时间读 files 表，执行完成后读当次调用的稳定快照；后续文件删除或重试不应被当作覆盖原调用快照。独立分析含失败项/规则时日志可能为 `partial_failed`，需结合结果判断。
 
-以 JSON 文件形式下载调用记录（用于存档或分析）。
+### 10.3 `GET /invocations/{log_id}/result.json` 下载结果快照
 
-| 项 | 说明 |
-|---|---|
-| 方法 | `GET` |
-| 路径 | `/invocations/{log_id}/result.json` |
-| 请求体 | 无 |
-| 响应 | `application/json` 文件流 |
-| 副作用 | 无 |
-
-路径参数：
-
-| 参数 | 类型 | 必填 | 说明 |
-|---|---|:--:|---|
-| `log_id` | string | 是 | 调用记录 ID |
-
-**说明：**
-
-- 直接返回 JSON 文件，浏览器会触发下载
-- 文件名格式：`invocation_{log_id}.json`
-- 内容与 `GET /invocations/{log_id}` 相同
-- 记录不存在返回 404
-
-请求示例：
+路径参数 `log_id`（string，必填），无查询参数和请求体。返回 `application/json` 原始 JSON，**不包 ResponseWrapper**。`Content-Disposition` 文件名为 `invocation-{log_id}.json`。
 
 ```bash
-curl "http://localhost:5019/invocations/inv_abc123/result.json" -O
+curl 'http://localhost:5019/invocations/0123456789abcdef0123456789abcdef/result.json' \
+  -H 'Authorization: Bearer <API_KEY>' -o invocation-result.json
 ```
+
+| 输出字段 | 类型 | 说明 |
+|---|---|---|
+| `extraction` | object[] | 仅当存储 result 含此键时输出，文件字段结果快照 |
+| `analysis` | object[]/object | 仅当存储 result 含此键时输出，文件分析列表或独立分析批次结果 |
+
+```json
+{"extraction":[],"analysis":[]}
+```
+
+仅导出保存结果中的 `extraction/analysis` 两个键，不含调用摘要、原始输入、解析内容或阶段时间。没有日志返回 404；`result=null` 返回 409 `当前调用尚无可下载的结果`。
 
 ---
 
@@ -3799,7 +4879,7 @@ curl "http://localhost:5019/invocations/inv_abc123/result.json" -O
 请求示例：
 
 ```bash
-curl "http://localhost:5019/log/files"
+curl -H 'Authorization: Bearer <API_KEY>' "http://localhost:5019/log/files"
 ```
 
 响应示例：
@@ -3819,9 +4899,17 @@ curl "http://localhost:5019/log/files"
 
 注意事项：无日志文件时 `current=null`、`items=[]`。
 
+输出参数：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `data.current` | string/null | 最新文件名；无日志为 null |
+| `data.items` | object[] | 按修改时间倒序 |
+| `data.items[].name/size/modified_at` | string/integer/number | 文件名、字节数、修改时间 Unix 秒 |
+
 ### 11.2 `GET /log/recent` 查询最近日志
 
-读取指定日志文件末尾若干行，并可按日志等级过滤。
+先取文件末尾 lines 行再按等级精确过滤，不向前补足。等级去空白并转大写；不是大于等于该等级。
 
 | 项 | 说明 |
 |---|---|
@@ -3842,7 +4930,7 @@ curl "http://localhost:5019/log/files"
 请求示例：
 
 ```bash
-curl "http://localhost:5019/log/recent?lines=100&level=ERROR"
+curl -H 'Authorization: Bearer <API_KEY>' "http://localhost:5019/log/recent?lines=100&level=ERROR"
 ```
 
 响应示例：
@@ -3876,6 +4964,17 @@ curl "http://localhost:5019/log/recent?lines=100&level=ERROR"
 | `400` | 文件名不合法、日志等级不合法 |
 | `404` | 指定日志文件不存在 |
 
+输出参数（日志行也用于 stream）：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `data.file` | string/null | 实际文件名；无日志为 null |
+| `data.lines` | object[] | 过滤后的日志行；无日志或 lines=0 时为空 |
+| `data.lines[].file/level/line` | string | 文件名、等级、无换行的完整原始行 |
+| `data.lines[].timestamp` | string | 日志时间；无法解析旧格式时可能为空 |
+| `data.lines[].type_id/file_id/message` | string | 类型、文件、消息；缺失上下文为 - |
+| `data.lines[].offset` | integer/null | recent 和 stream 尾部回放为 null，stream 追加行是文件读取位置 |
+
 ### 11.3 `GET /log/stream` 实时日志流
 
 以 SSE 实时推送日志。连接建立后先回放末尾 `tail` 行，然后持续读取追加内容。未指定 `file` 时会跟随最新日志文件，日志轮转时自动切换。
@@ -3899,7 +4998,7 @@ curl "http://localhost:5019/log/recent?lines=100&level=ERROR"
 请求示例：
 
 ```bash
-curl -N "http://localhost:5019/log/stream?tail=50&level=INFO"
+curl -H 'Authorization: Bearer <API_KEY>' -N "http://localhost:5019/log/stream?tail=50&level=INFO"
 ```
 
 事件示例：
@@ -3912,7 +5011,7 @@ event: line
 data: {"file":"app_2026-08-07.log","level":"INFO","line":"...","timestamp":"...","type_id":"default","file_id":"-","message":"...","offset":1234}
 
 event: heartbeat
-data: {"file":"app_2026-08-07.log","ts":1786087200.123}
+data: {"file":"app_2026-08-07.log","ts":12345.123}
 ```
 
 事件类型：
@@ -3926,157 +5025,357 @@ data: {"file":"app_2026-08-07.log","ts":1786087200.123}
 
 ---
 
+
+SSE 输出参数：
+
+| 事件 | data 字段 | 类型 / 说明 |
+|---|---|---|
+| `ready` | `file,message` | string/null、string；无日志时 file=null，仍保持连接 |
+| `line` | `file,level,line,timestamp,type_id,file_id,message,offset` | 与 11.2 日志行相同 |
+| `rotated` | `file,message` | string，新文件名和提示；仅未指定 file 时跟随最新文件 |
+| `heartbeat` | `file,ts` | string/null、number；ts 为 time.monotonic() 单调秒数，不能转换成日期 |
+| `auth_required` | `message` | string，当前为“登录已过期”；Cookie、Key 或 IP 身份失效时发出并结束 |
+
+```text
+event: auth_required
+data: {"message":"登录已过期"}
+```
+
+约每 0.8 秒检查新增日志、约每 15 秒心跳。指定文件截短后从头读取；无业务 done 事件、同步/异步执行模式或断点重放保证。tail/lines 超出 0–2000 返回 422，非法等级/文件名 400，指定文件不存在 404。
+
 ## 12. 异步回调契约
 
-以下接口在 `async` 或 `sync` 模式传入 `callback_url` 时会回调：
+### 12.1 适用接口、投递与时序
 
-| 接口 | 说明 |
+| 接口 | callback_url 位置 | 生效模式 | 身份标识 |
+|---|---|---|---|
+| POST /file/parse | query | async、sync | file_id |
+| POST /file/{file_id}/retry/{stage}，含 extracting/analyzing 快捷入口 | query | async、sync | file_id |
+| POST /analysis/run | JSON body | 仅 async | task_id |
+
+stream 模式不发 HTTP 回调；文件模式的 sync 也会等待已配置的回调发送后继续，因此回调不限于异步任务。callback_mode 在文件接口是 query，在独立分析是 JSON body，枚举 full（默认）/simple。
+
+| 项 | 当前实现 |
 |---|---|
-| `POST /file/parse` | 管线处理回调 |
-| `POST /file/{file_id}/retry/{stage}` | 重试管线回调 |
-| `POST /file/{file_id}/retry/extracting` | 字段提取重试回调 |
-| `POST /file/{file_id}/retry/analyzing` | 逻辑分析重试回调 |
-| `POST /analysis/run` 且 `mode=async` | 独立逻辑分析任务回调 |
+| 请求 | 后端向 callback_url 逐次发 HTTP POST，Content-Type 为 application/json |
+| 超时 | 每次读取当前配置快照 callback.timeout，模型默认 2.5 秒；这是 httpx 客户端超时设置 |
+| 网络异常 | 捕获并记 warning，不改变主任务结果 |
+| 接收端 4xx/5xx | 当前不调用 raise_for_status，只记录响应状态码，不重试 |
+| 可靠性 | 无持久投递队列、补发、签名、重试或必达承诺；接收端应以文件/任务查询接口补齐结果 |
+| 等待方式 | 每次 POST 被 await；接收端慢会累积任务耗时，异常被吞并不代表零延迟 |
+| full | 推送入口、逐项、阶段/任务汇总及终态 |
+| simple | 跳过 field_done/rule_done，保留所有入口、阶段/任务汇总与失败终态 |
 
-回调通用规则：
+仅在管线实际开始后才发 parsing 等入口；等待全局并发槽期间可能只有数据库 queued 状态而没有回调。进程停止、请求取消或后台调度前失败不保证产生 stage_failed。普通执行异常由管线记录 *_failed 再尝试发送 stage_failed。
 
-| 项 | 说明 |
-|---|---|
-| 方法 | 后端向 `callback_url` 发起 `POST` |
-| 超时 | 默认 2.5 秒，由 `callback.timeout` 配置（可在设置页热改） |
-| 失败处理 | 只记录 warning，不影响主流程 |
-| `stream` 模式 | 忽略 `callback_url`，改用 SSE |
-| `callback_mode` | 回调粒度：`full`（默认）保留 `field_done`/`rule_done`；`simple` 跳过逐条事件，抽取/分析阶段只发一次 `stage_done`（`results` 仍完整）。独立分析 `simple` 时只推任务开始 + `task_done` |
+### 12.2 文件管线回调信封
 
-`callback_mode` 接入位置：`POST /file/parse`、`POST /file/{file_id}/retry/{stage}`（含两个快捷重试）的 query 参数；`POST /analysis/run` 的请求体字段。不影响阶段入口、`stage_failed`/`task_failed`、`complete`，以及 `parsing`/`tableing`/`chunking`/`embedding` 的 `stage_done`。
+| 字段 | 类型 | 是否出现 | 说明 |
+|---|---|---|---|
+| file_id | string | 恒有 | 文件 ID |
+| status | string | 恒有 | 六阶段名、complete 或当前阶段的 *_failed |
+| event | string | 事件型才有 | field_done、rule_done、stage_done、stage_failed；入口与 complete 省略 |
+| data | object | event 非空且实际传入数据时 | 不统一补 null；embedding 的 stage_done 没有此键 |
 
-管线阶段入口回调：
-
-```json
-{"file_id": "3f2a...", "status": "extracting"}
-```
-
-字段完成回调（`callback_mode=simple` 时跳过）：
+入口与成功终态示例：
 
 ```json
-{
-  "file_id": "3f2a...",
-  "status": "extracting",
-  "event": "field_done",
-  "data": {
-    "field_id": "company_name",
-    "field_name": "公司名称",
-    "value": "示例科技有限公司",
-    "reason": "正文第 1 页写明。",
-    "pages": [1],
-    "source_pages": [1],
-    "source_refs": {},
-    "success": true,
-    "index": 1,
-    "total": 8
-  }
-}
+{"file_id":"3f2a7d4b0c2e45a98e0d6a5c1b8f9340","status":"extracting"}
 ```
-
-规则完成回调（`callback_mode=simple` 时跳过）：
 
 ```json
-{
-  "file_id": "3f2a...",
-  "status": "analyzing",
-  "event": "rule_done",
-  "data": {
-    "rule_id": "profit_positive",
-    "rule_name": "是否盈利",
-    "rule_type": "judge",
-    "result": "true",
-    "reason": "净利润大于 0。",
-    "input_values": {"net_profit": "5000000"},
-    "source_refs": null,
-    "success": true,
-    "index": 1,
-    "total": 3
-  }
-}
+{"file_id":"3f2a7d4b0c2e45a98e0d6a5c1b8f9340","status":"complete"}
 ```
 
-阶段完成回调：
+field_done.data 字段表（simple 跳过此事件，stage_done.results 中仍有同形项）：
 
-| 阶段 | `event` | `data` 说明 |
+| 字段 | 类型 | 说明 |
 |---|---|---|
-| `parsing` | `stage_done` | `{content,middle_json,page_mapping}` |
-| `tableing` | `stage_done` | `{total,tables:[...]}` |
-| `chunking` | `stage_done` | `{total,chunks:[...]}` |
-| `embedding` | `stage_done` | 通常不携带 `data`，只表示完成 |
-| `extracting` | `stage_done` | `{total,succeeded,failed,results:[field_done.data...]}` |
-| `analyzing` | `stage_done` | `{total,succeeded,failed,results:[rule_done.data...]}` |
-
-阶段失败回调：
+| field_id | string | 字段 ID |
+| version | integer | 本次所选字段配置版本 |
+| field_name | string | 本次配置中的字段名 |
+| value | string | 抽取值；此处名为 value，查询接口名为 extracted_value |
+| reason | string | 抽取理由或失败原因 |
+| pages | integer[] | 模型自报页码；无则 [] |
+| source_pages | integer[] | 可用页码；模型页优先、程序页兜底，恒存在可为 [] |
+| source_refs | object/null | 该字段的溯源结构，见附录 |
+| success | boolean | 此项是否成功；false 不一定使整个文件失败 |
+| index | integer | 字段配置序号，从 1 开始；先普通字段组、后进阶字段组 |
+| total | integer | 本文件启用字段总数 |
 
 ```json
-{
-  "file_id": "3f2a...",
-  "status": "extracting_failed",
-  "event": "stage_failed",
-  "data": {"stage": "extracting", "error": "TimeoutError: ..."}
-}
+{"file_id":"3f2a7d4b0c2e45a98e0d6a5c1b8f9340","status":"extracting","event":"field_done","data":{"field_id":"company_name","version":2,"field_name":"公司名称","value":"示例公司","reason":"正文第一页列示","pages":[1],"source_pages":[1],"source_refs":null,"success":true,"index":1,"total":2}}
 ```
 
-独立逻辑分析 `POST /analysis/run` 的 async 回调：
+rule_done.data 字段表：
 
-| 事件 | 说明 |
-|---|---|
-| 无 `event`，`status=analyzing` | 任务开始 |
-| `rule_done` | 单条规则完成，数据包含 `item_index` / `biz_id`；`callback_mode=simple` 时跳过 |
-| `task_done` | 全部 item 完成，`data` 等同 sync 响应体 |
-| `task_failed` | 任务级失败 |
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| rule_id | string | 规则 ID |
+| version | integer | 本次所选规则配置版本 |
+| rule_name | string | 规则名 |
+| rule_type | string | judge/calc/custom |
+| result | string | 规则结果；此处名为 result，文件查询中名为 result_value |
+| reason | string | 判断/计算/生成理由或失败原因 |
+| input_values | object<string,string> | 规则实际使用的依赖字段值 |
+| source_refs | object/null | 依赖字段及网络搜索等溯源 |
+| success | boolean | 单项成功标志 |
+| index | integer | 按 priority、rule_id 排序的规则序号，从 1 开始 |
+| total | integer | 本文件启用规则总数 |
+
+```json
+{"file_id":"3f2a7d4b0c2e45a98e0d6a5c1b8f9340","status":"analyzing","event":"rule_done","data":{"rule_id":"profit_positive","version":1,"rule_name":"是否盈利","rule_type":"judge","result":"true","reason":"净利润大于零","input_values":{"net_profit":"5000000"},"source_refs":null,"success":true,"index":1,"total":1}}
+```
+
+字段组内并发，field_done 按完成顺序推送，因此 index 不保证单调；stage_done.results 按配置序排列。文件规则并发计算后按配置序逐项保存与推送，rule_done 的 index 顺序固定。每个正常字段结果在保存 commit 后推送；规则有落库失败降级路径，success=false 的失败项不应被理解为已经可靠保存了所有业务内容。
+
+### 12.3 stage_done 完整负载
+
+| status | data 字段 | 类型与说明 | 提交时序 |
+|---|---|---|---|
+| parsing | content | string，完整 Markdown 全文；不是 GET /file/{id}/content 的按页数组 | 解析结果保存 commit 后 |
+| parsing | middle_json | string，MinerU 原始布局 JSON 的字符串形式，可为空 | 同上 |
+| parsing | page_mapping | object[]，全文位置到 PDF 页码/bbox 映射；无映射 [] | 同上 |
+| tableing | total、tables | integer、object[]，本次全部表格 | 表格及本阶段结束时间提交后 |
+| chunking | total、chunks | integer、object[]，本次全部分块 | 分块及本阶段结束时间提交后 |
+| embedding | 无 data 键 | 只表示完成；类型关闭 embedding 时也发送相同信号 | 本阶段结束时间提交后 |
+| extracting | total、succeeded、failed、results | integer、integer、integer、field_done.data[] | 字段结果保存后；此回调早于管线写 end_extracting_time |
+| analyzing | total、succeeded、failed、results | integer、integer、integer、rule_done.data[] | 结果提交并将 progress 置 complete 后；早于管线写 end_analyzing_time |
+
+parsing.page_mapping[] 结构：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| start_pos | integer | Markdown 字符起点，从 0 开始 |
+| end_pos | integer | 探针终点，不含；不是整页结尾 |
+| page_num | integer | PDF 页码，从 1 开始 |
+| bbox | number[4]，可省略 | [x0,y0,x1,y1] 原始页坐标；人工分界锚可能无框 |
+| page_size | number[2]，可省略 | [width,height]，用于线性缩放 |
+
+tableing.tables[] 比 GET /file/{id}/tables 额外带位置字段：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| file_id | string | 文件 ID |
+| table_index | integer | 表格序号，从 1 开始 |
+| total_table | integer | 表格总数 |
+| table_name | string | 表名 |
+| table_content | string | HTML 表格 |
+| start_pos | integer | 表格在原 Markdown 中的字符起点 |
+| end_pos | integer | 字符终点，不含该位置 |
+| page_num | string | 页码字符串，可为空/跨页范围 |
+
+chunking.chunks[] 比 GET /file/{id}/chunks 额外带位置字段：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| file_id | string | 文件 ID |
+| chunk_id | string | 分块 ID |
+| chunk_index | integer | 分块序号，从 0 开始 |
+| total_chunks | integer | 总分块数 |
+| chunk_content | string | 分块正文，表格可能前缀表名 |
+| start_pos | integer | 原 Markdown 字符起点，不包含程序添加的表名前缀 |
+| end_pos | integer | 原 Markdown 字符终点，不含该位置 |
+| page_num | string | 页码字符串，可为空/跨页范围 |
+
+汇总和无数据事件示例：
+
+```json
+{"file_id":"3f2a7d4b0c2e45a98e0d6a5c1b8f9340","status":"extracting","event":"stage_done","data":{"total":1,"succeeded":1,"failed":0,"results":[{"field_id":"company_name","version":1,"field_name":"公司名称","value":"示例公司","reason":"第一页列示","pages":[1],"source_pages":[1],"source_refs":null,"success":true,"index":1,"total":1}]}}
+```
+
+```json
+{"file_id":"3f2a7d4b0c2e45a98e0d6a5c1b8f9340","status":"embedding","event":"stage_done"}
+```
+
+stage_failed.data 只有 stage、error 两个 string 字段。失败后不继续后续阶段，也不发成功终态 complete；若服务已发 stage_done，随后管线提交阶段结束时间等操作又失败，可能先收到 stage_done 再收到 stage_failed，应以终态查询为准：
+
+```json
+{"file_id":"3f2a7d4b0c2e45a98e0d6a5c1b8f9340","status":"extracting_failed","event":"stage_failed","data":{"stage":"extracting","error":"TimeoutError: 处理超时"}}
+```
+
+完整顺序是每阶段入口 → 对应 stage_done，extracting/analyzing 中间 full 才有逐项事件，最后 complete。simple 的 results 仍完整；没有字段或规则时汇总 total/succeeded/failed 均为 0，results=[]。
+
+### 12.4 独立分析任务回调
+
+独立分析仅 mode=async 且给出 callback_url 时 POST；sync 不发回调。身份为 task_id，而不是文件管线的 file_id。外层为 {task_id,status,event?,data?}。
+
+| event | status | data |
+|---|---|---|
+| 省略 | analyzing | 省略，表示后台任务开始 |
+| rule_done | analyzing | 规则结果、index/total，加 item_index/biz_id；simple 跳过 |
+| task_done | complete | 等同 sync 的业务 data，即 {total_items,items}，不再套 code/message/data |
+| task_failed | analysis_failed | {error:string}，任务级执行异常 |
+
+rule_done.data 在上方规则表基础上额外有 item_index（integer，从 0 开始，原请求 items 下标）和 biz_id（string，调用方标识）。同一 item 的 index 从 1 开始；items/规则均可并发，逐项回调可以交错，聚合 items 按请求序、results 按配置序排列。未知规则 ID 记入 items[].unknown_rule_ids；单项校验失败写 items[].error；单规则执行失败写 results[].success=false。上述情况仍可走 task_done，不能只看任务终态判断所有业务项成功；只有任务级异常才走 task_failed。
+
+```json
+{"task_id":"f1c84dc5a2be4c1faf76041691b108ff","status":"analyzing","event":"rule_done","data":{"item_index":0,"biz_id":"ORDER-001","rule_id":"profit_positive","version":1,"rule_name":"是否盈利","rule_type":"judge","result":"true","reason":"净利润大于零","input_values":{"net_profit":"5000000"},"source_refs":null,"success":true,"index":1,"total":1}}
+```
+
+```json
+{"task_id":"f1c84dc5a2be4c1faf76041691b108ff","status":"complete","event":"task_done","data":{"total_items":1,"items":[{"item_index":0,"biz_id":"ORDER-001","type_id":"default","total":0,"succeeded":0,"failed":0,"results":[],"unknown_rule_ids":[],"error":null}]}}
+```
+
+上例 task_done 单独展示“该 item 无匹配规则”的情况，不是前一个 rule_done 的后续。回调缺失时用 GET /analysis/tasks/{task_id} 轮询；任务存储的保留期限、字段与清理边界见该接口。source=file 与 persist=true 可写文件分析结果，但仍用 task_id 回调，且不修改文件管线 progress。
 
 ---
 
 ## 13. SSE 流式事件契约
 
-SSE 响应统一为：
+### 13.1 传输格式与流分类
+
+命名 SSE 的一条消息以空行结束，data 是单行 JSON，不能按网络 TCP 分包直接调用 JSON.parse：
 
 ```text
-event: <事件名>
-data: <JSON 字符串>
+event: complete
+data: {"file_id":"3f2a7d4b0c2e45a98e0d6a5c1b8f9340","stage":"complete","message":"文件处理完成"}
 
 ```
 
-流式接口：
-
-| 接口 | 触发方式 | 说明 |
+| 接口 | 触发方式 | 事件协议 |
 |---|---|---|
-| `POST /file/parse?mode=stream` | multipart 上传 | 新文件处理管线流 |
-| `POST /file/{file_id}/retry/{stage}?mode=stream` | 可选 JSON 请求体 `{"model_config": {...}}` | 重试管线流 |
-| `POST /file/{file_id}/retry/extracting?mode=stream` | 可选 JSON 请求体 `{"model_config": {...}}` | 字段提取重试流 |
-| `POST /file/{file_id}/retry/analyzing?mode=stream` | 可选 JSON 请求体 `{"model_config": {...}}` | 逻辑分析重试流 |
-| `POST /extraction/test/stream` | JSON | 字段提取调试流 |
-| `POST /analysis/test/stream` | JSON | 逻辑分析调试流 |
-| `POST /analysis/run` 且 `mode=stream` | JSON | 独立分析执行流 |
-| `GET /log/stream` | query | 日志流 |
+| POST /file/parse | multipart，query mode=stream | 本章 13.2 文件管线事件 |
+| POST /file/{file_id}/retry/{stage}，含 extracting/analyzing | 可选 JSON，query mode=stream | 本章 13.2，先 resume 后选定阶段及下游 |
+| POST /extraction/test/stream | JSON | 调试事件，详见 4.7 |
+| POST /analysis/test/stream | JSON | 调试事件，详见 5.7 |
+| POST /analysis/run | JSON mode=stream | 本章 13.3 的 task_id 信封 |
+| GET /log/stream | query | 日志事件，详见第 11 章 |
+| POST /agent/stream | JSON | data 中 type 字段表示消息类型，不采用上述命名 event 作为分类；见智能配置助手接口 |
 
-管线流典型序列：
+使用 curl -N 关闭客户端缓冲。POST 流需要 fetch/支持 POST 的 SSE 客户端；浏览器原生 EventSource 只能 GET。文件与调试流设置 Cache-Control:no-cache、Connection:keep-alive、X-Accel-Buffering:no。建立响应前的鉴权/校验失败仍是 HTTP JSON 错误；HTTP 200 建流后须读 error/task_failed 等事件判断失败。
+
+没有通用的 SSE id、Last-Event-ID 补发或自动恢复约定；断线后查询文件/任务接口判断已落库状态，不能把关闭连接当成 complete。文件/独立分析流不是无限心跳流，长阶段可能暂时无事件，排队等待也可能无事件。
+
+### 13.2 文件管线事件与字段
+
+适用于上传流与所有阶段重试流。每个事件 data 都有 file_id（string）、stage（string，与事件名一致）、message（string，人类可读文本）；下表只列其余字段。完整流程按表序执行，embedding_skipped 与正常 embedding/Milvus 子步骤二选一；重试从 resume 跳到所选阶段。
+
+| event | 额外字段 | 语义 |
+|---|---|---|
+| resume | completed_stages:string[]、resume_stage:string | 只在重试流出现；列出起点之前的阶段，不代表重新校验过其产物完整性 |
+| parsing_start | 无 | 开始 MinerU 解析 |
+| parsing | content_length:integer | MinerU 返回并完成映射构建；长度为 Markdown 字符数 |
+| content_saved | 无 | 解析内容已保存 |
+| md_content | content:string | 完整 Markdown 文本；不携带 middle_json/page_mapping |
+| tableing_start | 无 | 表名识别开始 |
+| tableing | table_count:integer | 表格保存与本阶段时间提交后 |
+| chunking_start | 无 | 分块开始 |
+| chunking | chunk_count:integer | 分块计算完成，尚未执行 save_chunks |
+| chunks_saving | 无 | 开始保存分块 |
+| chunks_saved | 无 | save_chunks 已完成；管线随后更新 end_chunking_time |
+| embedding_start | 无 | 进入向量化阶段 |
+| embedding_skipped | 无 | 类型配置 enable_embedding=0；仍继续 extracting |
+| embedding | embedding_count:integer | 向量计算完成，尚未提交 Milvus |
+| milvus_submitting | 无 | 开始向量写入 |
+| milvus_submitted | 无 | 向量写入结束；管线随后更新结束时间 |
+| tasks_loading | 无 | 准备抽取/分析任务 |
+| tasks_loaded | 无 | 进入抽取阶段；事件不含任务配置数组 |
+| extraction_start | 无 | 字段提取开始 |
+| field_extracted | 见下表 | 单字段完成，按字段完成顺序推送 |
+| extraction | 无 | 字段服务返回；管线随后更新 end_extracting_time |
+| analysis_start | 无 | 逻辑分析开始 |
+| rule_analyzed | 见下表 | 单规则完成，按 priority、rule_id 配置序推送 |
+| analysis | 无 | 规则服务返回；管线随后更新 complete/结束时间 |
+| complete | 无 | 成功走到管线末尾，完成状态已提交 |
+| error | 无 | message 为格式化异常；文件按当前阶段写为 *_failed，之后结束流 |
+
+真实规则事件名是 rule_analyzed，当前源码不发送 rule_evaluated；也没有名为 extracting/analyzing 的管线 SSE 事件。不要把 progress 数据库状态直接当作 event 名。
+
+field_extracted 的附加字段：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| field_id | string | 字段 ID |
+| field_name | string | 字段名称 |
+| extracted_value | string | 抽取值；回调里对应 value |
+| reason | string | 理由或失败原因 |
+| success | boolean | 单字段执行成功标志 |
+| current | integer | 配置序号，从 1 开始；并发完成时不保证递增 |
+| total | integer | 启用字段数 |
+
+rule_analyzed 的附加字段：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| rule_id | string | 规则 ID |
+| rule_name | string | 规则名称 |
+| rule_type | string | judge/calc/custom |
+| result_value | string | 规则结果；回调里对应 result |
+| input_values | object<string,string> | 实际依赖字段值 |
+| reason | string | 理由或失败原因 |
+| success | boolean | 单规则执行成功标志 |
+| current | integer | 按配置序的序号，从 1 开始 |
+| total | integer | 启用规则数 |
+
+当前管线包装层不转发字段服务中的 version/pages/source_pages/source_refs，也不转发规则 version/source_refs；如需这些字段，在事件完成后查询 GET /file/{file_id}/extraction、/analysis，版本映射查询 /detail。不能把底层服务结果的所有键都写成管线 SSE 契约。
+
+典型顺序（其中 *N、*M 为可出现零次或多次）：
 
 ```text
-parsing -> tableing -> chunking -> embedding -> extracting -> field_extracted*N -> analyzing -> rule_evaluated*N -> complete
+parsing_start → parsing → content_saved → md_content
+tableing_start → tableing
+chunking_start → chunking → chunks_saving → chunks_saved
+embedding_start → embedding → milvus_submitting → milvus_submitted
+  或 embedding_start → embedding_skipped
+tasks_loading → tasks_loaded → extraction_start → field_extracted*N → extraction
+analysis_start → rule_analyzed*M → analysis → complete
 ```
 
-管线流字段完成事件与回调词汇不同：
+请求与字段/规则事件示例：
 
-| 语义 | 回调 | SSE |
+```bash
+curl -N -X POST "http://localhost:5019/file/parse?mode=stream&type_id=default" -H "Authorization: Bearer <API_KEY>" -F "file=@report.pdf"
+```
+
+```text
+event: field_extracted
+data: {"file_id":"3f2a7d4b0c2e45a98e0d6a5c1b8f9340","stage":"field_extracted","message":"字段提取完成: 净利润","field_id":"net_profit","field_name":"净利润","extracted_value":"5000000","reason":"利润表列示","success":true,"current":1,"total":1}
+
+event: rule_analyzed
+data: {"file_id":"3f2a7d4b0c2e45a98e0d6a5c1b8f9340","stage":"rule_analyzed","message":"规则分析完成: 是否盈利","rule_id":"profit_positive","rule_name":"是否盈利","rule_type":"judge","result_value":"true","input_values":{"net_profit":"5000000"},"reason":"净利润大于零","success":true,"current":1,"total":1}
+
+```
+
+失败示例：
+
+```text
+event: error
+data: {"file_id":"3f2a7d4b0c2e45a98e0d6a5c1b8f9340","stage":"error","message":"ValueError: 缺少分块数据，无法从 embedding 阶段开始"}
+
+```
+
+单项 success=false 仍可能继续并最终 complete；这是文件级管线完成与单项成功两个不同层次。
+
+### 13.3 独立分析流
+
+与独立分析回调共用 {task_id,status,event?,data?}，外层 SSE event 再重复一次事件名。start 的 analyzing 不含内层 event/data；其余在内层也有 event。
+
+| SSE event | status | data 结构 |
 |---|---|---|
-| 字段完成事件名 | `field_done` | `field_extracted` |
-| 规则完成事件名 | `rule_done` | `rule_evaluated` |
-| 字段值 | `value` | `extracted_value` |
-| 规则结果 | `result` | `result_value` |
-| 序号 | `index` | `current` |
+| analyzing | analyzing | 无内层 data，表示任务开始 |
+| rule_done | analyzing | 与第 12.4 节 rule_done 相同，含版本、index/total、item_index/biz_id |
+| task_done | complete | {total_items,items}；业务结果结构同 sync 的 data |
+| task_failed | analysis_failed | {error:string}；此后终止流 |
 
-字段提取调试流常见事件：`resolved_refs`、`search_result`、`prompt`、`llm_response`、`result`、`done`、`error`。VL 字段可能额外出现 `pdf_loaded`、`progressive_batch`、`locate_locate`、`locate_extract`。
+```text
+event: analyzing
+data: {"task_id":"f1c84dc5a2be4c1faf76041691b108ff","status":"analyzing"}
 
-逻辑分析调试流常见事件：`input_values`、`resolved_expression`、`web_search`、`prompt`、`llm_response`、`result`、`done`、`error`。`calc` 类型通常没有 `prompt` / `llm_response`。
+event: task_done
+data: {"task_id":"f1c84dc5a2be4c1faf76041691b108ff","status":"complete","event":"task_done","data":{"total_items":1,"items":[{"item_index":0,"biz_id":"ORDER-001","type_id":"default","total":0,"succeeded":0,"failed":0,"results":[],"unknown_rule_ids":[],"error":null}]}}
 
-独立分析流常见事件：`analyzing`、`rule_done`、`task_done`、`task_failed`。
+```
+
+callback_mode=simple 对 stream 不生效：独立分析流仍会发送 rule_done。此流生成的 task_id 用于该流及调用日志关联；任务轮询接口主要服务 async 模式，不保证能查询 sync/stream 的任务 ID，详见 5.8。
+
+### 13.4 调试、日志与助手流
+
+字段调试依配置分支可能产生：resolved_refs、search_results（复数）、match_llm、hybrid_start/hybrid_item_start/hybrid_item_progress/hybrid_item_done/hybrid_done、prompt、llm_reasoning_delta、llm_delta、llm_response、result、retry、done、error；VL 分支另有 pdf_loaded、progressive_batch、locate_locate/locate_extract 等定位进度。普通检索/LLM、混合通道、VL 的事件负载不同，不能要求每次都产生同样序列。字段调试包装器在每个 data 中增加 version。详细字段表及分支示例见 4.7。
+
+分析调试可能产生：extraction_started/extraction_field/extraction_done（临时重抽依赖）、input_values、resolved_expression、web_search、prompt、llm_reasoning_delta、llm_delta、llm_response、result、done、error；每个 data 中同样补规则 version。calc 无 LLM 增量，详细负载见 5.7。
+
+日志流使用 ready、line、rotated、heartbeat、auth_required。会话失效、Key 撤销/过期或 IP 白名单撤销可发送 auth_required 后结束；日志流无文件管线 complete。助手流按每行 data 中的 type 分派，格式与命名 SSE 不同；其输入、工具动作与终态见助手接口章节。
 
 ---
 
@@ -4084,125 +5383,98 @@ parsing -> tableing -> chunking -> embedding -> extracting -> field_extracted*N 
 
 ### 14.1 枚举
 
-| 枚举 | 取值 | 使用位置 |
+| 枚举 / 配置键 | 取值 | 使用位置 |
 |---|---|---|
-| `SourceType` | `table` / `text` / `vl` | `extraction_field.source_type` |
-| `TableMatchType` | `exact` / `fuzzy` / `contains` / `llm` | 表格字段匹配方式 |
-| `SearchType` | `context` / `section` / `rule` / `chunk_db` / `vector_db` / `page` | 文本字段检索方式 |
-| `VLMethod` | `vl_model` / `vl_progressive` / `vl_locate` | VL 字段视觉抽取方式 |
-| `RuleType` | `judge` / `calc` / `custom` | 分析规则类型 |
-| `AnalysisRunMode` | `sync` / `async` / `stream` | `POST /analysis/run` |
-| `AnalysisRunSource` | `values` / `file` | `POST /analysis/run` |
-| `CallbackMode` | `full` / `simple` | `callback_url` 相关接口；`simple` 跳过 `field_done`/`rule_done` |
+| `SourceType` | `table` / `text` / `vl` | 字段 source_type |
+| `TableMatchType` | `exact` / `fuzzy` / `contains` / `llm` | 表格匹配；章节匹配复用这些字符串 |
+| `SearchType` | `context` / `section` / `rule` / `chunk_db` / `bm25` / `vector_db` / `page` / `hybrid` | 字段 search_type |
+| `VLMethod` | `vl_model` / `vl_progressive` / `vl_locate` | VL 方法 |
+| `RuleType` | `judge` / `calc` / `custom` | 分析规则 |
+| `AnalysisRunMode` | `sync` / `async` / `stream` | 独立分析运行方式；文件接口支持相同三种字符串 |
+| `AnalysisRunSource` | `values` / `file` | 独立分析数据来源 |
+| `CallbackMode` | `full` / `simple` | simple 跳过 field_done / rule_done，保留阶段 / 任务终态 |
+| `hybrid.strategy` | `union` / `fallback` | 顺序执行各检索通道并合并证据 / 采用首个命中通道 |
+| `hybrid.items[].status` | `pending` / `running` / `matched` / `empty` / `error` / `skipped` | 混合检索调试通道状态 |
 
-### 11.2 `source_refs` 结构要点
+### 14.2 `source_refs` 结构要点
 
-`source_refs` 是提取结果和分析结果的溯源结构。text/table 字段通常按检索 label 分组，并带 `_texts` 汇总实际注入提示词的文本；VL 字段通常只有 `_vl` 元数据。
-
-text 示例：
-
-```json
-{
-  "公司名称": [
-    {
-      "type": "context",
-      "start_pos": 120,
-      "end_pos": 260,
-      "page_num": "1",
-      "text": "公司名称：示例科技有限公司",
-      "bboxes": [{"page_num": 1, "bbox": [88, 72, 507, 96], "page_size": [595, 842]}]
-    }
-  ],
-  "_texts": {"公司名称": "公司名称：示例科技有限公司"}
-}
-```
-
-table 示例：
+来源布局可以并存：普通 text 是 label → ref[]；table 用 `_tables`；VL 用 `_vl`；hybrid 可同时含文本 label、`_tables` 和 `_hybrid`。不要因发现 `_tables` 就提前停止遍历其它文本引用。
 
 ```json
-{
-  "_tables": [
-    {
-      "type": "table",
-      "table_index": 0,
-      "table_name": "资产负债表",
-      "start_pos": 5120,
-      "end_pos": 6890,
-      "page_num": "12",
-      "text": "表格名称: 资产负债表\n<table>...</table>"
-    }
-  ],
-  "_texts": {"资产负债表": "表格名称: 资产负债表\n<table>...</table>"}
-}
+{"公司名称":[{"type":"context","start_pos":120,"end_pos":260,"page_num":"1","text":"公司名称：示例科技有限公司","bboxes":[{"page_num":1,"bbox":[88,72,507,96],"page_size":[595,842]}]}],"_texts":{"公司名称":"【第1页】公司名称：示例科技有限公司"}}
 ```
-
-VL 示例：
 
 ```json
-{"_vl": {"method": "vl_locate", "total_pages": 48, "key_pages": [12, 13], "vl_total_tokens": 8421}}
+{"_tables":[{"type":"table","table_index":1,"table_name":"资产负债表","start_pos":5120,"end_pos":6890,"page_num":"12","text":"表格名称: 资产负债表\n<table>...</table>"}],"_texts":{"资产负债表":"【第12页】表格名称: 资产负债表\n<table>...</table>"}}
 ```
 
-### 11.3 `pages` 与 `source_pages`
+```json
+{"_vl":{"method":"vl_locate","total_pages":48,"target_pages":[12,13,14,15],"pages_capped":false,"key_pages":[12,13],"vl_total_tokens":8421}}
+```
 
-| 字段 | 来源 | 是否落库 | 说明 |
-|---|---|:--:|---|
-| `pages` | 模型自报页码，落库为 `extraction_result.model_pages` | 是 | text/table 的 LLM 可返回；VL、`use_llm=0`、模型未返回时为 `[]` |
-| `source_pages` | 输出时根据 `pages` 和 `source_refs` 派生 | 否 | 优先 `pages`，无则从程序命中页兜底；恒为 int 数组，范围会展开 |
+| 键 | 类型 | 说明 |
+|---|---|---|
+| `label` | ref[] | 检索命中；page label 固定 page_content；union 的文本 ref label 可带通道 id 前缀 |
+| `_tables` | ref[] | 表格命中，虽然有下划线前缀仍属于真实引用 |
+| `_texts` | object | 真正注入占位符的各路文本；可能受字符 / Token 预算裁剪 |
+| `_vl` | object | 视觉来源，真实已查看页用 key_pages；target_pages 是候选扫描范围 |
+| `_hybrid` | object | strategy/items/可选 selected_item，含每路命中与采用情况 |
+| `_resolved_refs`、`_page_link`、`_hybrid_page_links`、`_empty_refs` | object/array 等 | 进阶字段解析与页码联动溯源；不要当作 ref 数组 |
+| `_params` | object | 实参渲染溯源 |
+| `_web_search` | object | 分析规则外部网页来源，不是 PDF 页码 |
+
+分析 source_refs 通常再包一层 `field_id → 字段source_refs`，联网时另有 `_web_search`。来源与页码的完整结构见附录溯源手册。
+
+### 14.3 `pages` 与 `source_pages`
+
+| 字段 | 类型 | 来源 | 是否落库 |
+|---|---|---|:--:|
+| `pages` | integer[] | 模型自报参考页；text/table 的 LLM 可返回；VL、use_llm=0、未返回时 [] | 是，列名 model_pages |
+| `source_pages` | integer[] | 有有效 pages 优先采用，否则遍历真实 ref；均无页码时 [] | 否，输出时派生 |
+
+二者是从 1 开始的已展开整数数组。模型自报的单区间最多完整展开 50 页，超限只取起始页；旧 ref.page_num 范围字符串最多取前 5 页，真实逐页 bboxes / page_nums 不受该限制。普通 text/table 的单字段调试 SSE result 只含 pages，VL 调试 result 可能不含二者，不能把结果查询接口的完整结构直接套到所有调试事件。
 
 ### 14.4 占位符规则
 
 | 占位符 | 使用位置 | 说明 |
 |---|---|---|
-| `<search_result>标签</search_result>` | 字段抽取 prompt | text/table 字段必须包含，系统用检索文本替换 |
-| `<field_result>field_id</field_result>` | 分析规则、进阶字段配置 | 用字段提取值替换 |
-| `<web_search_result/>` | 启用 `web_search` 的 judge/custom 规则 | 用联网搜索结果文本替换 |
-| `{table_list}` | table LLM 匹配模板 | 自定义表格匹配模板必须包含 |
-| `{section_list}` | section LLM 匹配模板 | 自定义章节匹配模板必须包含 |
+| `<search_result>标签</search_result>` | text/table 最终提取 prompt | use_llm!=0 时必需；label 必须与对应检索结果匹配 |
+| `<search_result>page_content</search_result>` | 文本 page 检索 | 固定 label；文本 page_range 仅支持单页或连续区间 |
+| `<search_result>混合检索结果</search_result>` | hybrid 提取 prompt | 固定 label，已保存字段会校验 |
+| `<field_result>field_id</field_result>` | 分析表达式、进阶字段配置 | 用普通字段抽取值替换 |
+| `<param>param_key</param>` | 字段 / 规则配置中的字符串 | 文档类型实参替换，先于字段引用解析 |
+| `<web_search_result/>` | 启用 web_search 的 judge/custom | 注入联网结果 |
+| `{table_list}` / `{section_list}` | 自定义 LLM 匹配模板 | 分别为表格 / 章节候选列表，非空自定义模板必须含对应占位符 |
+
 ---
 
 ## 15. 附录
 
-本节收录的是接口正文之外、但仍需要一站式保留的补充材料：配置手册、字段提取规则、`source_refs`、库表结构、枚举状态机、MinerU 集成和优化 backlog。这里不再重复第 3-8 节已经完整展开的接口参考。
+本节补充规则配法、全局配置、提取检索配置、溯源、数据库结构、枚举和 MinerU 集成。接口调用请结合第 3–11、16–17 章；异步回调与流式事件见第 12–13 章。
 
-### 12.1 附录说明
+### 15.1 附录导航
 
-| 附录项 | 本文位置 | 说明 |
-|---|---|---|
-| 逻辑分析配置手册 | 第 12.2 节 | 规则配法与排查 |
-| `config.yaml` 配置手册 | 第 12.3 节 | 全局配置 |
-| 字段提取配置手册 | 第 12.4 节 | table / text / vl 配法 |
-| `source_refs` 溯源结构与页码定位 | 第 12.5 节 | 页码、bbox、source_pages |
-| 库表结构 | 第 12.6 节 | MySQL / Milvus 表结构 |
-| 枚举值与状态机 | 第 12.7 节 | `progress` 与枚举 |
-| MinerU 解析集成 | 第 12.8 节 | 外部解析服务对接 |
-| 功能优化 Backlog | 第 12.9 节 | 审查记录与待办 |
+| 小节 | 内容 |
+|---|---|
+| 15.2 | 逻辑分析规则、依赖、网络搜索与场景示例 |
+| 15.3 | config.yaml 全部分组、内置默认值和约束 |
+| 15.4 | table/text/vl 字段提取配置与示例 |
+| 15.5 | source_refs、模型页码、可用页码与定位 |
+| 15.6 | 当前 15 张 MySQL 表、JSON 字段、Milvus 与 SQL |
+| 15.7 | 枚举和处理状态机 |
+| 15.8 | MinerU 请求协议、解析结果和页码映射 |
 
-### 12.2 逻辑分析配置手册
+
+### 15.2 逻辑分析配置手册
 
 > 对应服务版本 0.3.0
 
 逻辑分析是六阶段管线的最后一环（`analyzing`），在字段提取（`extracting`）之后运行：它读取该文件已提取的字段值，按规则做**二次判断或计算**，把结论写入 `analysis_result`。本手册讲「怎么配规则」——按任务组织的配方、可直接套用的 JSON、以及排查清单。
 
 - 接口签名、请求/响应字段、状态码：见第 5 节。
-- `source_refs` 溯源结构（含 `_web_search`）：见第 12.5 节。
-- 全局参数（`analysis` / `web_search` 节）：见第 12.3 节。
-- 字段提取怎么配（judge/calc 依赖的字段从哪来）：见第 12.4 节。
-
----
-
-#### 目录
-
-1. [概览：三类规则与心智模型](#1-概览三类规则与心智模型)
-2. [占位符与依赖（核心机制）](#2-占位符与依赖核心机制)
-3. [judge 判断规则](#3-judge-判断规则)
-4. [calc 计算规则](#4-calc-计算规则)
-5. [custom 自定义规则](#5-custom-自定义规则)
-6. [web_search 网络搜索（judge 与 custom）](#6-web_search-网络搜索judge-与-custom)
-7. [两条执行路径：随管线 vs 独立分析](#7-两条执行路径随管线-vs-独立分析)
-8. [调试规则](#8-调试规则)
-9. [端到端配方：财务报表场景](#9-端到端配方财务报表场景)
-10. [常见错误与排查](#10-常见错误与排查)
-11. [跨类型复制的占位符重映射](#11-跨类型复制的占位符重映射)
+- `source_refs` 溯源结构（含 `_web_search`）：见第 15.5 节。
+- 全局参数（`analysis` / `web_search` 节）：见第 15.3 节。
+- 字段提取怎么配（judge/calc 依赖的字段从哪来）：见第 15.4 节。
 
 ---
 
@@ -4212,7 +5484,7 @@ VL 示例：
 
 | 规则类型 | 引擎 | 产出 | 典型用途 |
 |---|---|---|---|
-| `judge` | LLM 判断 | `"true"` / `"false"` 字符串 + 理由 | 是否达标、是否盈利、是否存在风险等条件判断 |
+| `judge` | LLM 判断 | 通常为 `"true"` / `"false"` 字符串 + 理由；非标准模型输出也可能原样归一化后返回 | 是否达标、是否盈利、是否存在风险等条件判断 |
 | `calc` | `numexpr` 数学计算 | 数值字符串（默认保留 2 位小数）+ 计算式 | 利润率、负债率、净资产等比率/差值 |
 | `custom` | LLM 自由生成 | 先输出 `reason` 再输出 `value`，返回 `{reason, value}`；格式化时 `value` 为结构化 JSON 字符串 | 摘要、要素归纳、结构化抽取等开放式产出 |
 
@@ -4224,7 +5496,7 @@ extraction_field  →  extraction_result   （提取值，本手册的输入）
 analysis_rule     →  analysis_result     （判断/计算结论，本手册的产出）
 ```
 
-规则按 `type_id` 隔离——每个文件绑定一个文档类型，分析时只加载**同类型且 `enabled=1`** 的规则，按 `priority` 升序执行。不同类型的规则互不共享（跨类型复制参见本文内 [第 11 节](#11-跨类型复制的占位符重映射)）。
+规则按 type_id 隔离；管线读取同类型启用规则并发计算，再按配置顺序落库/发送回调；独立分析显式 rule_ids 可执行禁用规则。priority 是排序依据，不是规则间依赖关系。不同类型的规则互不共享（跨类型复制参见本文内 [第 11 节](#11-跨类型复制的占位符重映射)）。
 
 ---
 
@@ -4239,9 +5511,9 @@ analysis_rule     →  analysis_result     （判断/计算结论，本手册的
 - 命中且提取值非空 → 替换为该字段的提取值；
 - 未命中或提取值为空 → 替换为提示文本 `（未找到字段 '字段ID' 的提取结果）`。
 
-> 替换用的是**该文件全部提取结果**的映射，不限于 `depend_fields`。也就是说占位符「能不能取到值」只看提取结果里有没有这个 `field_id`，与是否写进 `depend_fields` 无关。但仍强烈建议把表达式里引用到的每个字段都列进 `depend_fields`（原因参见本文内 2.2）。
+> 替换使用运行时的完整字段映射，不限于 `depend_fields`：管线、`source=file` 和默认调试使用文件全部已落库提取结果；`source=values` 使用本 item 全部 field_values；`re_extract=true` 调试使用本次临时提取计划产出的字段。遗漏在 depend_fields 外的字段通常不会被临时重提取，因此建议把 expression/web_search.query 引用的每个字段都列进 depend_fields（原因参见本文内 2.2）。
 
-**校验**：`expression` **必须包含至少一个** `<field_result>…</field_result>`（judge / calc / custom 都要求），否则保存时返回 **422**。
+**校验**：expression 非空时必须含至少一个 field_result 占位符，否则保存返回 422；当前校验器放过空字符串，但空表达式通常没有有效执行意义。
 
 ##### 2.2 `depend_fields` 的作用
 
@@ -4250,7 +5522,7 @@ analysis_rule     →  analysis_result     （判断/计算结论，本手册的
 1. **取值与留痕**：结果里的 `input_values` 只记录 `depend_fields` 列出的字段值，便于回溯规则「吃进了什么」。
 2. **依赖校验**（参见本文内 2.3）：只对 `depend_fields` 里的字段做「是否为空 / 是否为数字」检查。
 3. **溯源收集**：把这些字段的 `source_refs`（命中页码、bbox 等）挂进分析结果，供前端定位。
-4. **独立分析的门控**：`/analysis/run` 独立执行时，未点名 `rule_ids` 的情况下，只有 `depend_fields` 被外部输入的键**完整覆盖**的规则才会跑（参见本文内 [7.2](#72-独立分析analysisrun)）。
+4. **独立分析的门控**：`/analysis/run` 独立执行时，未点名 `rule_ids` 的情况下，只有 `depend_fields` 被外部输入的键**完整覆盖**的规则才会跑（参见本文内 [7.2](#7-2-独立分析-/analysis/run)）。
 
 **结论**：把 `expression`（以及 `web_search.query`）中引用到的每一个 `<field_result>` 字段都写进 `depend_fields`，否则校验、留痕、溯源、独立执行会漏掉它。
 
@@ -4258,13 +5530,13 @@ analysis_rule     →  analysis_result     （判断/计算结论，本手册的
 
 保存规则不校验依赖值，但**执行时**会对 `depend_fields` 逐个检查，决定是否跳过：
 
-| 场景 | judge | calc |
+| 场景 | judge / custom | calc |
 |---|---|---|
 | `depend_fields` 为空 | 直接通过 | 直接通过 |
 | 所有依赖字段都为空 | **跳过**，理由「所有依赖字段均为空: …」 | **跳过**，同左 |
 | 至少一个非空 | 通过 | 还需**至少一个是有效数字**，否则跳过（理由列出空字段/非数字字段） |
 
-被跳过的规则仍会写一条空结果（`result_value=""`，`reason` 为失败原因），并照常触发 `rule_done` 回调，只是 `success=false`。校验较宽松：**只要有一个依赖非空就会执行**，缺失的字段在表达式里以「未找到…」提示文本参与判断/计算——所以 calc 里混入空字段可能让公式算错（参见本文内 [第 10 节](#10-常见错误与排查)）。
+已被选中但依赖值校验失败的规则仍产出一条空结果（`result_value/result=""`，`reason` 为失败原因，`success=false`）；管线和 persist=true 会写库，full 回调会推送逐项结果，simple 跳过逐项回调。未点名 rule_ids 而因缺键未通过独立分析门控的规则则完全不进入结果。校验较宽松：judge/custom 只要有一个依赖非空就会执行，calc 还需至少一个依赖匹配数字规则；这不保证公式里的其它引用都可用。
 
 ---
 
@@ -4295,9 +5567,9 @@ analysis_rule     →  analysis_result     （判断/计算结论，本手册的
 | `expression` | 是 | 判断提示词，**须含至少一个 `<field_result>`** |
 | `system_prompt` | 否 | 作为 system message 调控 LLM 口径（judge / custom 用）；calc 忽略 |
 | `depend_fields` | 否 | 依赖字段 ID 列表（参见本文内 2.2） |
-| `web_search` | 否 | 联网检索（judge / custom 可用，参见本文内 [第 6 节](#6-web_search-网络搜索judge-与-custom)） |
+| `web_search` | 否 | 联网检索（judge / custom 可用，参见本文内 [第 6 节](#6-websearch-网络搜索-judge-与-custom)） |
 | `enabled` | 否 | 1 启用 / 0 停用，默认 1 |
-| `priority` | 否 | 升序执行，默认 0 |
+| `priority` | 否 | 配置顺序，默认 0；规则可并发计算 |
 
 ##### 工作原理（重要）
 
@@ -4310,8 +5582,8 @@ analysis_rule     →  analysis_result     （判断/计算结论，本手册的
 因此：
 
 - **不要**自己在 `expression` 里再写「请返回 JSON」之类的格式要求，交给系统即可。
-- 返回值会被**归一化**：模型答 `true` / `是` → 存 `"true"`；答 `false` / `否` → 存 `"false"`。下游按小写字符串 `"true"`/`"false"` 消费。
-- `reason` 取模型给的理由；模型偶发吐裸英文双引号破坏 JSON 时，系统会做兜底抢救，不至于整条失败。
+- 返回值使用子串规则归一化：先匹配 `true` 或「是」，再匹配 `false` 或「否」，均不命中则保留转小写后的文本；它不是严格布尔校验，`success=true` 也不保证结果只含 true/false。集成方应校验 result 是否恰为 `"true"` 或 `"false"`；「不是」等自然语言否定可能因含「是」被当前实现误判。
+- `reason` 取模型给的理由；JSON 解析失败时尝试按字段名抢救，再退回文本识别，不能保证模型输出一定可解析。
 - 用 `system_prompt` 固化裁判口径（如「你是严谨的财务审计助手，只依据给定数据判断，信息不足时判 false」）。
 
 ##### 配方
@@ -4371,16 +5643,17 @@ analysis_rule     →  analysis_result     （判断/计算结论，本手册的
 | 运算符 | 说明 | 示例 |
 |---|---|---|
 | `+` `-` `*` `/` | 四则运算 | `A - B`、`A / B * 100` |
+| `**` | 幂运算，字符过滤会保留两个连续星号 | `A ** 2` |
 | `( )` | 括号分组 | `(A + B) * C` |
 
 - 结果为整数则去掉小数位，否则按 `analysis.calc_precision`（默认 **2** 位）四舍五入。
-- `reason` 自动生成，形如 `计算公式: 12.5/100*100 = 12.5`。
+- `reason` 自动生成，形如 `计算公式: 12.5/100*100 = 12.50`。
 
 ##### 重要：calc 只做算术，不做比较
 
 执行前系统会**只保留** `0-9 + - * / ( ) . e E` 和空格这些字符，其余一律剥离。这意味着：
 
-- 表达式里混入的文字（如单位、说明）会被自动清掉，占位符**必须解析成纯数字**（含科学计数法如 `1.2e8`）。若某字段解析成「未找到…」提示或含逗号/货币符号，会算错或报错——请在提取阶段就要求「仅返回数值」。
+- 字符过滤不识别单位或数值格式：逗号、货币符号和大部分文字会直接被剥离，`1,200` 因此可变成 `1200`，但 `1万元` 会变成 `1` 而不会换算成 `10000`；「未找到…」里的字段 ID 若含数字或 e/E 也会污染公式。请在提取阶段要求纯数值并统一单位（支持如 `1.2e8` 的科学计数法）。
 - **比较与布尔（`>` `<` `>=` `==` 等）不被支持**：这些符号会被剥离掉。要「是否大于阈值」这类真/假结论，请用 **judge** 规则，不要用 calc。
 
 ##### 配方
@@ -4442,7 +5715,7 @@ analysis_rule     →  analysis_result     （判断/计算结论，本手册的
 | `system_prompt` | 否 | 作为 system message 调控生成口径；用法同 judge |
 | `is_formatted` | 否 | `0`（默认）返回纯文本 `value`；`1` 按 `output_schema` 返回结构化 JSON |
 | `output_schema` | `is_formatted=1` 时必填 | 输出字段树（见下） |
-| `web_search` | 否 | 联网检索，**custom 同样支持**（参见本文内 [第 6 节](#6-web_search-网络搜索judge-与-custom)） |
+| `web_search` | 否 | 联网检索，**custom 同样支持**（参见本文内 [第 6 节](#6-websearch-网络搜索-judge-与-custom)） |
 | `depend_fields` | 否 | 依赖字段 ID 列表（参见本文内 2.2） |
 
 ##### 工作原理
@@ -4480,9 +5753,9 @@ analysis_rule     →  analysis_result     （判断/计算结论，本手册的
 | `type` | 是 | `string` / `number` / `boolean` / `object` / `array` |
 | `example` | 否 | 标量节点示例值，仅用于拼接示例 JSON（不做类型强转） |
 | `desc` | 否 | 字段说明，注入结构说明帮助模型理解 |
-| `children` | object/array 必填 | 子字段列表；`object`/`array` 须**非空**，标量节点**不得**有 children |
+| `children` | object/array 必填 | 子字段列表；`object`/`array` 须**非空**，标量节点不得有非空 children |
 
-**校验（`is_formatted=1` 时，否则 422）**：`output_schema` 不能为空；每个节点 `key` 非空、同级不重名；`object`/`array` 必须有非空 `children`。枚举与结构权威见第 12.6 节的 `output_schema`。
+**校验（`is_formatted=1` 时，否则 422）**：`output_schema` 不能为空；每个节点 `key` 非空、同级不重名；`object`/`array` 必须有非空 `children`。结构校验见本节节点表及 5.2。
 
 ---
 
@@ -4495,17 +5768,12 @@ judge / custom 规则可在执行前先联网检索（博查 Bocha AI），把�
 在规则上加一个 `web_search` 对象：
 
 ```json
-"web_search": {
-  "enabled": true,
-  "query": "<field_result>company_name</field_result> 是否A股上市公司 股票代码",
-  "count": 5,
-  "freshness": "oneYear"
-}
+{"web_search":{"enabled":true,"query":"<field_result>company_name</field_result> 是否A股上市公司 股票代码","count":5,"freshness":"oneYear"}}
 ```
 
 | 键 | 类型 | 必填 | 说明 |
 |---|---|:--:|---|
-| `enabled` | bool | 是 | `true` 才启用；`false`/缺省时整个 `web_search` 不生效 |
+| `enabled` | bool | 否 | 规范传 true/false；代码按真值判断，false/缺省时不启用，裸对象不逐项做 Pydantic 类型约束 |
 | `query` | string | 启用时必填 | 搜索词，**支持 `<field_result>字段ID</field_result>` 占位符**，会先用提取值拼接再检索 |
 | `count` | int | 否 | 返回条数，缺省走全局 `web_search.count`（默认 5） |
 | `freshness` | string | 否 | 时间范围 `noLimit`/`oneDay`/`oneWeek`/`oneMonth`/`oneYear`，缺省走全局配置 |
@@ -4528,7 +5796,7 @@ judge / custom 规则可在执行前先联网检索（博查 Bocha AI），把�
 ##### 失败不致命 + 溯源
 
 - 检索失败（网络/鉴权/超时）**不会**让整条规则失败：`<web_search_result/>` 会被替换为 `（网络搜索失败: …）`，判断照常进行。
-- 检索留痕写入 `source_refs._web_search`：`{query, results: [{name,url,siteName,datePublished,summary}], error?}`，通过 `GET /file/{id}/analysis` 与 `rule_done` 回调透出；调试流会多推一个 `web_search` 事件。结构见第 12.5 节。
+- 检索留痕写入 `source_refs._web_search`：`{query, results: [{name,url,siteName,datePublished,summary}], error?}`，通过 `GET /file/{id}/analysis` 与 `rule_done` 回调透出；调试流会多推一个 `web_search` 事件。结构见第 15.5 节。
 
 ##### 完整示例
 
@@ -4562,8 +5830,9 @@ judge / custom 规则可在执行前先联网检索（博查 Bocha AI），把�
 | `summary` | true | 返回长摘要 |
 | `freshness` | `noLimit` | 默认时间范围 |
 | `timeout` | 10 | 请求超时（秒） |
-| `retry_count` | 2 | 重试次数（4xx 除 429 不重试） |
-| `max_result_length` | 4000 | 注入 prompt 的搜索文本上限（末尾截断） |
+| `retry_count` | 2 | 总尝试次数，0 仍尝试 1 次；4xx 除 429 不重试 |
+| `max_result_length` | 4000 | 注入 prompt 的搜索文本字符上限（末尾截断） |
+| `max_result_tokens` | 4000 | 注入文本还受此 token 上限约束，按全局 tokenizer.encoding 计数 |
 
 ---
 
@@ -4574,8 +5843,8 @@ judge / custom 规则可在执行前先联网检索（博查 Bocha AI），把�
 | 维度 | 随管线执行（`analyzing` 阶段） | 独立分析 `POST /analysis/run` |
 |---|---|---|
 | 字段值来源 | 该文件的 `extraction_result`（库里已提取的） | `source=values`（默认）用请求里的 `field_values`；`source=file` 也读该文件的 `extraction_result` |
-| 规则筛选 | `type_id` 匹配 + `enabled=1` | 同左，再按 item 级 `rule_ids` 收窄（不传=全部） |
-| 规则是否执行 | 依赖校验（≥1 非空即跑，参见本文内 2.3） | 未点名时**先按 `depend_fields` 的键做覆盖门控**，再走同一套依赖校验；点名的规则跳过门控 |
+| 规则筛选 | `type_id` 匹配 + `enabled=1` | 不传 rule_ids 时启用规则；显式点名时忽略 enabled，再按 rule_ids 收窄 |
+| 规则是否执行 | 无依赖直接通过；judge/custom 至少一个依赖非空，calc 还要求至少一个依赖通过数字检查（见 2.3） | 未点名时**先按 `depend_fields` 的键做覆盖门控**，再走同一套依赖校验；点名的规则跳过门控 |
 | 写库 | upsert `analysis_result` | 默认**不写库**；`persist=true`（仅 `source=file`）才 upsert |
 | 读提取结果 | 是 | `source=values` 否 / `source=file` 是 |
 | `files.progress` | 走状态机（跑完置 `complete`） | **从不修改**，即便 `persist=true` |
@@ -4583,7 +5852,7 @@ judge / custom 规则可在执行前先联网检索（博查 Bocha AI），把�
 
 ##### 7.1 随管线执行
 
-`extracting` 完成后自动进入 `analyzing`：按 `type_id` + `enabled=1` 取规则、按 `priority` 升序，逐条解析占位符 → 判断/计算 → upsert 到 `analysis_result`（键为 `file_id + rule_id`）。**单条规则失败只写空结果并跳过，不影响其它规则**；全部跑完把 `files.progress` 置 `complete`。每条规则完成推 `rule_done`，阶段末推 `stage_done`（回调契约见第 9 节）。失败的单文件可用 `POST /file/{file_id}/retry/analyzing` 重跑本阶段。
+`extracting` 完成后自动进入 `analyzing`：按本次执行配置快照中的类型与启用规则，并发计算后按配置顺序逐条 upsert 到 analysis_result（键为 `file_id + rule_id`）。**单条规则失败只写空结果并跳过，不影响其它规则**；全部跑完把 `files.progress` 置 `complete`。full 回调在计算完成后的落库阶段按配置顺序推 rule_done，阶段末推 stage_done（simple 跳过逐项事件）（回调契约见第 12 节）。失败的单文件可用 `POST /file/{file_id}/retry/analyzing` 重跑本阶段。
 
 ##### 7.2 独立分析（`/analysis/run`）
 
@@ -4607,8 +5876,8 @@ judge / custom 规则可在执行前先联网检索（博查 Bocha AI），把�
 
 | `source` | 字段值来源 | `field_values` | `file_id` | `persist` |
 |---|---|:--:|:--:|:--:|
-| `values`（默认） | 请求里的 `field_values` | 必填 | 禁传 | 不可用 |
-| `file` | 该 `file_id` 已落库的 `extraction_result` | 禁传 | 必填 | 可用 |
+| `values`（默认） | 请求里的 field_values | 默认空对象；值须字符串 | 不得传非空值 | 不可用 |
+| `file` | file_id 已落库 extraction_result | 省略或空对象 | 必填 | 可用 |
 
 ```jsonc
 {
@@ -4647,7 +5916,7 @@ judge / custom 规则可在执行前先联网检索（博查 Bocha AI），把�
 
 - **覆盖门控（不点名时最易踩坑）**：不传 `rule_ids` 时，某条规则只有当它的 `depend_fields` **每个键**都出现在该 item 的 `field_values` 里才会被执行，否则静默跳过。门控只看**键是否存在**，值可以为空（空值会在后续依赖校验里被判无效）。**显式点名的规则不受此门控**——缺键会得到一条失败结果而不是消失，便于调用方发现自己漏传了字段。
 - **点名了不存在 / 不属于该 `type_id` 的规则不报错**，这些 ID 收进该 item 结果的 `unknown_rule_ids` 数组回传，需调用方自行检查（配错 ID 不会让请求失败）。显式点名时无视 `enabled` 开关，禁用规则也会执行。
-- `items` 之间**并发**，单个 item 内按 `priority, rule_id` 顺序执行。
+- `items` 与 item 内规则均可并发；逐条事件按完成顺序，最终 results 按 priority/rule_id 对应的 index 排序。
 - judge / custom 的 `web_search` 在这里**同样生效**。
 - `async` 模式可选传入 `callback_url`，提供时用 `task_id` 推送 `rule_done` / `task_done` / `task_failed`；`stream` 走 SSE。字段签名与状态码见第 5 节。
 
@@ -4657,16 +5926,16 @@ judge / custom 规则可在执行前先联网检索（博查 Bocha AI），把�
 
 保存到管线前，用调试接口对**指定文件**试跑单条规则（依赖值取自该 `file_id` 已有的 `extraction_result`）：
 
-- **同步** `POST /analysis/test`：传 `file_id` + （`rule_id` 用已存规则 / `config` 临时配置，二选一），返回 `input_values`、`expression_resolved`、`result_value`、`reason`。
+- **同步** `POST /analysis/test`：传 `file_id` + rule_id（已存规则）或 config（临时配置），同传时 rule_id 优先；返回 version、input_values、expression_resolved、result_value、reason。
 - **流式** `POST /analysis/test/stream`（SSE）：分步观察每个环节。
 
 judge / custom 的事件序列（便于定位是哪一步出问题）：
 
 ```
-input_values → resolved_expression → [web_search] → prompt → llm_response → result → done
+[extraction_started → extraction_field×N → extraction_done] → input_values → resolved_expression → [web_search] → prompt → [llm_reasoning_delta/llm_delta×N] → llm_response → result → done
 ```
 
-calc 更短：`input_values → resolved_expression → result → done`。事件清单见第 10 节。
+calc 更短：`input_values → resolved_expression → result → done`。事件字段见 5.7。
 
 排查建议：
 
@@ -4680,7 +5949,7 @@ calc 更短：`input_values → resolved_expression → result → done`。事�
 
 目标：从年报提取关键财务指标，再计算比率、判断盈利与上市状态。全部规则挂在 `type_id = financial_report`。
 
-**前置——字段提取**（见第 12.4 节），需先配好这些 `field_id`：`company_name`、`total_revenue`、`net_profit`、`total_assets`、`total_liabilities`。
+**前置——字段提取**（见第 15.4 节），需先配好这些 `field_id`：`company_name`、`total_revenue`、`net_profit`、`total_assets`、`total_liabilities`。
 
 **分析规则**（`POST /analysis/rules` 逐条 upsert）：
 
@@ -4739,7 +6008,7 @@ calc 更短：`input_values → resolved_expression → result → done`。事�
 ]
 ```
 
-配好后，凡是该类型下提取完成的文件都会自动跑这 5 条规则；也可用 `/analysis/run` 传外部 `field_values` 直接得结论。
+后续受理且配置快照包含上述启用规则的文件会在 analyzing 执行它们；已受理文件继续使用原快照，需要 retry/analyzing 重新选择规则版本。也可用 `/analysis/run` 传外部 `field_values` 直接得结论。
 
 ---
 
@@ -4747,19 +6016,19 @@ calc 更短：`input_values → resolved_expression → result → done`。事�
 
 | 现象 | 常见原因 | 处理 |
 |---|---|---|
-| 保存返回 **422**：缺 `<field_result>` | `expression` 一个字段占位符都没有 | 至少放一个 `<field_result>字段ID</field_result>` |
-| 保存返回 **422**：web_search 相关 | 非 judge/custom 却启用了搜索 / `query` 为空 / `expression` 缺 `<web_search_result/>` | 参见本文内 [6. 校验规则](#校验规则启用时否则-422) 逐条对照 |
+| 保存返回 **422**：缺 `<field_result>` | 非空 expression 一个字段占位符都没有；空字符串当前被校验器放过 | 为有效表达式至少放一个 `<field_result>字段ID</field_result>` |
+| 保存返回 **422**：web_search 相关 | 非 judge/custom 却启用了搜索 / `query` 为空 / `expression` 缺 `<web_search_result/>` | 参见本文内 [6. 校验规则](#校验规则-启用时-否则-422) 逐条对照 |
 | 保存返回 **422**：output_schema | custom 开了 `is_formatted` 但 `output_schema` 为空 / 结构非法（空 children、缺 key、同级重名） | 补齐字段树；`object`/`array` 至少一个子字段 |
 | 保存返回 **409** | `rule_id` 已被别的 `type_id` 占用（全局唯一） | 换一个 `rule_id` |
 | 结果为空，理由「所有依赖字段均为空」 | 依赖字段在该文件没提取到值 | 先用 `/extraction/test` 确认字段能提出值；核对 `depend_fields` 的 `field_id` 拼写 |
-| calc 结果错误或报「计算失败」 | 占位符解析成非数字（含逗号/货币符/「未找到…」提示）；或用了 `>` `<` 等被剥离的比较符 | 提取时要求「仅返回数值」；比较判断改用 judge |
+| calc 结果错误或报「计算失败」 | 单位未统一、缺失字段提示污染公式，或使用被剥离的比较符；逗号/货币符直接删除，不做单位换算 | 提取时要求「仅返回数值」；比较判断改用 judge |
 | judge 结果不稳定/不准 | 表达式描述不清、缺少判据 | 把已知条件和判断标准写明确；用 `system_prompt` 固化口径；必要时补 `web_search` |
 | web_search 无结果或走了失败提示 | `api_key`/网络问题、`query` 拼接后为空、`freshness` 过窄 | 看调试流 `web_search` 事件的 `query`/`error`；核对全局 `web_search` 配置 |
-| 独立分析 `/analysis/run` 某规则「没跑」 | 未点名 `rule_ids` 时，该规则 `depend_fields` 的键未被 item 的 `field_values` **完整覆盖**，被静默跳过 | 在 `field_values` 里补齐该规则依赖的全部键；或用 `rule_ids` 点名该规则，缺键会变成带 `reason` 的失败结果而非消失（参见本文内 [7.2](#72-独立分析analysisrun)） |
+| 独立分析 `/analysis/run` 某规则「没跑」 | 未点名 `rule_ids` 时，该规则 `depend_fields` 的键未被 item 的 `field_values` **完整覆盖**，被静默跳过 | 在 `field_values` 里补齐该规则依赖的全部键；或用 `rule_ids` 点名该规则，缺键会变成带 `reason` 的失败结果而非消失（参见本文内 [7.2](#7-2-独立分析-/analysis/run)） |
 | 独立分析点名的规则没出现在结果里 | 该 `rule_id` 在该 `type_id` 下不存在 | 查该 item 结果的 `unknown_rule_ids`，核对 `rule_id` 拼写与所属 `type_id`；显式点名不受 `enabled` 影响 |
-| 独立分析 file 模式返回 `error: 该文件无提取结果` | 该文件还没跑完 `extracting`（或提取结果已被清理） | 先查 `GET /file/{id}` 的 `progress` 是否已过 `extracting`；必要时 `POST /file/{id}/retry/extracting` |
+| 独立分析 file 模式返回 `error: 该文件无提取结果` | 该文件还没跑完 `extracting`（或提取结果已被清理） | 先查 `GET /file/{id}/status` 的 `progress` 是否已过 `extracting`；必要时 `POST /file/{id}/retry/extracting` |
 | 独立分析 file 模式返回 `error: type_id 与文件不一致` | 请求里显式传的 `type_id` 与 `files.type_id` 不同 | 省略 `type_id` 让服务端取库里的值，或改成与文件一致 |
-| 规则改了不生效 | `enabled=0`，或规则 `type_id` 与文件类型不一致 | 确认 `enabled=1` 且 `type_id` 与目标文件一致 |
+| 规则改了不生效 | 任务仍使用受理时快照、`enabled=0` 或类型不一致 | 确认启用与类型，再用 retry/analyzing 选择所需版本；仅改当前配置不会改写已受理任务快照 |
 
 通用调试顺序：`/analysis/test/stream` 看 `resolved_expression`（占位符替换对不对）→ judge 看 `prompt`/`llm_response`，calc 看 `result` 里的清洗后公式。
 
@@ -4767,7 +6036,7 @@ calc 更短：`input_values → resolved_expression → result → done`。事�
 
 #### 11. 跨类型复制的占位符重映射
 
-用 `POST /doctype/{type_id}/copy_from`（或从类型派生/导入）把配置复制到新类型时，字段会生成**基于源 ID 的新 `field_id`**。分析规则里的占位符会随 `depend_fields` **自动重映射**：`expression` 与 `web_search.query` 中的 `<field_result>旧字段ID</field_result>` 会被改写为新副本的字段 ID；依赖的字段若没被一起复制，则该依赖会回报给调用方（不静默丢弃）。复制完成后两份配置完全独立，改一份不影响另一份。存量副本若缺 `parent_type_id` 血缘，需手工标模板，此后经复制/派生的类型会自动记录来源。
+用 `POST /doctype/{type_id}/copy_from` 复制配置时，新 field_id 为源 ID 加四位数字副本后缀；import 默认保留源 ID，只有全局冲突时追加 _copy/_copy_2。两条路径都会据实际字段映射重写 expression 与 web_search.query 中的 field_result 占位符，并重建 depend_fields。copy_from 未一起复制的依赖以“规则名::源字段ID”回报，缺失项从新 depend_fields 移除，未映射的提示词引用保留原文；skip 跳过的旧副本不进入本次映射。import 按 depend_field_names 匹配，找不到的名称回报 missing_dependencies，跳过的同名字段可回退目标已有字段。完成后配置独立，均不迁移历史版本。copy_from 对非默认目标记录 parent_type_id，并在目标未分组时继承源项目；当前 import 不写血缘和项目归属。
 
 ---
 
@@ -4786,1285 +6055,859 @@ calc 更短：`input_values → resolved_expression → result → done`。事�
 **相关文档**：analysis 接口参考 · source-refs 指南 · configuration 指南 · extraction-config 指南 · callbacks 参考 · sse 参考
 
 
-### 12.3 `config.yaml` 配置手册
+##### 配置版本、临时重提取和类型实参
 
-> 对应服务版本 0.3.0
+保存规则默认新增下一版本，显式 version 修改对应版本；调试可指定 version，独立分析用顶层 rule_versions。文件管线使用上传/重试时的配置快照。返回结果 version 表示实际使用的规则版本。
 
-析卷 AI 的全部运行参数集中在 `configs/config.yaml`。本页逐节列出配置项、默认值与含义，作为配置的完整说明参考。
+调试 re_extract=true 临时提取 depend_fields 及其前置普通字段，不写提取/分析结果。调试 params 按类型定义补默认；独立分析 values 用 item.params，file 先继承 input_params 后逐键覆盖。expression、system_prompt、web_search.query 支持 <param>key</param>，先参数替换再字段替换；正式管线与独立分析在 source_refs._params 记录实参使用情况，调试结果没有 source_refs 输出。
 
-#### 加载与生效
+output_schema 是生成提示词的字段树，不是对模型最终结果逐项强制校验的 JSON Schema。custom 对象/数组结果会序列化为字符串，通过 result/result_value 返回。
 
-- 默认路径 `configs/config.yaml`，可用环境变量 `APP_CONFIG_PATH` 指向其他文件。
-- 由 `utils/config.py` 的 `get_config()` 以 `lru_cache` 单例加载；每节对应一个 Pydantic 模型（`ServerConfig`、`MineruConfig` …）。文件缺失时全部回退到模型内置默认。
-- 配置在进程启动时读入并缓存，**改动后需重启服务**才生效。
-- YAML 里省略某个键，即采用本页「默认值」列的值；省略整节则该节全部取默认。
+### 15.3 `config.yaml` 配置手册
 
-#### 读法约定
+> 对应服务版本 0.3.0；以下默认值逐项来自当前 Pydantic 模型，不是部署 YAML 的实际值。
 
-- **默认值** 列是代码内置默认（`utils/config.py` 中各 Pydantic 模型的字段默认），即省略该键时实际生效的值。
-- 仓库内 `configs/config.yaml` 是**部署示例**，会用环境实际值（真实主机 / 端口 / 密钥 / 模型名）覆盖默认。示例值与默认不同的，在「含义」列以「示例:」标注。
-- `extra_params` 是任意 JSON 对象，按键合并到请求顶层；如供应商要求特定嵌套结构，可直接写入 `extra_body` 键。`model`、`messages`、`stream` 由系统控制，其它参数可覆盖标准采样配置。
+默认路径 configs/config.yaml，APP_CONFIG_PATH 可覆盖。get_config() 持有加锁的进程快照；设置 API 成功保存后开放组即时生效，直接改 YAML 需重启。设置 API 的开放分组、版本锁及密钥操作见第 8 章。
 
----
+范围列只列模型明确实施的校验；未写上下界的数字不代表外部服务一定接受任意值。所有组均有内置默认，YAML 不存在时也会构造默认配置，但数据库/模型连接和管理员凭证仍需正确配置。
 
-#### server — HTTP 服务
+范围列显示字段级校验；chunk_overlap 必须小于 chunk_size，chunk_size 不得超过 max_chunk_size；Agent 压缩阈值不得大于上下文上限。extra_params 按键浅合并，不深合并嵌套对象。
 
-| 配置项 | 类型 | 默认值 | 含义 |
+#### server — 配置参数
+
+| 配置项 | 类型 | 内置默认 | 范围 / 含义 |
 |---|---|---|---|
-| `host` | 字符串 | `"0.0.0.0"` | 监听地址，`0.0.0.0` = 所有网卡 |
-| `port` | 整数 | `8080` | 监听端口。示例: `5019` |
+| `host` | string | `"0.0.0.0"` | 监听地址，`0.0.0.0` = 所有网卡 |
+| `port` | integer | `8080` | 监听端口 |
 
-#### mineru — 外部 PDF 解析服务
+#### mineru — 配置参数
 
-| 配置项 | 类型 | 默认值 | 含义 |
+| 配置项 | 类型 | 内置默认 | 范围 / 含义 |
 |---|---|---|---|
-| `base_url` | 字符串 | `"http://localhost:8888"` | MinerU 服务地址 |
-| `backend` | 字符串 | `"vllm-async-engine"` | MinerU 解析后端引擎 |
-| `queue_width` | 整数 | `1` | 当前进程同时请求 MinerU 的解析并发上限，独立于管线总闸，设置页保存后即时生效 |
-| `parse_timeout` | 整数 | `300` | 单文件解析轮询超时（秒）。示例: `1200` |
-| `max_file_size` | 整数 | `104857600` | 上传 PDF 大小上限（字节），超限直接拒收。示例: `1048576000`（约 1000MB） |
+| `base_url` | string | `"http://localhost:8888"` | MinerU 服务根地址，客户端追加 /file_parse；当前为一次 multipart POST 返回结果 |
+| `backend` | string | `"vllm-async-engine"` | MinerU 解析后端引擎 |
+| `queue_width` | integer | `1` | ≥1；当前进程同时请求 MinerU 的解析并发上限，独立于管线总闸，设置页保存后即时生效 |
+| `parse_timeout` | integer | `300` | ≥1；单次 POST /file_parse HTTP 超时，当前不是异步轮询协议 |
+| `max_file_size` | integer | `104857600` | ≥1；上传 PDF 大小上限（字节），超限直接拒收 |
 
-#### chunking — 递归文本分块
+#### chunking — 配置参数
 
-| 配置项 | 类型 | 默认值 | 含义 |
+| 配置项 | 类型 | 内置默认 | 范围 / 含义 |
 |---|---|---|---|
-| `chunk_size` | 整数 | `512` | 目标分块大小，单位由 `length_unit` 决定 |
-| `chunk_overlap` | 整数 | `50` | 相邻分块的重叠大小，单位由 `length_unit` 决定 |
-| `max_chunk_size` | 整数 | `2048` | 分块最大大小，单位由 `length_unit` 决定 |
-| `length_unit` | 字符串 | `characters` | `characters` 保持旧行为；`tokens` 按当前本地 Token 编码分块 |
-| `separators` | 字符串数组 | `["\n\n", "\n", "。", " "]` | 递归切分时按优先级依次尝试的分隔符 |
+| `chunk_size` | integer | `512` | ≥1；目标分块大小，单位由 `length_unit` 决定 |
+| `chunk_overlap` | integer | `50` | ≥0；相邻分块的重叠大小，单位由 `length_unit` 决定 |
+| `max_chunk_size` | integer | `2048` | ≥1；当前仅用于验证 chunk_size ≤ max_chunk_size；分块服务未读取此键，不能用它单独设置运行时硬上限 |
+| `length_unit` | string | `"characters"` | 枚举 ["characters", "tokens"]；`characters` 保持旧行为；`tokens` 按当前本地 Token 编码分块 |
+| `separators` | string[] | `["\n\n", "\n", "。", " "]` | 递归切分时按优先级依次尝试的分隔符 |
 
-#### tokenizer — 本地 Token 计数
+#### tokenizer — 配置参数
 
-| 配置项 | 类型 | 默认值 | 含义 |
+| 配置项 | 类型 | 内置默认 | 范围 / 含义 |
 |---|---|---|---|
-| `encoding` | 字符串 | `o200k_base` | 设置页从 `tokenizers/tiktoken/` 中可加载的编码动态生成选项；保存后新请求即时生效 |
+| `encoding` | string | `"o200k_base"` | 最短1；最长64；设置页从 `tokenizers/tiktoken/` 中可加载的编码动态生成选项；保存后新请求即时生效 |
 
-每种编码需要同名 `.tiktoken` 词表和 `.json` 元数据。运行时只从本地加载，不联网下载。该估算不保证等同于远端模型 tokenizer、消息封装或多模态图片计费；目录格式见 `tokenizers/tiktoken/README.md`。
+#### embedding — 配置参数
 
-#### embedding — 向量化（OpenAI 兼容 Embedding API）
-
-| 配置项 | 类型 | 默认值 | 含义 |
+| 配置项 | 类型 | 内置默认 | 范围 / 含义 |
 |---|---|---|---|
-| `base_url` | 字符串 | `"http://localhost:8000/v1"` | Embedding API 地址 |
-| `model_name` | 字符串 | `"bge-large-zh"` | 向量模型名。示例: `qwen3-embedding-8b` |
-| `api_key` | 字符串 | `""` | API 密钥 |
-| `embedding_dim` | 整数 | `1024` | 向量维度，**必须与模型输出及 Milvus 集合维度一致**。示例: `4096` |
-| `batch_size` | 整数 | `32` | 每批向量化的文本条数。示例: `10` |
-| `timeout` | 整数 | `60` | 请求超时（秒） |
-| `retry_count` | 整数 | `3` | 失败重试次数 |
+| `base_url` | string | `"http://localhost:8000/v1"` | OpenAI-compatible 向量服务根地址，客户端追加 /embeddings |
+| `model` | string | `"bge-large-zh"` | 向量模型名称，仅本组兼容旧键 model_name |
+| `api_key` | string | `""` | 模型服务密钥；设置读取只返回 configured |
+| `embedding_dim` | integer | `1024` | ≥1；向量维度，**必须与模型输出及 Milvus 集合维度一致** |
+| `batch_size` | integer | `32` | ≥1；每批向量化的文本条数 |
+| `timeout` | integer | `60` | ≥1；单次外部调用超时秒数 |
+| `retry_count` | integer | `3` | ≥1；包含首次请求的最大尝试次数；1 不重试，非 429 的 4xx 不重试 |
 
-> 单条文本超过 **8192 Token**会在向量化前按当前本地编码截断；远端 Embedding 模型的 tokenizer 可能不同。
+#### milvus — 配置参数
 
-#### milvus — 向量数据库
-
-| 配置项 | 类型 | 默认值 | 含义 |
+| 配置项 | 类型 | 内置默认 | 范围 / 含义 |
 |---|---|---|---|
-| `host` | 字符串 | `"localhost"` | Milvus 地址 |
-| `port` | 整数 | `19530` | 端口。示例: `7067` |
-| `user` | 字符串 | `""` | 用户名 |
-| `password` | 字符串 | `""` | 密码 |
-| `collection_name` | 字符串 | `"file_chunks"` | 集合名，启动时不存在则自动创建 |
-| `index_type` | 字符串 | `"IVF_FLAT"` | 向量索引类型 |
-| `metric_type` | 字符串 | `"COSINE"` | 距离度量方式 |
-| `nlist` | 整数 | `1024` | IVF 聚类桶数。示例: `4096` |
-| `search_topk` | 整数 | `10` | 语义检索默认返回条数 |
+| `host` | string | `"localhost"` | Milvus 地址 |
+| `port` | integer | `19530` | 端口 |
+| `user` | string | `""` | Milvus 连接用户名，非后台管理员账号；非空时传入连接客户端 |
+| `password` | string | `""` | Milvus 连接密码，直接传入 Milvus 客户端；不会迁移为管理员密码哈希 |
+| `collection_name` | string | `"file_chunks"` | 集合名，启动时不存在则自动创建 |
+| `index_type` | string | `"IVF_FLAT"` | 创建新集合时的索引类型，不会自动重建已存在集合的索引 |
+| `metric_type` | string | `"COSINE"` | 集合索引及 ANN 查询距离类型；单文件全量召回按 COSINE 实现，建议保持 COSINE 以保证分数口径一致 |
+| `nlist` | integer | `1024` | 创建新集合索引时传入 params.nlist；查询的 nprobe 当前固定为 16 |
+| `search_topk` | integer | `10` | 历史保留配置，当前业务代码未读取；公开检索的默认 top_k 由请求模型定义，抽取召回使用 search_config.top_k / milvus.max_results |
+| `max_bruteforce_subchunks` | integer | `20000` | 抽取检索允许单文件全量打分的子块数上限，超出回落 ANN |
+| `score_ratio` | number | `0.85` | 抽取向量召回相对分差：保留 score >= max_score × score_ratio；正值启用，0 关闭；当前配置模型未限定范围 |
+| `max_results` | integer | `20` | 抽取向量召回未指定 top_k 的安全数量上限 |
+| `max_insert_bytes` | integer | `33554432` | ≥1；单次 Milvus insert 估算报文预算，UTF-8 文本和向量等按字节分批 |
 
-#### mysql — 关系库（异步 aiomysql）
+#### mysql — 配置参数
 
-| 配置项 | 类型 | 默认值 | 含义 |
+| 配置项 | 类型 | 内置默认 | 范围 / 含义 |
 |---|---|---|---|
-| `host` | 字符串 | `"localhost"` | MySQL 地址 |
-| `port` | 整数 | `3306` | 端口。示例: `8117` |
-| `database` | 字符串 | `"file_parser"` | 库名。示例: `wanzi_prase2_001` |
-| `username` | 字符串 | `"root"` | 用户名 |
-| `password` | 字符串 | `""` | 密码 |
-| `pool_size` | 整数 | `50` | 连接池常驻连接数 |
-| `max_overflow` | 整数 | `10` | 连接池允许溢出的额外连接数 |
-| `pool_timeout` | 整数 | `10` | 从连接池获取连接的等待超时（秒） |
+| `host` | string | `"localhost"` | MySQL 地址 |
+| `port` | integer | `3306` | 端口 |
+| `database` | string | `"file_parser"` | 库名 |
+| `username` | string | `"root"` | MySQL 数据库连接用户名，非后台管理员账号 |
+| `password` | string | `""` | MySQL 数据库连接密码，参与 mysql+aiomysql 连接 URL；不会迁移或删除 |
+| `pool_size` | integer | `50` | SQLAlchemy 连接池基础容量，原样传入 create_async_engine |
+| `max_overflow` | integer | `10` | SQLAlchemy 连接池超出 pool_size 的额外连接数量 |
+| `pool_timeout` | integer | `10` | 从 SQLAlchemy 连接池获取连接的等待超时（秒） |
 
-#### extraction — 字段提取 LLM（OpenAI 兼容 Chat API）
+#### extraction — 配置参数
 
-| 配置项 | 类型 | 默认值 | 含义 |
+| 配置项 | 类型 | 内置默认 | 范围 / 含义 |
 |---|---|---|---|
-| `llm_base_url` | 字符串 | `"http://localhost:8000/v1"` | LLM API 地址 |
-| `llm_model` | 字符串 | `"qwen-7b"` | 模型名。示例: `qwen3.5-122b` |
-| `llm_api_key` | 字符串 | `""` | API 密钥 |
-| `llm_timeout` | 整数 | `60` | 请求超时（秒） |
-| `llm_retry_count` | 整数 | `3` | 失败重试次数；指数退避，4xx（除 429）不重试 |
-| `max_context_length` | 整数 | `4096` | 注入 prompt 的检索证据字符硬上限 |
-| `max_context_tokens` | 整数 | `4096` | 最终抽取提示词的本地 Token 估算上限，按当前编码计数并裁剪证据 |
-| `extra_params` | 对象 | `{}` | 按键合并到请求顶层。示例: `{"enable_thinking":true}`；供应商需要嵌套时可写 `{"extra_body":{"chat_template_kwargs":{"enable_thinking":false}}}` |
+| `base_url` | string | `"http://localhost:8000/v1"` | 文本/表格抽取根地址，客户端追加 /chat/completions；本组兼容 llm_base_url |
+| `model` | string | `"qwen-7b"` | 文本/表格抽取模型名称，本组兼容旧键 llm_model |
+| `api_key` | string | `""` | 模型服务密钥；设置读取只返回 configured |
+| `timeout` | integer | `60` | ≥1；单次外部调用超时秒数 |
+| `retry_count` | integer | `3` | ≥1；包含首次请求的最大尝试次数；1 不重试，非 429 的 4xx 不重试 |
+| `max_context_length` | integer | `4096` | ≥1；注入 prompt 的检索证据字符硬上限 |
+| `max_context_tokens` | integer | `4096` | ≥1；最终抽取提示词的本地 Token 估算上限，按当前编码计数并裁剪证据 |
+| `temperature` | number | `0.1` | ≥0；采样温度，非负；供应商可能另有限制 |
+| `top_p` | number/null | `null` | ≥0；≤1；采样概率 0–1，null 时不发送 |
+| `extra_params` | object | `{}` | 对象按键浅合并到模型请求顶层，禁止 model/messages/stream；允许供应商嵌套 extra_body |
 
-#### table_name_validation — 表名校验 LLM（tableing 阶段，独立且可回退）
+#### table_name_validation — 配置参数
 
-本节全部字段可为空（`null`）。为空时回退到 `extraction` 的同名配置，便于表名校验复用主 LLM 又能单独覆写。
-
-| 配置项 | 类型 | 默认值 | 含义 |
+| 配置项 | 类型 | 内置默认 | 范围 / 含义 |
 |---|---|---|---|
-| `llm_base_url` | 字符串 / null | `null` | 为空回退 `extraction.llm_base_url` |
-| `llm_model` | 字符串 / null | `null` | 为空回退 `extraction.llm_model` |
-| `llm_api_key` | 字符串 / null | `null` | 为空回退 `extraction.llm_api_key` |
-| `llm_timeout` | 整数 / null | `null` | 为空回退 `extraction.llm_timeout` |
-| `llm_retry_count` | 整数 / null | `null` | 为空回退 `extraction.llm_retry_count` |
-| `max_context_length` | 整数 / null | `null` | 表名上文取样的字符上限；为空回退 `extraction.max_context_length` |
-| `max_context_tokens` | 整数 / null | `null` | 表名校验上下文 Token 上限；为空回退 `extraction.max_context_tokens` |
-| `max_context_lines` | 整数 / null | `null` | 表格前用于推断表名的上文行数；为空按 `3` |
-| `max_concurrency` | 整数 / null | `null` | 表名校验的并发上限；为空按 `1` |
-| `extra_params` | 对象 / null | `null` | 按键合并到请求顶层；只有未设置 `enable_thinking` 时会继承 extraction 中该键，其它参数不继承 |
+| `base_url` | string/null | `null` | null 或空字符串继承 extraction.base_url |
+| `model` | string/null | `null` | null 或空字符串继承 extraction.model |
+| `api_key` | string/null | `null` | 仅 null 继承 extraction.api_key，空字符串明确不发鉴权 |
+| `timeout` | integer/null | `null` | ≥1；单次表名识别 HTTP 超时秒数；null 继承 extraction.timeout |
+| `retry_count` | integer/null | `null` | ≥1；包含首次请求的最大尝试次数；1 不重试，非 429 的 4xx 不重试；null 继承 extraction.retry_count |
+| `max_context_length` | integer/null | `null` | ≥1；表名前文字符上限；null 继承 extraction.max_context_length |
+| `max_context_tokens` | integer/null | `null` | ≥1；完整表名提示词预算（含固定指令/表格头）；null 继承 extraction.max_context_tokens；超限裁剪，固定内容仍超限则规则回退 |
+| `max_context_lines` | integer/null | `null` | ≥1；null 使用 3 行上文，不继承 extraction |
+| `max_concurrency` | integer/null | `null` | ≥1；旧输入，在未设置 concurrency.task_table_validation 时迁移；设置读取不返回此键 |
+| `temperature` | number/null | `null` | ≥0；表名识别采样温度；null 继承 extraction.temperature |
+| `top_p` | number/null | `null` | ≥0；≤1；null 继承 extraction.top_p；继承后仍为 null 才不发 top_p |
+| `extra_params` | object/null | `null` | 仅 enable_thinking 未设置时继承 extraction 的该键，其他附加参数不继承 |
 
-#### analysis — 逻辑分析
+#### analysis — 配置参数
 
-| 配置项 | 类型 | 默认值 | 含义 |
+| 配置项 | 类型 | 内置默认 | 范围 / 含义 |
 |---|---|---|---|
-| `max_context_tokens` | 整数 | `20000` | judge/custom 最终提示词的本地 Token 估算上限；超限时停止请求，不截断依赖字段证据 |
-| `calc_precision` | 整数 | `2` | `calc` 规则 numexpr 计算结果保留的小数位 |
-| `judge_timeout` | 整数 | `60` | 分析阶段单次 LLM 请求超时（秒）。覆盖 `judge` 与 `custom` 两种规则，正式与调试路径共用；`calc` 走 numexpr 不调模型，不受影响 |
+| `base_url` | string | `""` | 分析模型地址，空值不回退 extraction |
+| `model` | string | `""` | judge/custom 模型名，不回退 extraction |
+| `api_key` | string | `""` | 模型服务密钥；设置读取只返回 configured |
+| `retry_count` | integer | `3` | ≥1；包含首次请求的最大尝试次数；1 不重试，非 429 的 4xx 不重试 |
+| `temperature` | number | `0.1` | ≥0；采样温度，非负；供应商可能另有限制 |
+| `top_p` | number/null | `null` | ≥0；≤1；采样概率 0–1，null 时不发送 |
+| `extra_params` | object | `{}` | 对象按键浅合并到模型请求顶层，禁止 model/messages/stream；允许供应商嵌套 extra_body |
+| `max_context_tokens` | integer | `20000` | ≥1；judge/custom 最终提示词的本地 Token 估算上限；超限时停止请求，不截断依赖字段证据 |
+| `calc_precision` | integer | `2` | ≥0；`calc` 规则 numexpr 计算结果保留的小数位 |
+| `judge_timeout` | integer | `60` | ≥1；分析阶段单次 LLM 请求超时（秒）。覆盖 `judge` 与 `custom` 两种规则，正式与调试路径共用；`calc` 走 numexpr 不调模型，不受影响 |
 
-#### rerank — 检索结果重排（Cohere-compatible）
+#### agent — 配置参数
 
-| 配置项 | 类型 | 默认值 | 含义 |
+| 配置项 | 类型 | 内置默认 | 范围 / 含义 |
 |---|---|---|---|
-| `base_url` | 字符串 | 空字符串 | Rerank API 根地址；客户端追加 `/rerank` |
-| `model` | 字符串 | 空字符串 | Rerank 模型名 |
-| `api_key` | 字符串 | 空字符串 | API 密钥 |
-| `timeout` | 整数 | `30` | 单次请求超时秒数 |
-| `retry_count` | 整数 | `2` | 最大尝试次数，包含首次调用 |
+| `base_url` | string | `""` | Agent 的 OpenAI-compatible 根地址，追加 /chat/completions；空地址/模型会使 /agent/stream 返回 503 |
+| `model` | string | `""` | Agent 工具调用、回答及 PDF 页图共用的模型名；本组不支持 llm_model 或 model_name 别名 |
+| `api_key` | string | `""` | 模型服务密钥；设置读取只返回 configured |
+| `timeout` | integer | `180` | ≥1；单次外部调用超时秒数 |
+| `retry_count` | integer | `2` | ≥1；包含首次请求的最大尝试次数；1 不重试，非 429 的 4xx 不重试 |
+| `temperature` | number | `0.1` | ≥0；采样温度，非负；供应商可能另有限制 |
+| `max_tokens` | integer | `4096` | ≥1；单次模型最大输出 Token |
+| `max_rounds` | integer | `25` | ≥1；≤100；Agent 工具调用轮数上限，达到后尝试禁用工具整理回答 |
+| `context_max_tokens` | integer | `24000` | ≥4000；≤1000000；Agent 预计请求 Token 总预算，包括工具定义与输出开销 |
+| `context_compress_threshold` | integer | `18000` | ≥1000；≤1000000；历史摘要触发阈值，不得大于 context_max_tokens |
+| `context_recent_tool_rounds` | integer | `4` | ≥1；≤50；历史摘要时优先保留的最近完整工具轮数 |
+| `tool_result_max_chars` | integer | `20000` | ≥1000；≤200000；单次工具文本字符上限 |
+| `tool_result_max_tokens` | integer | `10000` | ≥500；≤200000；单次工具文本 Token 上限，同时受字符上限约束 |
+| `extra_params` | object | `{}` | 对象按键浅合并到模型请求顶层，禁止 model/messages/stream；允许供应商嵌套 extra_body |
 
-#### vl_model — 视觉模型抽取（OpenAI 兼容多模态）
+#### rerank — 配置参数
 
-| 配置项 | 类型 | 默认值 | 含义 |
+| 配置项 | 类型 | 内置默认 | 范围 / 含义 |
 |---|---|---|---|
-| `base_url` | 字符串 | `"https://dashscope.aliyuncs.com/compatible-mode/v1"` | VL 模型 API 地址 |
-| `api_key` | 字符串 | `""` | API 密钥 |
-| `model` | 字符串 | `"qwen-vl-max"` | 多模态模型名。示例: `qwen3.5-122b` |
-| `temperature` | 浮点 | `0.1` | 采样温度 |
-| `max_tokens` | 整数 | `4096` | 单次生成的最大 token |
-| `timeout` | 整数 | `180` | 请求超时（秒） |
-| `extra_params` | 对象 | `{}` | 按键合并到请求顶层；可包含供应商要求的嵌套 `extra_body` |
-| `global_max_concurrency` | 整数 | `8` | 全局 VL 调用并发信号量上限（跨所有字段/文件） |
-| `default_max_pixels` | 整数 | `4000000` | 单图默认像素上限，可被字段 `vl_config.max_pixels` 覆盖 |
-| `pdf_storage_dir` | 字符串 | `"uploads"` | 上传 PDF 的持久化目录，VL 抽取直接读取原始字节 |
+| `base_url` | string | `""` | Cohere-compatible 重排服务根地址，客户端追加 /rerank；启用时须配置地址与模型 |
+| `model` | string | `""` | 重排模型名称；本组不支持 llm_model 或 model_name 别名 |
+| `api_key` | string | `""` | 模型服务密钥；设置读取只返回 configured |
+| `timeout` | integer | `30` | ≥1；单次外部调用超时秒数 |
+| `retry_count` | integer | `2` | ≥1；包含首次请求的最大尝试次数；1 不重试，非 429 的 4xx 不重试 |
 
-#### web_search — 网络搜索（博查 Bocha AI，judge 规则使用）
+#### concurrency — 配置参数
 
-| 配置项 | 类型 | 默认值 | 含义 |
+| 配置项 | 类型 | 内置默认 | 范围 / 含义 |
 |---|---|---|---|
-| `base_url` | 字符串 | `"https://api.bochaai.com/v1/web-search"` | 搜索 API 地址 |
-| `api_key` | 字符串 | `""` | API 密钥 |
-| `count` | 整数 | `5` | 默认返回条数（可被规则 `web_search.count` 覆盖） |
-| `summary` | 布尔 | `true` | 是否返回长摘要 |
-| `freshness` | 字符串 | `"noLimit"` | 默认时间范围：`noLimit` / `oneDay` / `oneWeek` / `oneMonth` / `oneYear` |
-| `timeout` | 整数 | `10` | 请求超时（秒） |
-| `retry_count` | 整数 | `2` | 失败重试次数 |
-| `max_result_length` | 整数 | `4000` | 注入 prompt 的搜索文本字符上限，超长从末尾截断 |
-| `max_result_tokens` | 整数 | `4000` | 注入 prompt 的搜索文本 Token 上限，按当前 `tokenizer.encoding` 截断 |
+| `global_llm` | integer | `16` | ≥1；全进程文本模型调用共享池 |
+| `global_embedding` | integer | `8` | ≥1；全进程 Embedding 调用池 |
+| `global_vl` | integer | `8` | ≥1；全进程 VL 调用池，替代旧 global_max_concurrency |
+| `global_rerank` | integer | `8` | ≥1；全进程重排调用池 |
+| `global_table_validation` | integer | `10` | ≥1；全进程表名识别工作池 |
+| `global_extraction` | integer | `8` | ≥1；全进程字段抽取工作池 |
+| `global_analysis` | integer | `8` | ≥1；文件与独立分析规则共用工作池 |
+| `task_table_validation` | integer | `4` | ≥1；单文件表名校验上限 |
+| `task_extraction` | integer | `4` | ≥1；单文件字段抽取上限 |
+| `task_file_analysis` | integer | `4` | ≥1；单文件分析规则上限 |
+| `task_embedding` | integer | `4` | ≥1；单任务向量化上限 |
+| `independent_analysis` | integer | `4` | ≥1；独立分析 item 并发上限，规则还受 global_analysis 约束 |
+| `global_pipeline` | integer | `4` | ≥1；同时持有完整管线令牌的文件数，超限 queued 排队 |
 
-> 搜索失败不致命：占位符替换为失败提示后继续判断。溯源存 `source_refs._web_search`。
+#### vl_model — 配置参数
 
-#### callback — 异步回调
-
-`POST /file/parse` / `retry`（`async` / `sync` 模式）携带 `callback_url` 时，管线每阶段开始、每条 `field_done` / `rule_done`、每阶段 `stage_done` 都会 POST 通知；`POST /analysis/run` 的异步模式同样使用这一超时。回调失败只记 warning，**绝不阻断主流程**，故该值宁短勿长——接收端慢会直接占住管线协程。
-
-| 配置项 | 类型 | 默认值 | 含义 |
+| 配置项 | 类型 | 内置默认 | 范围 / 含义 |
 |---|---|---|---|
-| `timeout` | 浮点 | `2.5` | 单次回调 HTTP 请求超时（秒），必须大于 0 |
+| `base_url` | string | `"https://dashscope.aliyuncs.com/compatible-mode/v1"` | VL 抽取根地址，客户端追加 /chat/completions；与 Agent 模型连接独立 |
+| `api_key` | string | `""` | 模型服务密钥；设置读取只返回 configured |
+| `model` | string | `"qwen-vl-max"` | VL 视觉抽取模型名称；本组不支持 llm_model 或 model_name 别名 |
+| `temperature` | number | `0.1` | ≥0；采样温度，非负；供应商可能另有限制 |
+| `max_tokens` | integer | `4096` | ≥1；单次模型最大输出 Token |
+| `timeout` | integer | `180` | ≥1；单次外部调用超时秒数 |
+| `extra_params` | object | `{}` | 对象按键浅合并到模型请求顶层，禁止 model/messages/stream；允许供应商嵌套 extra_body |
+| `global_max_concurrency` | integer | `8` | ≥1；旧输入，在未设置 concurrency.global_vl 时迁移；设置读取不返回此键 |
+| `default_max_pixels` | integer | `4000000` | ≥1；单图默认像素上限，可被字段 `vl_config.max_pixels` 覆盖 |
+| `pdf_storage_dir` | string | `"uploads"` | 原始 PDF 目录，相对路径以项目根目录为基准；上传/预览/VL/Agent 页图/保留清理共用。改路径不迁移旧文件 |
 
-> `stage_done` 会把整篇 markdown / 全部 chunks 塞进一次 POST，大文档下 2.5s 容易不够。消费端接收慢时调大这里，而不是让事件静默丢失。
+#### web_search — 配置参数
 
-#### storage — PDF 保留治理
-
-治理 `uploads` 下的原始 PDF，**只删物理文件、不动数据库**；被清文件的解析 / 抽取结果仍可查，仅 PDF 预览与 VL 抽取会返回 404。启动时、每 `cleanup_interval_minutes` 分钟、每次上传后各触发一次清理。
-
-| 配置项 | 类型 | 默认值 | 含义 |
+| 配置项 | 类型 | 内置默认 | 范围 / 含义 |
 |---|---|---|---|
-| `max_total_bytes` | 整数 | `0` | PDF 总大小上限（字节），`0` = 不限；超限按最旧 `create_time` 优先淘汰。示例: `10737418240`（10GB） |
-| `max_retention_minutes` | 整数 | `0` | PDF 最长保留时长（分钟），`0` = 不限；超时即删除。示例: `4320`（3 天） |
-| `cleanup_interval_minutes` | 整数 | `10` | 后台清理扫描周期（分钟） |
+| `base_url` | string | `"https://api.bochaai.com/v1/web-search"` | 博查 Web Search 完整 POST URL，客户端不追加路径 |
+| `api_key` | string | `""` | 博查搜索服务密钥；设置读取仅返回 configured；调用发送 Authorization: Bearer <key> |
+| `count` | integer | `5` | ≥1；默认搜索条数，规则或 Agent 工具参数可覆盖；全局配置仅校验正整数，不强加供应商数量上限 |
+| `summary` | boolean | `true` | 是否返回长摘要 |
+| `freshness` | string | `"noLimit"` | 客户端原样传给博查的时间范围字符串；常用 noLimit/oneDay/oneWeek/oneMonth/oneYear，全局配置模型不做枚举校验 |
+| `timeout` | integer | `10` | ≥1；单次外部调用超时秒数 |
+| `retry_count` | integer | `2` | ≥1；包含首次请求的最大尝试次数；1 不重试，非 429 的 4xx 不重试 |
+| `max_result_length` | integer | `4000` | ≥1；注入 prompt 的搜索文本字符上限，超长从末尾截断 |
+| `max_result_tokens` | integer | `4000` | ≥1；注入 prompt 的搜索文本 Token 上限，按当前 `tokenizer.encoding` 截断 |
 
+#### callback — 配置参数
 
-### 12.4 字段提取配置手册
-
-> 对应服务版本 0.3.0
-
-本手册讲**怎么配**字段提取（`extraction_field`）：三类来源（table / text / vl）如何选、
-`search_config` / `vl_config` 各调什么、占位符怎么写、配错了怎么排查。以配方、可直接套用的
-JSON 示例和排错清单为主。
-
-- **字段全清单 / 类型 / 可空性**（`extraction_field` 的每一列）见第 12.6 节。
-- **枚举合法取值**（`source_type` / `table_match_type` / `search_type` / `vl_method`）见第 11 节和第 12.7 节。
-- **接口出入参 / 状态码**（`POST /extraction/fields`、调试接口）见第 4 节。
-- **溯源结构**（`source_refs`、命中片段、bbox、模型自报页码）见第 12.5 节。
-- **逻辑分析**（`<field_result>` 占位符、judge / calc 规则）见第 12.2 节。
-- **进阶字段**（引用其他字段的提取结果 / 按前序字段页码联动取文）见本页 [§6](#6-进阶字段字段引用--页码联动)。
-
----
-
-#### 1. 先选来源类型
-
-一个字段只走一种来源，由 `source_type` 决定，并激活对应的一组配置字段：
-
-| source_type | 子类型 | 适用场景 | 关键配置 |
+| 配置项 | 类型 | 内置默认 | 范围 / 含义 |
 |---|---|---|---|
-| `table` | — | 结构化表格（财报、统计表） | `table_name_pattern`、`table_match_type` |
-| `text` | `search_type=context` | 关键词上下文 | `keywords`、`context_before/after` |
-| `text` | `search_type=section` | 整段章节 | `section_pattern`、`section_match_type` |
-| `text` | `search_type=rule` | 停用词边界精确切片 | `keywords`、`stop_words`、`direction` |
-| `text` | `search_type=chunk_db` | 分块库关键词过滤 | `keywords`、`max_results` |
-| `text` | `search_type=vector_db` | 语义相似检索 | `query_text`、`top_k` |
-| `text` | `search_type=page` | 按页码整片喂 LLM | `page_range`、`max_length` |
-| `vl` | `vl_method=vl_model` | 短文档 / 相关页固定，一次视觉抽取 | `page_range`、`max_pages` |
-| `vl` | `vl_method=vl_progressive` | 长文档、相关页分散，逐批扫描 | `field_hints`、`batch_size`、`page_range` |
-| `vl` | `vl_method=vl_locate` | 长文档，先定位关键页再高清抽取 | `field_hints`、`grid_pages`、`page_range` |
+| `timeout` | number | `2.5` | >0；单次回调 HTTP POST 超时秒数，每次调用现读；失败只记日志，不重试、不影响主任务 |
 
-**怎么选：**
-- 数据在**规整表格**里 → `table`。
-- 数据在**正文文字**里，且能被 MinerU 正确解析成 Markdown → `text`（按下面 6 种检索方式挑）。
-- 数据藏在**扫描图 / 复杂版式 / 跨页**里，文本检索捞不全 → `vl`（直接读 PDF 原图，绕过 Markdown）。
+#### storage — 配置参数
 
-`field_id`（`^[a-zA-Z0-9_]+$`，**全局唯一**）、`field_name`、`enabled`（默认 1）、`priority`
-（默认 0，越小越先）等通用字段各类共用，含义见第 12.6 节的 `extraction_field`。
+| 配置项 | 类型 | 内置默认 | 范围 / 含义 |
+|---|---|---|---|
+| `max_total_bytes` | integer | `0` | ≥0；PDF 总大小上限（字节），`0` = 不限；超限按最旧 `create_time` 优先淘汰 |
+| `max_retention_minutes` | integer | `0` | ≥0；PDF 最长保留时长（分钟），`0` = 不限；下一次清理时删除超过时长的文件 |
+| `cleanup_interval_minutes` | integer | `10` | ≥1；后台清理扫描周期（分钟） |
 
----
+#### settings — 配置参数
 
-#### 2. 表格类（table）
+| 配置项 | 类型 | 内置默认 | 范围 / 含义 |
+|---|---|---|---|
+| `username` | string | `"admin"` | 最短1；最长80；管理员账号 |
+| `password_hash` | string | `""` | Argon2id 密码哈希，仅 YAML 配置 |
+| `password` | string | `""` | 旧明文密码兼容输入，启动迁移为哈希并移除此键 |
+| `session_minutes` | integer | `300` | ≥1；Cookie 从登录起固定有效分钟数，不滑动续期 |
+| `secure_cookie` | boolean | `false` | 是否给 Cookie 设置 Secure |
 
-从解析出的 `<table>` 块里抽数，适合财务报表、数据统计表等结构化内容。
+#### access_control — 配置参数
 
-##### 匹配方式 `table_match_type`
+| 配置项 | 类型 | 内置默认 | 范围 / 含义 |
+|---|---|---|---|
+| `api_keys` | object[] | `[]` | 最多项数200；Key 元数据对象数组，最多 200 条，嵌套字段见下表；完整 Key 不落盘 |
+| `ip_allowlist` | object[] | `[]` | 最多项数200；IP/CIDR 白名单对象数组，最多 200 条，嵌套字段见下表 |
+| `trusted_proxies` | string[] | `[]` | 最多项数50；可信 IP/CIDR 字符串数组，最多 50 项，仅 YAML 可配；逐跳剥离 X-Forwarded-For，不授予接口权限 |
+| `allowed_origins` | string[] | `[]` | 最多项数50；精确 HTTP(S) 来源字符串数组，最多 50 项，仅 YAML 可配；只通过来源检查，不授予身份或 CORS 通配放行 |
 
-| 值 | 说明 | 示例 |
+server/mysql/milvus/settings 通过 YAML 配置，不在普通设置 API 开放组中。access_control.api_keys/ip_allowlist 可经专用访问控制 API 管理，trusted_proxies/allowed_origins 仅 YAML 可配。embedding 只开放 base_url/model/api_key，密钥须走 secrets。旧 table_name_validation.max_concurrency、vl_model.global_max_concurrency 仅在新的对应 concurrency 键缺失时迁移为 task_table_validation/global_vl；analysis.max_concurrency 与 concurrency.task_analysis 已移除，不再迁移。
+
+table_name_validation 的 null 继承有逐字段例外，见上表与 1.7。web_search 用于 judge/custom 和 Agent 联网工具。callback.timeout 每次调用现读，回调失败只记日志、不重试、不影响主流程；stream 不发 HTTP 回调。
+
+storage 只删登记文件的物理 PDF，不删数据库结果，启动/周期/上传后触发。预览在 PDF 缺失时 404；VL 错误的外层 HTTP/流事件取决于调用入口，同步调试可能 200 空值，不能一概写成 HTTP 404。
+
+#### 访问控制条目字段
+
+api_keys/ip_allowlist 条目禁止未知字段，各集合内部要求 id 唯一。以下无默认的必填字段由创建 API 自动生成，手工 YAML 则须完整提供。
+
+| 字段 | 类型 | 默认 / 约束 | 含义 |
+|---|---|---|---|
+| api_keys[].id / ip_allowlist[].id | string | 必填；正则 ^[a-f0-9]{16}$ | 条目 ID |
+| api_keys[].name / ip_allowlist[].name | string | 必填；长度 1–80，非纯空白 | 保存/响应去首尾空白 |
+| api_keys[].enabled / ip_allowlist[].enabled | boolean | true | 启用开关 |
+| api_keys[].key_hash | string | 必填；正则 ^[a-f0-9]{64}$ | 完整 Key 的 SHA256，不保存明文 |
+| api_keys[].hint | string | 必填；正则 ^xj_…[A-Za-z0-9_-]{4}$ | 密钥末 4 位提示 |
+| api_keys[].created_at | datetime string | 必填，含时区 | 创建/重生成时间 |
+| api_keys[].expires_at | datetime string/null | null；非空须含时区 | API 创建须晚于当前时间；YAML 可保存已过期条目，但不能通过鉴权 |
+| ip_allowlist[].network | string | 必填 | IPv4/IPv6 单地址或规范 CIDR；禁止端口，CIDR 地址必须对齐网段起始地址；单地址归一为 /32 或 /128 |
+
+trusted_proxies[] 与 network 使用相同的严格 IP/CIDR 归一化；适用前缀下的 IPv4 映射 IPv6 地址归一为 IPv4。allowed_origins[] 仅接受 http(s)://主机[:端口]（可带末尾 /），拒绝用户信息、通配符、查询、片段和其它路径；域名小写/IDNA 规范化，默认端口省略并去重。allowed_origins 不信任转发头，仅直连对端命中 trusted_proxies 时才解析代理链。
+
+#### 配置优先级与客户端差异
+
+请求 model_config 只覆盖六个允许的模型组，范围见 1.7；不覆盖 Agent、web_search、concurrency，也不写回 YAML。extra_params 的常见优先级为：服务器分组 → 请求分组 → 字段/规则 → 单次调用参数，后一层按键覆盖。VL 也读取抽取字段的附加参数。extra_params 键必须为字符串，除 model/messages/stream 外不设固定供应商白名单；可嵌套 extra_body。合并不递归，后层同名键替换整个值；请求传空对象不会清空服务器已有键。
+
+table_name_validation 仅在本组未设置 enable_thinking 时继承 extraction 的该键，不继承 extraction.extra_body 等其它参数。旧 extraction.enable_thinking/extra_body/llm_extra_body、table_name_validation.extra_body/llm_extra_body、analysis.enable_thinking/extra_body、vl_model.extra_body 不再生效，需手工迁移到 extra_params。兼容别名仅限 embedding.model_name 和 extraction/table_name_validation 的 llm_base_url/llm_model/llm_api_key/llm_timeout/llm_retry_count。YAML 同时提供规范键与旧键时规范键优先；请求级两者冲突会拒绝。
+
+抽取/表名/分析/Agent/VL 追加 /chat/completions，Embedding 追加 /embeddings，Rerank 追加 /rerank，web_search 使用完整 URL。密钥为空时行为有差异：请求级 api_key 显式空字符串不发模型鉴权头；文本客户端未覆盖且服务器密钥为空时保留 Bearer EMPTY 兼容逻辑。正式向量化显式传密钥，空值不发头；其它直接调用 Embedding 客户端的空配置可能使用 EMPTY。Agent/VL/Rerank 空密钥不发头；博查仍组装 Bearer 头。
+
+retry_count 为包含首次请求的最大尝试次数。Agent 已输出任何文字/思考/工具增量后不再自动重试该轮，避免重复输出。VL 没有 retry_count 配置字段，vl_chat 默认最大尝试 3 次。模型/搜索/Rerank 的非 429 HTTP 4xx 通常直接失败；MinerU 不提供这些重试配置。字段空值补充重试是另一层机制。
+
+#### YAML 示例：模型与并发
+
+以下是可合并到配置文件的示例；地址/模型/密钥占位符须替换，省略字段沿用表中默认。内置 server.port 为 8080，手册请求示例采用部署常用的 5019。
+
+```yaml
+server:
+  host: 0.0.0.0
+  port: 5019
+mineru:
+  base_url: http://localhost:8888
+  queue_width: 2
+  parse_timeout: 300
+extraction:
+  base_url: http://localhost:8000/v1
+  model: extract-model
+  api_key: <EXTRACTION_API_KEY>
+  max_context_length: 12000
+  max_context_tokens: 16000
+  top_p: null
+  extra_params:
+    enable_thinking: false
+analysis:
+  base_url: http://localhost:8000/v1
+  model: analysis-model
+  api_key: <ANALYSIS_API_KEY>
+  judge_timeout: 120
+table_name_validation:
+  base_url: null
+  model: null
+  api_key: null
+  max_context_lines: 5
+  top_p: 0.8
+embedding:
+  base_url: http://localhost:8000/v1
+  model: embedding-model
+  api_key: <EMBEDDING_API_KEY>
+  embedding_dim: 1024
+rerank:
+  base_url: http://localhost:8000/v1
+  model: rerank-model
+  api_key: <RERANK_API_KEY>
+concurrency:
+  global_pipeline: 4
+  global_llm: 16
+  global_extraction: 8
+  task_extraction: 4
+  global_analysis: 8
+  task_file_analysis: 4
+  global_vl: 8
+  independent_analysis: 4
+```
+
+#### YAML 示例：Agent、分块、回调与保留策略
+
+```yaml
+chunking:
+  chunk_size: 512
+  chunk_overlap: 50
+  max_chunk_size: 2048
+  length_unit: tokens
+  separators: ["\n\n", "\n", "。", " "]
+tokenizer:
+  encoding: o200k_base
+agent:
+  base_url: http://localhost:8000/v1
+  model: vision-tool-model
+  api_key: <AGENT_API_KEY>
+  max_rounds: 25
+  max_tokens: 4096
+  context_max_tokens: 24000
+  context_compress_threshold: 18000
+  tool_result_max_chars: 20000
+  tool_result_max_tokens: 10000
+vl_model:
+  base_url: http://localhost:8000/v1
+  model: vl-model
+  api_key: <VL_API_KEY>
+  default_max_pixels: 4000000
+  pdf_storage_dir: uploads
+callback:
+  timeout: 2.5
+storage:
+  max_total_bytes: 10737418240
+  max_retention_minutes: 10080
+  cleanup_interval_minutes: 10
+web_search:
+  base_url: https://api.bochaai.com/v1/web-search
+  api_key: <BOCHA_API_KEY>
+  count: 5
+  freshness: noLimit
+```
+
+#### YAML 示例：数据库与访问控制
+
+Key 应通过第 8 章管理接口创建，自动生成哈希与元数据。settings.password 是首次启动的兼容输入，启动后转为 Argon2id 的 password_hash 并移除 password；MySQL/Milvus 的 password 仍用于数据库连接。
+
+```yaml
+mysql:
+  host: localhost
+  port: 3306
+  database: file_parser
+  username: app_user
+  password: <MYSQL_PASSWORD>
+  pool_size: 50
+milvus:
+  host: localhost
+  port: 19530
+  user: root
+  password: <MILVUS_PASSWORD>
+  collection_name: file_chunks
+  index_type: IVF_FLAT
+  metric_type: COSINE
+  nlist: 1024
+settings:
+  username: admin
+  password: <INITIAL_ADMIN_PASSWORD>
+  session_minutes: 300
+  secure_cookie: true
+access_control:
+  api_keys: []
+  ip_allowlist:
+    - id: 0123456789abcdef
+      name: 集成服务器
+      enabled: true
+      network: 192.0.2.8/32
+    - id: fedcba9876543210
+      name: IPv6 内网
+      enabled: false
+      network: 2001:db8::/64
+  trusted_proxies:
+    - 10.0.0.10/32
+  allowed_origins:
+    - https://parser.example.com
+```
+
+secure_cookie: true 用于 HTTPS；本地普通 HTTP 调试设 false。trusted_proxies 只列真实直连反向代理；Uvicorn 仍需 --no-proxy-headers。task_* 小于对应 global_* 才能形成有效单任务限额；mineru.queue_width 大于 global_pipeline 时实际先受管线总闸约束，这两种关系只告警不拒绝。
+
+### 15.4 字段提取配置手册
+
+> 对应服务版本 0.3.0。完整保存请求字段见 4.3；此处列出各 JSON 配置键及实际执行语义。
+
+#### 1. 选择来源、配置版本与实参
+
+| 来源 | 方法 | 前置数据 | 最终模型 |
+|---|---|---|---|
+| table | 表名 exact/fuzzy/contains/llm 匹配 | 已完成 tableing 的 HTML 表格 | extraction LLM；use_llm=0 可返回原文 |
+| text | context/section/rule/chunk_db/bm25/vector_db/page | Markdown；分块方法需 file_chunk；vector_db 还需子块向量 | extraction LLM；use_llm=0 可返回原文 |
+| text（推荐） | hybrid，组合文本 / 表格 / 可选视觉通道 | 各通道对应数据 | 合并证据后一次最终抽取；fallback 采用 VL 时直接用 VL 结果 |
+| vl | vl_model/vl_progressive/vl_locate | 原始 PDF，无需依赖 Markdown 的文字内容 | vl_model 配置的视觉模型 |
+
+普通字段先运行、进阶字段后运行，各组内部受字段并发治理。priority 越小配置顺序越前，回调 / SSE 的完成顺序可不同于配置顺序。不要用 priority 实现普通字段之间的结果依赖。
+
+`POST /extraction/fields` 省略 version 会新增下一版本，指定 version 修改该版本完整配置；并非部分更新。上传 / 重试通过 field_versions 选择版本，调试通过顶层 version 选择。字段配置改动不自动重跑旧文件。
+
+类型实参使用 `<param>year</param>` 等占位符。先在 `/doctype/{type_id}/params` 定义，调用上传 / 重试 / 调试时提供 params；服务器合并默认值并检查未知键、必填缺失和标量类型。实参先渲染，再解析进阶字段引用。
+
+```json
+{"field_id":"year_revenue","field_name":"指定年度收入","source_type":"text","search_type":"context","search_config":{"keywords":["<param>year</param>年营业收入"]},"text_extract_prompt":"提取<param>year</param>年的营业收入：<search_result><param>year</param>年营业收入</search_result>"}
+```
+
+#### 2. 表格配置与匹配词
+
+| 键 | 默认 / 条件 | 含义 |
 |---|---|---|
-| `exact` | 表名完全相同才命中 | `"利润表"` 只匹配名为 `"利润表"` 的表 |
-| `fuzzy` | 相似度 ≥ 80% 即命中 | `"利润表"` 可命中 `"合并利润表"`、`"利润表（续）"` |
-| `contains` | 表名包含指定文字即命中 | `"利润"` 命中所有名字含「利润」的表 |
-| `llm` | 由 LLM 语义判断是否相关 | `"收入相关"` 可命中 `"营业收入明细表"` |
+| table_match_type | contains（运行时兜底） | exact 使用正则 fullmatch；contains 使用正则 search；fuzzy 对普通词用 SequenceMatcher，相似度阈值 0.8，对含正则元字符的词执行正则搜索；llm 按候选表名列表判断 |
+| table_match_keywords | null | 匹配词数组；有值则优先于 table_name_pattern；非 llm 时为 Python 正则，不是全部按字面字符串查找 |
+| table_name_pattern | null | 匹配词后备，同时作为最终搜索占位符 label；空时 label 为“表格” |
+| table_match_max_results | null / 0 不限 | 匹配候选经可选 rerank 后截取的表数 |
+| table_match_prompt | null | llm 自定义匹配模板，非空须含 {table_list}；另可使用 {query}、{quantity_hint} |
+| search_config.ignore_whitespace | false | 匹配时容忍横向排版空格，不去掉换行 / 段落边界；必须为 boolean |
+| table_system_prompt | null | 最终抽取 system prompt |
+| table_extract_prompt | use_llm!=0 时必填 | 含与 table_name_pattern 对应的搜索占位符；系统追加 reason/value/pages 输出约束 |
 
-从严到宽：`exact` < `fuzzy` < `contains` < `llm`。捞不到就往宽调，捞太多杂表就往严调，或改用 `table_match_keywords` / `table_match_max_results` 收敛命中集（见第 12.6 节的 `extraction_field`）。选 `llm` 时匹配提示词可按字段自定义（`table_match_prompt`，留空用系统默认），参见本文内 [§7.4](#74-llm-匹配提示词可配置)。
-
-##### 配方
-
-**① 从利润表取营业总收入**（表名可能带「合并」前缀 → 用 `fuzzy`）：
-
-```json
-{
-  "field_id": "total_revenue",
-  "field_name": "营业总收入",
-  "source_type": "table",
-  "priority": 1,
-  "table_name_pattern": "利润表",
-  "table_match_type": "fuzzy",
-  "table_extract_prompt": "以下是检索到的利润表：\n<search_result>利润表</search_result>\n\n请找到「营业总收入」或「营业收入」对应的金额，仅返回数值（单位：元）。"
-}
-```
-
-**② 多表兜底**（合并报表优先，无则退母公司报表 → 用 `contains` 一网打尽，在 prompt 里排序）：
+exact/fuzzy/contains 不存在对任意表名都成立的严格“从严到宽”顺序。例如普通词“利润表”与“合并利润表”的 SequenceMatcher 相似度为 0.75，默认 fuzzy 阈值 0.8 时不会命中；要匹配前缀表名可使用 contains。
 
 ```json
-{
-  "field_id": "net_profit",
-  "field_name": "净利润",
-  "source_type": "table",
-  "priority": 3,
-  "table_name_pattern": "利润",
-  "table_match_type": "contains",
-  "table_extract_prompt": "以下是利润相关表格：\n<search_result>利润</search_result>\n\n请优先从「合并利润表」提取「净利润」金额；若无合并报表，则从「利润表」提取。仅返回数值。"
-}
+{"field_id":"total_revenue","field_name":"营业总收入","source_type":"table","table_name_pattern":"利润表","table_match_type":"contains","table_match_keywords":["利润表"],"table_match_max_results":2,"table_extract_prompt":"提取营业总收入，金额单位为元：<search_result>利润表</search_result>"}
 ```
 
-**占位符标签 = `table_name_pattern` 的值**：上面 `<search_result>利润表</search_result>` / `<search_result>利润</search_result>` 的标签必须与 `table_name_pattern` 一致，命中表格的内容才会被注入到该占位符处。
+LLM 匹配模板示例（完整可保存配置）：
 
----
+```json
+{"field_id":"revenue_llm","field_name":"合并口径营业收入","source_type":"table","table_name_pattern":"收入报表","table_match_type":"llm","table_match_keywords":["利润表","营业收入"],"table_match_max_results":2,"table_match_prompt":"候选表格：\n{table_list}\n选择与{query}最相关的合并口径表格。{quantity_hint}","table_extract_prompt":"仅从合并口径提取营业收入：<search_result>收入报表</search_result>"}
+```
 
-#### 3. 文本类（text）
+表格 / 章节匹配模板以字符串替换渲染，未知占位符保留，字面 JSON 花括号不需转义；系统追加只输出序号的要求。它不同于 VL 的 str.format 模板。
 
-从正文抽取，`search_type` 决定「怎么把相关文字捞出来喂给 LLM」。六选一：
+#### 3. 文本检索配置
 
-| search_type | 原理 | 占位符标签取值 |
+search_config 是自由 JSON；下表是实现实际读取的参数及兜底，不意味着所有参数都被模型强制校验。非 LLM 关键词 / 章节匹配支持 Python 正则，错误表达式保存时报 422。建议先用流式调试查看真正的候选、提示词和最终值。
+
+| search_type | 配置键、默认值 | 占位符 label / 行为 |
 |---|---|---|
-| `context` | 全文找关键词，取其前后若干字符 | `keywords` 里每个关键词各一个占位符 |
-| `section` | 匹配 Markdown 章节标题，取整段 | `section_pattern` 的值 |
-| `rule` | 找到关键词后扩展到停用词边界，精确切片 | `keywords` 里的关键词 |
-| `chunk_db` | 从预分块（MySQL）按关键词过滤 | `keywords` 里的关键词 |
-| `vector_db` | 查询文本向量化，Milvus 语义召回 | `query_text` 的值 |
-| `page` | 按页码直接切 Markdown 整片喂 LLM | 固定 `page_content` |
+| context | keywords=[]；context_before=200；context_after=200；max_results=5；max_total_results 默认每关键词上限×关键词数；sort_order=relevance；ignore_whitespace=false | 各关键词一个 label；合并重叠窗口并补齐跨窗口表格，按相关度 / 原文 asc / desc 取候选 |
+| section | section_pattern=""；section_match_type 或 match_type=contains；threshold=0.8；max_results=3；sort_order=asc；ignore_whitespace=false；section_match_prompt=null | section_pattern 非空时用它作 label；否则回退章节标题；匹配章节包含其子章节，目录命中尝试映射正文；llm 模板非空须含 {section_list} |
+| rule | keywords=[]；stop_words=["#","##","###","\n\n","\n","。",".","；",";"]；direction=forward；min_length=2；max_length=200；max_results=5；max_total_results 默认每关键词上限×关键词数；sort_order=relevance；ignore_whitespace=false | 各关键词一个 label；forward 向后扩展，backward 向前，both 双向；stop_words 按字面边界；max_length 是每一方向扩展窗口，最终片段不一定恰为该长度 |
+| chunk_db | keywords=[]；兼容 keyword_filter 逗号 / 中文逗号分隔串；max_results 或 top_k=10；max_total_results 默认每关键词上限×关键词数；sort_order=relevance；ignore_whitespace=false | 按各关键词检索父分块；无关键词时取全体分块候选，截断后可能没有可注入的非空 label，推荐明确配置关键词 |
+| bm25 | query_text 字符串或数组；top_k（兼容 max_results）=10；k1=1.5；b=0.75 | 各非空 query 一个 label；按分块快照 BM25 排序，中文连续串切双字词，英文数字按词切分，无需 embedding；top_k 必须正整数，k1 有限且>0，b 在0–1 |
+| vector_db | query_text 字符串或数组；top_k 可选；score_threshold=null；score_ratio 默认 milvus.score_ratio=0.85；未指定上限时由 milvus.max_results=20 兜底 | 各非空 query 一个 label；默认对单文件全部子块向量打分后映射父块，超 max_bruteforce_subchunks=20000 降级 ANN；无子块向量返回空 |
+| page | page_range 需单页“2”或连续区间“2-5”；max_length=30000；进阶联动另支持 page_source_field/max_pages | 固定 page_content；优先读 middle_json 原生逐页投影，旧记录回退 page_mapping，超长末尾截断 |
+| hybrid | strategy=union 或 fallback（保存时必填）；items 非空数组；max_length（兼容 max_total_length）=100000 | 固定“混合检索结果”；详见本节“4. 混合检索 hybrid” |
 
-> 下面每种只列**常用可调项**；`search_config` 是自由 JSON，全部键与默认值见第 12.6 节的 `extraction_field`。
+context/rule/chunk_db 的 max_results 是每关键词数量，不是全请求总数；max_total_results 显式 0 表示不限制全局总数。实际抽取先取候选，再依据服务器 rerank 配置重排 / 截断，所以开启重排时最终顺序可与 sort_order 不同。表格重排使用表名、章节重排使用标题、其它文本重排使用片段正文；重排异常降级原候选顺序。
 
-##### 3.1 上下文检索 `context`
+vector_db 使用默认 COSINE 相似度，越大越相似，score_threshold 是下限，不是 L2 距离上限。它不等价于 `POST /search`：后者直接返回 Milvus 子块命中，字段内部检索返回父分块。旧文件若无当前子块向量，可从 chunking 重试建立索引。
 
-关键词命中点前取 `context_before`（默认 200）字符、后取 `context_after`（默认 200）字符。`max_results`（默认 5）限制条数。多关键词时**每个关键词一个占位符**。
-
-```json
-{
-  "field_id": "company_name",
-  "field_name": "公司名称",
-  "source_type": "text",
-  "search_type": "context",
-  "search_config": {
-    "keywords": ["公司名称", "企业名称", "甲方"],
-    "context_before": 50,
-    "context_after": 100,
-    "max_results": 3
-  },
-  "text_extract_prompt": "请从以下内容提取公司全称：\n<search_result>公司名称</search_result>\n<search_result>企业名称</search_result>\n<search_result>甲方</search_result>\n\n返回完整公司名称，不含简称。"
-}
-```
-
-##### 3.2 章节检索 `section`
-
-匹配 Markdown 标题（如 `# 1.1 经营范围`）并取整段。`section_match_type`（`exact`/`fuzzy`/`contains`/`llm`，默认 `contains`）、`threshold`（fuzzy 阈值 0.8）、`max_results`（默认 3）。选 `llm` 时匹配提示词可按字段自定义（`search_config.section_match_prompt`，留空用系统默认），参见本文内 [§7.4](#74-llm-匹配提示词可配置)。**占位符标签用 `section_pattern` 的值。**
+bm25 / vector_db 的 query_text 会去首尾空白、去重并剔除空串；use_llm!=0 时每个非空 query 均须在 text_extract_prompt 中有同名搜索占位符，否则保存 422。示例：
 
 ```json
-{
-  "field_id": "business_scope",
-  "field_name": "经营范围",
-  "source_type": "text",
-  "search_type": "section",
-  "search_config": { "section_pattern": "经营范围", "section_match_type": "contains", "max_results": 1 },
-  "text_extract_prompt": "以下是经营范围章节：\n<search_result>经营范围</search_result>\n\n请完整提取公司的经营范围描述。"
-}
+{"field_id":"risk_bm25","field_name":"风险因素","source_type":"text","search_type":"bm25","search_config":{"query_text":["经营风险","重大不确定性"],"top_k":5,"k1":1.5,"b":0.75},"text_extract_prompt":"汇总风险：<search_result>经营风险</search_result>\n<search_result>重大不确定性</search_result>"}
 ```
-
-##### 3.3 规则检索 `rule`
-
-找到关键词后按 `direction` 扩展（`forward`=向关键词**之后**扩展，`backward`=向关键词**之前**扩展，`both`=双向；默认 forward），止于最近的停用词，切出一段。默认停用词 `["#", "##", "###", "\n\n", "\n", "。", ".", "；", ";"]`；`min_length`（2）、`max_length`（200）兜底。适合「关键词 + 一小段值」的精确提取。
 
 ```json
-{
-  "field_id": "registration_date",
-  "field_name": "注册日期",
-  "source_type": "text",
-  "search_type": "rule",
-  "search_config": {
-    "keywords": ["成立日期", "注册日期", "设立日期"],
-    "direction": "forward",
-    "stop_words": ["\n", "。", "；", "，"],
-    "max_length": 50
-  },
-  "text_extract_prompt": "从以下内容提取注册日期：\n<search_result>成立日期</search_result>\n<search_result>注册日期</search_result>\n<search_result>设立日期</search_result>\n\n以 YYYY-MM-DD 格式返回。"
-}
+{"field_id":"advantage","field_name":"核心竞争力","source_type":"text","search_type":"vector_db","search_config":{"query_text":"公司的竞争优势","top_k":3,"score_threshold":0.5,"score_ratio":0.85},"text_extract_prompt":"归纳核心竞争力：<search_result>公司的竞争优势</search_result>"}
 ```
 
-##### 3.4 分块库检索 `chunk_db`
-
-从入库的文本分块里按 `keywords` 过滤，`max_results`（默认 10，亦可写 `top_k`）限制分块数。适合「相关内容散落多段、要整段喂 LLM 归纳」的场景。
+文本 page 不支持 all 或逗号列表；这类写法只适用于 VL。配置非法不一定在保存时拦截，运行时可得到空值及 page_range 非法原因。示例：
 
 ```json
-{
-  "field_id": "risk_factors",
-  "field_name": "风险因素",
-  "source_type": "text",
-  "search_type": "chunk_db",
-  "search_config": { "keywords": ["风险", "不确定性"], "max_results": 5 },
-  "text_extract_prompt": "以下是含风险内容的段落：\n<search_result>风险</search_result>\n<search_result>不确定性</search_result>\n\n请总结主要风险因素（不超过 3 条）。"
-}
+{"field_id":"cover_title","field_name":"封面标题","source_type":"text","search_type":"page","search_config":{"page_range":"1-2","max_length":5000},"text_extract_prompt":"提取封面标题：<search_result>page_content</search_result>"}
 ```
 
-##### 3.5 向量检索 `vector_db`
-
-`query_text` 向量化后从 Milvus 召回 `top_k`（默认 5）条最相似分块，`score_threshold`（L2 距离，越小越相似）可选过滤。适合关键词不固定、要「语义找」的抽象字段。**占位符标签用 `query_text` 的值。**
-
-```json
-{
-  "field_id": "core_competitiveness",
-  "field_name": "核心竞争力",
-  "source_type": "text",
-  "search_type": "vector_db",
-  "search_config": { "query_text": "公司的核心竞争力和竞争优势是什么", "top_k": 3, "score_threshold": 0.5 },
-  "text_extract_prompt": "以下是与核心竞争力相关的内容：\n<search_result>公司的核心竞争力和竞争优势是什么</search_result>\n\n请总结公司核心竞争力（不超过 5 条）。"
-}
-```
-
-##### 3.6 按页检索 `page`
-
-不做关键词/语义检索，直接按 `page_range` 把 Markdown 整片切出来喂 LLM。`page_range` 支持 `"all"` / `"1-3"` / `"1-3,5"` / `"2"`；`max_length`（默认 30000）超长时末尾截断。**占位符标签固定为 `page_content`。** 适合「相关信息集中在已知页码」的定点提取。
-
-```json
-{
-  "field_id": "cover_title",
-  "field_name": "封面标题",
-  "source_type": "text",
-  "search_type": "page",
-  "search_config": { "page_range": "1-1", "max_length": 5000 },
-  "text_extract_prompt": "以下是文档首页内容：\n<search_result>page_content</search_result>\n\n请提取封面标题。"
-}
-```
-
----
-
-#### 4. VL 类（vl）
-
-直接读 `uploads/{file_id}.pdf` 渲染成图给视觉模型，**不**依赖 MinerU 的 Markdown、**不**走文本 LLM 二次抽取，由 VL 先输出 reason 再输出 value，直接产出 `{reason, value}` JSON。适合扫描图、复杂版式、跨页信息。
-
-**前置条件：**
-- `configs/config.yaml` 的 `vl_model:` 节配好 `base_url` / `api_key` / `model`（默认 dashscope qwen-vl-max），见第 12.3 节。
-- 文件上传时 PDF 已持久化到 `uploads/{file_id}.pdf`（被 storage 保留策略清掉的文件抽取会 404）。
-
-**三法对比：**
-
-| vl_method | 思路 | VL 调用次数 | 并发 | 适用 |
-|---|---|---|---|---|
-| `vl_model` | 一把梭：指定页全塞 VL | 1 | — | 短文档、相关页固定 |
-| `vl_progressive` | 逐批 + 伪历史累积，模型自判相关性 | 页数/`batch_size` + 1 聚合 | 串行 | 长文档、相关页分散 |
-| `vl_locate` | 两轮：缩略图网格并行定位 → 关键页高清提取 | 页数/`grid_pages` + 1 提取 | 第一轮并行 | 长文档、要快速定位关键页 |
-
-**三法共通：** `vl_extract_prompt` 是最终提取 prompt，**必须含 `reason` 与 `value` 关键字**（大小写不敏感；实际发送时固定要求先输出 reason，再输出 value）；`vl_system_prompt` 可空。后端 `service/vl_service/_defaults.py` 与前端 UI 都预填了默认 prompt，保持默认即可跑通。全局并发上限 `vl_model.global_max_concurrency`（默认 8）。
-
-**三种方法共用的页码配置**（都写在 `vl_config` 里）：
-
-| 键 | 默认 | 含义 |
-|---|---|---|
-| `page_range` | `"all"` | 纳入视野的页，语法同 3.6（`"1-3,5"`）。重复页会自动去重，不重复渲染 |
-| `max_pages` | 不限 | 候选页上限，超出取**前 N 页** |
-| `max_pixels` | 4000000 | 单图像素上限，超出按比例缩 |
-
-`page_range` 对 `vl_progressive` 是「只在这些页里逐批扫」，对 `vl_locate` 是「只在这些页里做网格定位」。
-
-##### 4.1 vl_model（全量）
-
-`vl_config`：无专属键，只用上面的共用页码配置。
-
-```json
-{
-  "field_id": "company_name_vl",
-  "field_name": "企业名称",
-  "source_type": "vl",
-  "vl_method": "vl_model",
-  "vl_config": { "page_range": "1-1", "max_pixels": 4000000 },
-  "vl_extract_prompt": "请基于以上图片提取企业全称。\n请务必先输出 reason，再输出 value；只返回 JSON：{\"reason\": \"在哪一页/位置看到\", \"value\": \"企业全称\"}\n未找到返回：{\"reason\": \"未找到\", \"value\": \"\"}"
-}
-```
-
-##### 4.2 vl_progressive（逐批扫描）
-
-`vl_config`：`field_hints`（必填，人话描述要找什么，如 `"投资金额、签署日期、股东姓名"`）、`batch_size`（每批页数，默认 2）、`max_pixels`。可选 `batch_prompt_template` 覆盖批次 prompt，**自定义时必须含占位符** `{history}` `{field_hints}` `{page_label}` `{total_pages}`；另可选用 `{scan_scope}`（限页时展开为扫描范围说明，全文时为空串，老模板不含它也不报错）。注意 `{total_pages}` 恒为**文档总页数**，不是本次扫描页数。
-
-```json
-{
-  "field_id": "contract_summary",
-  "field_name": "合同关键信息",
-  "source_type": "vl",
-  "vl_method": "vl_progressive",
-  "vl_config": { "field_hints": "签署日期、签约方、合同金额、有效期", "batch_size": 2 },
-  "vl_extract_prompt": "基于以上累积摘要，综合整理合同关键信息。\n请务必先输出 reason，再输出 value；只返回 JSON：{\"reason\": \"分别在哪些页看到\", \"value\": \"日期/签约方/金额/有效期，多项用分号分隔\"}"
-}
-```
-
-##### 4.3 vl_locate（缩略图定位 + 高清提取）
-
-`vl_config`：`field_hints`（必填）、`grid_pages`（每张网格图页数，默认 6）、`grid_cols`（列数，默认 3）、`max_concurrent`（第一轮并行上限，默认 20，与全局并发取小）、`key_pages_limit`（关键页上限，默认 6）、`fallback_pages`（一页未命中时回退取前 N 页，默认 3）、`max_pixels`。可选 `locate_prompt_template` 覆盖定位 prompt，**自定义时必须含占位符** `{field_hints}` `{page_labels}` `{position_map}` `{grid_rows}` `{grid_cols}`。
-
-> `key_pages_limit` 与共用的 `max_pages` 是**两个阶段**的约束，不要混淆：`max_pages` 管定位**之前**扫几页缩略图，`key_pages_limit` 管定位**之后**看几页高清。`fallback_pages` 取的是**候选页**的前 N 个（限了第 11-15 页就兜底看 11、12，不是文档第 1、2 页）。
-
-```json
-{
-  "field_id": "total_assets_vl",
-  "field_name": "资产总额",
-  "source_type": "vl",
-  "vl_method": "vl_locate",
-  "vl_config": { "field_hints": "资产总额、负债总额、净利润", "grid_pages": 6, "grid_cols": 3, "key_pages_limit": 6 },
-  "vl_extract_prompt": "请从以上高清财报页提取「资产总额」金额。\n请务必先输出 reason，再输出 value；只返回 JSON：{\"reason\": \"看到的页码与位置\", \"value\": \"金额（含单位）\"}\n未找到返回：{\"reason\": \"未找到\", \"value\": \"\"}"
-}
-```
-
-> **模板转义坑：** 自定义 `batch_prompt_template` / `locate_prompt_template` 由后端 `str.format()` 渲染，模板里想输出**字面** `{` `}`（如 JSON 花括号）必须写成 `{{` `}}`，否则渲染报错。
-
----
-
-#### 5. use_llm 开关（text / table）
-
-`use_llm`（默认 1）**只对 text / table 生效**，vl 恒需模型、不读此开关。置 `0` 时检索照常跑、`source_refs` 照常构建，但**跳过占位符校验与 LLM 调用**，直接把各标签检索原文用 `\n---\n` 拼成 `value`，`reason` 固定为「未启用 LLM，直接返回检索原文」。
-
-用途：只想拿到「命中的原文片段」而不需要模型加工时（后续自己处理，或交给 逻辑分析）。此时提取 prompt 的占位符必填要求被放宽（可留空）。前端字段表单有「使用 LLM 提取」勾选框（VL 时隐藏）。
-
----
-
-#### 6. 进阶字段（字段引用 + 页码联动）
-
-普通字段各自独立抽取；**进阶字段**（`is_advanced=1`）在**全部普通字段抽完之后**才执行，
-它的检索配置可以引用前面已抽出来的值。典型场景：先抽出「甲方公司名」，再用这个名字去正文里
-定位「该公司的注册资本」。
-
-**两条硬规则：**
-1. 进阶字段**只能引用普通字段**（不支持进阶引用进阶）。引用了不存在或本身是进阶的字段 → 保存 **400**。
-2. `depend_fields` 由服务端扫描配置自动算出，**请求里传什么都会被覆盖**；`GET /extraction/fields` 回传它。
-
-##### 6.1 字段引用 `<field_result>字段ID</field_result>`
-
-在进阶字段的配置里写占位符，抽取前会被替换为被引用字段的**提取值**。支持的位置：
-
-| 位置 | 例 |
-|---|---|
-| `search_config` 里的字符串值 | `query_text` / `section_pattern` |
-| `search_config` 里的字符串列表 | `keywords` / `stop_words` |
-| `table_match_keywords` | 表格匹配词 |
-| 各类提示词 | `text_extract_prompt` / `table_extract_prompt` / `*_system_prompt` / `vl_extract_prompt` |
-| `vl_config` | `field_hints` / `batch_prompt_template` / `locate_prompt_template` |
-| `vl_config.page_source_field` | 页码来源字段 ID（不是占位符，直接填 field_id） |
-
-```json
-{
-  "field_id": "registered_capital",
-  "field_name": "注册资本",
-  "source_type": "text",
-  "is_advanced": 1,
-  "search_type": "context",
-  "search_config": {
-    "keywords": ["<field_result>party_a</field_result>"],
-    "context_after": 60,
-    "max_results": 3
-  },
-  "text_extract_prompt": "从 <search_result><field_result>party_a</field_result></search_result> 中提取注册资本"
-}
-```
-
-被引用字段没抽到值（空串）时，该引用被替换为空串；列表类配置（`keywords` 等）里因此变空的项**会被剔除**，
-避免空关键词命中全文。注意 `<search_result>` 标签名同样会被替换 —— 上例最终标签是「甲方公司名的值」，
-与检索关键词一致，占位符才对得上。
-
-##### 6.2 页码联动（`search_type=page`）
-
-让进阶字段只读「前一个字段所在的那几页」：
-
-```json
-{
-  "field_id": "capital_by_page",
-  "source_type": "text",
-  "is_advanced": 1,
-  "search_type": "page",
-  "search_config": {
-    "page_source_field": "party_a",
-    "max_pages": 3,
-    "max_length": 30000
-  },
-  "text_extract_prompt": "从 <search_result>page_content</search_result> 提取注册资本"
-}
-```
-
-- `page_source_field`：来源**普通**字段的 `field_id`。取它的 **`source_pages`（可用页码）** 派生区间
-  `[min, max]`，**覆盖**手填的 `page_range`。`source_pages` = 模型自报页（参见本文内 §7.3）优先，模型没自报时
-  自动回落到程序从 `source_refs` 算出的命中页。
-- `max_pages`：区间跨度上限，超了就从最小页起收敛（如来源页 `[3, 7]` + `max_pages=3` → 取 `3-5`）。
-- 来源字段**既没有模型自报页、也没有任何检索命中页**（如抽取失败）→ 该进阶字段才失败。
-  让来源字段的 prompt 要求返回 `pages` 仍是**推荐做法** —— 模型自报页通常比检索命中页更聚焦，
-  派生出的区间更窄、更准。
-
-**VL 的页码联动**：`source_type=vl` 的进阶字段把 `page_source_field` 写在 `vl_config` 里（不是 `search_config`），
-三种 `vl_method` 都支持。与 text 的区别是**取离散页而非连续区间** —— 来源页为 `[3, 9, 15]` 时 VL 只渲染第 3、9、
-15 页，不看中间页（VL 按页出图，跳页零代价）。`max_pages` 同样写在 `vl_config` 里，超出时取前 N 页。联动**覆盖**
-手填的 `page_range`；来源字段无任何可用页码时该进阶字段才失败（与 text 一致）。
-
-> 溯源里的 `_page_link.pages_from` 会标明这次联动用的是模型自报页（`"model"`）还是命中页兜底（`"refs"`）。
-
-```json
-{
-  "field_id": "seal_by_page",
-  "source_type": "vl",
-  "is_advanced": 1,
-  "vl_method": "vl_locate",
-  "vl_config": {
-    "page_source_field": "party_a",
-    "max_pages": 3,
-    "field_hints": "公章、骑缝章"
-  },
-  "vl_extract_prompt": "判断这几页是否盖章，请先输出 reason，再输出 value；输出 JSON {\"reason\", \"value\"}"
-}
-```
-
-##### 6.3 溯源与调试
-
-进阶字段的解析过程会写进 `source_refs`（与检索 ref 同级）：
-
-| 键 | 内容 |
-|---|---|
-| `_resolved_refs` | `{被引用 field_id: 实际填入的值}` |
-| `_page_link` | 页码联动溯源。text `page` 检索：`{source_field, model_pages, mode:"range", derived_range: [start,end], capped}`；VL：`{source_field, model_pages, mode:"discrete", derived_pages: [...], capped}` |
-
-调试接口 `POST /extraction/test/stream` 对进阶字段会**先推一个 `resolved_refs` 事件**再进入常规流程；
-非流式 `POST /extraction/test` 则在响应里多回一个 `resolved_refs` 字段。两者读的都是该文件
-**已落库**的普通字段结果，所以要先完整跑过一次提取。
-
-##### 6.4 上游字段没抽到值会怎样
-
-引用被替换为空串 → 关键词被剔除 / 占位符标签变空 → 检索必然落空。此时进阶字段**记为失败**
-（与普通字段一致，不会出现「成功但值为空」），`reason` 会点名是哪个上游字段没取到值，
-后端同时打一条 warning 日志。
-
-为避免留下悬空引用，还有三道保护：
-
-| 动作 | 行为 |
-|---|---|
-| 删除被进阶字段引用的普通字段 | **409**；确需删除加 `?force=true` |
-| 把被引用的普通字段改成进阶字段 | **400**（会绕过「进阶只能引用普通」的不变量） |
-| 禁用被引用的普通字段 | 放行，但返回消息里提示引用方会解析为空 |
-| 复制 / 导入时没带上被引用的字段 | 占位符原样保留，并记入响应的 `missing_dependencies` |
-
-复制类型（`copy_from`）/ 导出 / 导入时，占位符与 `page_source_field` 会按新旧 `field_id` 映射**自动重写**，
-副本之间互不影响。
-
----
-
-#### 7. 占位符规范
-
-##### 7.1 `<search_result>标签</search_result>`（检索结果）
-
-用于 `text_extract_prompt` / `table_extract_prompt`。**标签内容不是随便写的**，必须与检索配置对应，命中内容才会被注入到该占位符：
-
-| 来源 | 标签取什么 |
-|---|---|
-| table | `table_name_pattern` 的值 |
-| text · context / rule / chunk_db | `keywords` 里的每个关键词（各一个占位符） |
-| text · section | `section_pattern` 的值 |
-| text · vector_db | `query_text` 的值 |
-| text · page | 固定 `page_content` |
-
-无命中时占位符被替换为 `（未找到 '标签' 的相关内容）`，LLM 仍会执行、通常返回空值。
-
-##### 7.2 校验规则（配错即 422）
-
-| 配置 | 规则 |
-|---|---|
-| `text_extract_prompt` | 含 ≥1 个 `<search_result>标签</search_result>`（`use_llm=0` 放宽） |
-| `table_extract_prompt` | 含 ≥1 个 `<search_result>标签</search_result>`（`use_llm=0` 放宽） |
-| `vl_extract_prompt` | 含 `reason` 与 `value` 关键字（大小写不敏感；实际发送时固定要求先 reason 后 value）；`source_type=vl` 时必填，`use_llm` **不**放宽 |
-| `vl_method` | `source_type=vl` 时必填 |
-| `batch_prompt_template`（vl_progressive 自定义时） | 含 `{history}` `{field_hints}` `{page_label}` `{total_pages}` |
-| `locate_prompt_template`（vl_locate 自定义时） | 含 `{field_hints}` `{page_labels}` `{position_map}` `{grid_rows}` `{grid_cols}` |
-| `table_match_prompt`（`table_match_type=llm` 且非空时） | 含 `{table_list}` |
-| `search_config.section_match_prompt`（`section_match_type=llm` 且非空时） | 含 `{section_list}` |
-
-##### 7.3 让模型自报参考页码（可选）
-
-text / table 抽取时，可在 prompt 里要求 LLM 除 `reason` / `value` 外再返回 `pages`（参考到的页码整数数组）。后端归一化后作为**顶层 `pages` 字段**下发（不再放进 `source_refs`），并落库到 `extraction_result.model_pages` 列。
-
-即使不要求 `pages`，接口也恒有一个顶层 `source_pages` 字段 —— 模型自报页优先、程序命中页兜底，前端 PDF 定位（📍）跳的就是它。要求 `pages` 的价值在于**更聚焦**：检索常命中多页，模型自报的通常只有真正引用的那一两页，进阶字段页码联动据此派生的区间也更窄。细节见第 12.5 节第 7 小节。
-
-##### 7.4 LLM 匹配提示词（可配置）
-
-表格匹配（`table_match_type=llm`）与章节匹配（`section_match_type=llm`）的提示词可按字段自定义。**留空即用系统默认模板**，不配也能跑。
-
-**提示词分两段**
-
-| 段 | 内容 | 谁来写 |
-|---|---|---|
-| 用户可编辑段 | 说明「要找什么、怎么找」，即下面配置的模板 | 用户（可留空用默认） |
-| 系统固定段 | 输出格式指令：`只返回序号，不要输出其他内容。例如：2 或 1,3` | 系统恒定追加到模板末尾，**用户改不到** |
-
-输出格式段之所以不开放：匹配结果靠正则抓响应里的整数序号解析，模板若被改成「返回 JSON」，解析器会把 JSON 里的其它数字一并当成序号，命中集直接错乱。同理，模板里也不要要求模型解释理由或输出表名。
-
-**存储位置（两者不对称）**
-
-| 匹配类型 | 存哪 | 空值含义 |
-|---|---|---|
-| 表格 | `extraction_field.table_match_prompt`（独立列） | 用系统默认模板 |
-| 章节 | `search_config.section_match_prompt`（JSON 内的键） | 用系统默认模板 |
-
-**可用占位符**
-
-| 占位符 | 表格匹配 | 章节匹配 |
-|---|---|---|
-| `{table_list}` / `{section_list}` | **必填**，候选表格清单（`序号. 表名`） | **必填**，候选章节清单（`序号. 章节号 标题`） |
-| `{query}` | `table_match_keywords` 用顿号连接（无关键词时回退 `table_name_pattern`） | `section_pattern` 的值 |
-| `{quantity_hint}` | 按 `table_match_max_results` 生成的数量约束句 | 按 `search_config.max_results`（默认 3）生成 |
-
-候选列表占位符缺失即 **422**（模型看不到候选清单，匹配无从谈起）；`{query}` / `{quantity_hint}` 可选，**章节默认模板未使用 `{quantity_hint}`**，需要约束数量自己加进模板即可。渲染用字符串替换而非 `str.format()`，故模板里的字面 `{` `}` **无需转义**、未知占位符原样保留（这点与 VL 的 `batch_prompt_template` / `locate_prompt_template` 不同）。
-
-```json
-{
-  "field_id": "total_revenue",
-  "field_name": "营业总收入",
-  "source_type": "table",
-  "table_match_type": "llm",
-  "table_match_keywords": ["利润表", "收入"],
-  "table_match_max_results": 2,
-  "table_match_prompt": "以下是文档中所有表格的名称和序号列表：\n\n{table_list}\n\n请找出与「{query}」最相关的**合并口径**报表，母公司报表一律排除。{quantity_hint}"
-}
-```
-
-进阶字段的匹配模板里同样可以写 `<field_result>字段ID</field_result>` 引用普通字段的提取值（参见本文内 [§6](#6-进阶字段字段引用--页码联动)），复制 / 导出 / 导入时占位符会随新字段 ID 重映射。
-
-**默认模板从哪拿**：`GET /extraction/match-prompt-defaults` 下发 `section` / `table` / `output_instruction` / `vl_batch` / `vl_locate` 五个默认值（见第 4 节）。前端据此渲染而不硬编码副本，避免副本落后于后端、被用户一保存就固化进库。
-
-**前端在哪配**：字段表单的匹配方式选到「LLM 匹配」后出现 `▸ LLM 匹配高级设置` 折叠按钮，**默认收起**；展开后是提示词文本框 + 「↺ 恢复默认」+ 占位符说明 + 只读展示的系统固定输出段。已存过自定义模板的字段初始即展开。
-
-
-
----
-
-#### 8. 端到端范例（财报场景 · 提取部分）
-
-一次配好一组字段，供后续逻辑分析引用（分析规则的配法参见本文内 第 12.2 节）：
+context、section、rule、chunk_db 的保存配方：
 
 ```json
 [
-  {
-    "field_id": "company_name",
-    "field_name": "公司名称",
-    "source_type": "text",
-    "priority": 0,
-    "search_type": "context",
-    "search_config": { "keywords": ["公司名称", "公司全称"], "context_before": 20, "context_after": 100 },
-    "text_extract_prompt": "从以下内容提取公司全称：\n<search_result>公司名称</search_result>\n<search_result>公司全称</search_result>\n\n仅返回公司名称。"
-  },
-  {
-    "field_id": "total_revenue",
-    "field_name": "营业总收入",
-    "source_type": "table",
-    "priority": 1,
-    "table_name_pattern": "利润表",
-    "table_match_type": "fuzzy",
-    "table_extract_prompt": "以下是利润表：\n<search_result>利润表</search_result>\n\n请提取「营业总收入」或「营业收入」金额，仅返回数值（单位：元）。"
-  },
-  {
-    "field_id": "net_profit",
-    "field_name": "净利润",
-    "source_type": "table",
-    "priority": 2,
-    "table_name_pattern": "利润表",
-    "table_match_type": "fuzzy",
-    "table_extract_prompt": "以下是利润表：\n<search_result>利润表</search_result>\n\n请提取「净利润」或「归属于母公司股东的净利润」金额，仅返回数值（单位：元）。"
-  },
-  {
-    "field_id": "total_assets",
-    "field_name": "资产总计",
-    "source_type": "table",
-    "priority": 3,
-    "table_name_pattern": "资产负债表",
-    "table_match_type": "contains",
-    "table_extract_prompt": "以下是资产负债表：\n<search_result>资产负债表</search_result>\n\n请提取「资产总计」或「资产合计」金额，仅返回数值（单位：元）。"
-  }
+ {"field_id":"company_name","field_name":"公司名称","source_type":"text","search_type":"context","search_config":{"keywords":["公司名称","企业名称"],"context_before":20,"context_after":100,"max_results":3,"max_total_results":6,"ignore_whitespace":true},"text_extract_prompt":"提取全称：<search_result>公司名称</search_result>\n<search_result>企业名称</search_result>"},
+ {"field_id":"business_scope","field_name":"经营范围","source_type":"text","search_type":"section","search_config":{"section_pattern":"经营范围","section_match_type":"contains","max_results":1},"text_extract_prompt":"完整提取经营范围：<search_result>经营范围</search_result>"},
+ {"field_id":"registration_date","field_name":"注册日期","source_type":"text","search_type":"rule","search_config":{"keywords":["成立日期"],"direction":"forward","stop_words":["\n","。","；"],"max_length":50},"text_extract_prompt":"返回YYYY-MM-DD日期：<search_result>成立日期</search_result>"},
+ {"field_id":"risk_chunks","field_name":"风险分块","source_type":"text","search_type":"chunk_db","search_config":{"keywords":["风险"],"max_results":5},"text_extract_prompt":"总结风险：<search_result>风险</search_result>"}
 ]
 ```
 
-保存用 `POST /extraction/fields`（逐条 upsert，按 `field_id` 全局唯一）。跨文档类型复用时用 `POST /doctype/{type_id}/copy_from` 复制，占位符会随字段自动重映射；相关接口细节已在本文 `/extraction` 与 `/doctype` 章节列出。
+该数组是多个配置配方；保存时逐个对象 POST /extraction/fields，不支持直接提交数组。
 
----
+#### 4. 混合检索 hybrid
 
-#### 9. 常见错误与排查
+所有通道按 items 顺序执行；union 汇总多路证据，按 chunk_id、table_index、坐标 / 文本去重，再做一次统一提取。fallback 采用第一个有检索证据 / 值的通道，其后标记 skipped；它不是在最终 LLM 抽取失败后再换路重试。
 
-##### 9.1 保存报 422（占位符）
-
-对照 §7.2。最常见：
-- text/table 的提取 prompt 忘了写 `<search_result>标签</search_result>`，或标签与检索配置对不上（如 vector_db 标签没用 `query_text` 的值）。
-- vl 的 `vl_extract_prompt` 里没有 `reason` / `value` 字样。
-- 自定义 VL 模板缺占位符，或字面花括号没转义成 `{{ }}`（§4.3）。
-
-##### 9.2 提取结果为空
-
-多半是**没检索到内容**，而非 LLM 出错。逐步排查：
-1. 用 `POST /extraction/test`（同步）或 `POST /extraction/test/stream`（SSE）传 `file_id` + `field_id`/`config` 调试，看返回的 `search_results` / `llm_input` 是不是空——占位符被替换成了「未找到」就说明检索没命中。
-2. table：`table_match_type` 从严放宽（`exact` → `fuzzy` → `contains`），或确认表名是否被 tableing 阶段正确识别（看文件详情的表格页）。
-3. text：确认 `keywords` / `section_pattern` / `query_text` 在文档里确实存在；关键词太生僻或写法不一致时多给几个近义词。
-4. 文档本身是扫描图、Markdown 里根本没有该文字 → 改用 `vl`。
-
-##### 9.3 VL 抽取报 404 / 无输出
-
-- `uploads/{file_id}.pdf` 不存在：文件未成功上传，或被 `storage` 保留策略按容量/时长清理了。重新上传即可，保留策略见第 12.3 节。
-- 相关页没渲进去：检查 `page_range`（vl_model）或加大 `grid_pages` / `key_pages_limit`（vl_locate）、`batch_size`（vl_progressive）。
-
-##### 9.4 抽出来的值不是纯数字 / 后续计算出错
-
-在提取 prompt 里明确要求「仅返回数值，不含单位和千分位」。数值字段被 逻辑分析 的 calc 规则引用时，非数字字符会导致计算失败——排查用 `POST /analysis/test` 看 `input_values`。
-
-> 调试接口的完整出入参已在本文 `/extraction` 章节列出；`search_results` 的形态随 `source_type` / `search_type` 变化，VL 字段的 `llm_output` 即最终 `extracted_value`（直出 JSON）。
-
-
-### 12.5 `source_refs` 溯源结构与页码定位
-
-> 对应服务版本 0.3.0
-
-`source_refs` 是每条**字段提取结果**与**逻辑分析结果**携带的溯源对象，回答「这个值 / 结论从 PDF 哪里得来」——命中的原始片段、注入 LLM 的全文、命中页码、PDF 高亮框、以及（judge 规则的）联网搜索来源。本节说明 `source_refs` 结构与页码定位；相关接口、回调和示例也已合并到本文档中。
-
-前置阅读：异步回调契约（事件序列、payload 形态）、字段提取配置、逻辑分析配置。
-
-> **核心结论**：`source_refs` 的形状**随字段 `source_type` 三分**（text / table / vl），页码散落在 **4 个位置**、格式**不统一**（string / int[]、单值 / 区间 / null），**没有一个全局字段能一把梭拿页码**。消费方必须**先按 `_vl` / `_tables` 键分流布局，再按布局取对应页码字段**，全程走容错。§9 是页码规则，§10 提供可直接抄的归一函数，§11 是容错清单。
->
-> 实现位置：页码映射 `utils/page_mapping.py`（`build_page_mapping` / `lookup_page_num` / `lookup_bboxes`）；抽取组装 `service/extraction_service.py`（`_build_text_source_refs` / `_build_table_source_refs` / `_extract_page_field` / `extract_vl_field`）；分析嵌套 `service/analysis_service.py`（`run_analysis`）。
-
----
-
-#### 1. source_refs 出现在哪
-
-同一套结构在下列所有场景出现，取页码逻辑通用：
-
-| 场景 | 位置 | 落库 |
+| 键 | 类型 / 默认 | 约束与说明 |
 |---|---|---|
-| 字段提取结果 | `GET /file/{id}/extraction` → `results[i].source_refs` | `extraction_result.source_refs` |
-| 逻辑分析结果 | `GET /file/{id}/analysis` → `results[i].source_refs` | `analysis_result.source_refs`（嵌套依赖字段，参见本文内 §8） |
-| 回调 `field_done` | `data.source_refs` | extracting 单字段 |
-| 回调 `rule_done` | `data.source_refs` | analyzing 单规则（嵌套） |
-| 回调 `stage_done` | `data.results[i].source_refs` | extracting / analyzing 阶段汇总 |
-| SSE 调试流 | 同上 | `/extraction/test/stream`、`/analysis/test/stream` |
+| strategy | string，必填 | union / fallback |
+| max_length | integer，100000 | 合并证据字符预算；兼容 max_total_length，运行时至少1 |
+| items | object[]，必填 | 非空；每项执行摘要写入 _hybrid.items |
+| items[].id | string，必填 | 非空，数组内唯一 |
+| items[].source_type | string，必填 | text / table / vl |
+| items[].method | string，必填 | text：前述七种非 hybrid 方法；table：table_match（兼容 table）；vl：三种 VL 方法 |
+| items[].config | object，默认{} | text 对应 search_config；table 对应表格配置键（兼容 keywords/match_type/max_results）；VL 可直接用视觉方法配置，也可嵌套 vl_config 并提供 vl_extract_prompt/vl_system_prompt |
 
-> **抽取失败的字段** `source_refs` 直接是 `null`，没有任何溯源与页码。任何取值前先判空。
+union 不允许 VL；fallback 最多一个 VL 通道。最终 use_llm!=0 的 prompt 必须包含固定占位符 `<search_result>混合检索结果</search_result>`。文本和表格通道只返回原始证据；VL 通道自身已经产出最终抽取值，采用它后不再经过文本 LLM 二次抽取。某路异常会记为 error 并继续；所有通道无证据得到空结果，最终模型调用失败按字段失败处理。
 
----
+union 配方：
 
-#### 2. 三种布局与分流判定
-
-`source_refs` 的形状随字段 `source_type` 分三种布局，页码位置各不相同。**必须先分流，再取页码**，判定按**固定顺序**（顺序不能乱）：
-
-```python
-def classify_source_refs(refs):
-    if refs is None:
-        return "none"          # 失败字段 / 无溯源 → 无页码
-    if not isinstance(refs, dict):
-        return "unknown"       # 理论上不会出现，容错
-    if "_vl" in refs:
-        return "vl"            # VL 视觉抽取（§6）
-    if "_tables" in refs:
-        return "table"         # 表格抽取（§5）
-    return "text"              # 文本抽取（§4，其余顶层 key 均为检索关键词 label）
+```json
+{"field_id":"revenue_union","field_name":"营业收入多源合并","source_type":"text","search_type":"hybrid","search_config":{"strategy":"union","max_length":20000,"items":[{"id":"正文","source_type":"text","method":"context","config":{"keywords":["营业收入"],"max_results":3}},{"id":"报表","source_type":"table","method":"table_match","config":{"table_name_pattern":"利润表","table_match_type":"contains","table_match_keywords":["利润表"]}}]},"text_extract_prompt":"核对正文和报表后提取营业收入：<search_result>混合检索结果</search_result>"}
 ```
 
-| 布局 | 判定键 | 顶层 key | 页码在哪 |
+fallback 配方：
+
+```json
+{"field_id":"signature_fallback","field_name":"签署日期兜底抽取","source_type":"text","search_type":"hybrid","search_config":{"strategy":"fallback","items":[{"id":"正文","source_type":"text","method":"context","config":{"keywords":["签署日期"]}},{"id":"视觉","source_type":"vl","method":"vl_locate","config":{"page_range":"all","field_hints":"签署日期、盖章页","key_pages_limit":3,"vl_extract_prompt":"提取签署日期，返回reason和value。"}}]},"text_extract_prompt":"提取签署日期：<search_result>混合检索结果</search_result>"}
+```
+
+调试新增 hybrid_start / hybrid_item_start / hybrid_item_progress / hybrid_item_done / hybrid_done；通道状态见 4.7。summary 内 hit_count 是命中证据数，adopted_count 是真正加入合并证据的条数，二者可因去重 / 字符预算不同。source_refs 允许文本 ref 和 _tables 同时存在。
+
+#### 5. VL 三种方法配置
+
+三种方法直接读取原始 PDF，vl_extract_prompt 必须含 reason 与 value 关键字。page_range 支持 all、单页、区间、逗号组合（例如“1-3,5”），超出文档的页过滤，重复页去重。max_pages 限制候选扫描页数；三个方法均使用该范围。
+
+| 配置键 | 默认 | 方法与含义 |
+|---|---|---|
+| page_range | all | 三种方法，候选页范围 |
+| max_pages | null | 三种方法，候选页上限，按已排序候选前 N 页 |
+| max_pixels | 取运行时 vl_model.default_max_pixels，模型默认4000000 | 三种方法，单张图像像素上限 |
+| field_hints | 空串 | progressive / locate，描述要找什么；强烈建议提供，当前保存模型未强制必填 |
+| batch_size | 2 | progressive，每批扫描页数 |
+| batch_prompt_template | null | progressive，自定义模板须含 {history}/{field_hints}/{page_label}/{total_pages}；另可用 {scan_scope} |
+| grid_pages | 6 | locate，每张缩略图网格页数 |
+| grid_cols | 3 | locate，网格列数 |
+| max_concurrent | 20 | locate，定位并发上限，另受服务器 VL 全局并发池限制 |
+| thumb_scale | 0.75 | locate，缩略图渲染缩放倍率 |
+| key_pages_limit | 6 | locate，定位结果进入高清提取的关键页上限 |
+| fallback_pages | 3 | locate，无定位命中时采用候选范围前 N 页 |
+| locate_prompt_template | null | locate，自定义模板须含 {field_hints}/{page_labels}/{position_map}/{grid_rows}/{grid_cols} |
+| page_source_field | null | 进阶字段，按普通字段的可用页码派生离散候选页 |
+
+上述 vl_config 自由 JSON 参数并非全部有保存时范围校验，请使用正整数页数、合理缩放等有效值。自定义 VL 模板通过 str.format 渲染，字面 JSON 花括号须写成 {{ 与 }}；total_pages 始终是原 PDF 总页数。
+
+三法完整配方（数组逐项保存）：
+
+```json
+[
+ {"field_id":"company_vl","field_name":"视觉企业名称","source_type":"vl","vl_method":"vl_model","vl_config":{"page_range":"1-2","max_pixels":4000000},"vl_extract_prompt":"提取企业全称，先reason后value，只返回JSON。"},
+ {"field_id":"contract_summary","field_name":"合同关键信息","source_type":"vl","vl_method":"vl_progressive","vl_config":{"page_range":"all","field_hints":"签署日期、签约方、合同金额","batch_size":2},"vl_extract_prompt":"结合逐批摘要总结合同要素，先reason后value，只返回JSON。"},
+ {"field_id":"seal_date","field_name":"盖章签署日期","source_type":"vl","vl_method":"vl_locate","vl_config":{"page_range":"1-3,10-15","field_hints":"签署日期、印章","grid_pages":6,"grid_cols":3,"key_pages_limit":3,"fallback_pages":2},"vl_extract_prompt":"提取签署日期，先reason后value，只返回JSON。"}
+]
+```
+
+VL 的 pages 为 []；source_pages 从 _vl.key_pages 推导。progressive 的 key_pages=null，不能把 target_pages 或全篇页数虚构为确定的引用页；target_pages 只说明扫描范围。无相关批次时 progressive 可能不执行最终聚合调用。
+
+PDF 物理文件被清理后，PDF下载接口为404；字段抽取本身通常产出失败值 / 原因，VL调试流发error，不保证HTTP404。
+
+#### 6. use_llm、空值重试与模型参数
+
+use_llm=0 对 text/table 跳过最终提取提示词校验和最终抽取模型，保留检索及溯源；若使用 llm 匹配 / rerank 仍可能调外部模型。value 是按 label 拼接的原文，reason 固定为“未启用 LLM，直接返回检索原文”，pages=[]。
+
+empty_retry_enabled=true 时，正常结果 value 为 null、空串或全空白会重新执行整个字段；empty_retry_count 是追加次数，默认2、范围1–10。数值0、布尔false不属于空值。模型异常不按空值追加；hybrid 内部通道不会叠加多层预算。追加尝试温度在原有效温度上固定 +0.1，上限1，并不逐次累加。
+
+```json
+{"field_id":"capital_retry","field_name":"注册资本","source_type":"text","search_type":"context","search_config":{"keywords":["注册资本"]},"text_extract_prompt":"提取金额：<search_result>注册资本</search_result>","empty_retry_enabled":true,"empty_retry_count":2,"extra_params":{"temperature":0.1,"top_p":0.8}}
+```
+
+模型参数优先级：服务器模型配置 < 本请求 model_config 分组 < 指标 extra_params（按键浅合并）。指标配置不能覆盖 model/messages/stream 这些请求结构键。流式重试会保留各次搜索 / prompt / 模型增量并发 retry 事件，只发布最终 result/done，调用方不要把每次模型增量都当最终抽取值。
+
+#### 7. 进阶引用与页码联动
+
+is_advanced=1 才解析 `<field_result>field_id</field_result>`，只能引用同类型普通字段。服务端扫描实际配置计算 depend_fields；删除或改变被引用普通字段类别时同时检查当前与历史版本引用。禁用依赖字段放行但消息带警告。
+
+```json
+{"field_id":"capital_by_company","field_name":"甲方注册资本","source_type":"text","is_advanced":1,"search_type":"context","search_config":{"keywords":["<field_result>party_a</field_result>"],"context_after":100},"text_extract_prompt":"从<search_result><field_result>party_a</field_result></search_result>提取注册资本。"}
+```
+
+text page 联动将 source_pages 的最小到最大值转为连续区间，max_pages 限制跨度；VL 联动只取离散页，max_pages 限制页数。均以模型页优先、命中页兜底，覆盖手工 page_range；无任何可用页时失败。保存前请先创建同类型普通 party_a 字段。
+
+```json
+{"field_id":"capital_by_page","field_name":"甲方所在页注册资本","source_type":"text","is_advanced":1,"search_type":"page","search_config":{"page_source_field":"party_a","max_pages":3,"max_length":30000},"text_extract_prompt":"提取注册资本：<search_result>page_content</search_result>"}
+```
+
+```json
+{"field_id":"seal_by_page","field_name":"甲方所在页印章","source_type":"vl","is_advanced":1,"vl_method":"vl_locate","vl_config":{"page_source_field":"party_a","max_pages":3,"field_hints":"印章、签署日期"},"vl_extract_prompt":"判断是否盖章，先reason后value，只返回JSON。"}
+```
+
+hybrid 中 text/page 或 VL 通道也可配置 page_source_field，分别派生连续 / 离散页，按通道 id 写 _hybrid_page_links。普通进阶溯源写 _resolved_refs、_page_link（source_field/source_pages/pages_from/mode/derived_range或derived_pages/capped），缺值引用另写 _empty_refs。
+
+上游引用为空时列表里因引用变空的关键词会剔除；如果该字段仍从其它有效关键词取得证据或值，不应笼统判断必然失败。最终成功判定结合实际值与真实命中引用，不以来源元数据对象非空作为成功依据。
+
+#### 8. 输出、占位符与排错
+
+服务器为 text/table 追加外层单对象 reason/value/pages 输出约束，不应在 prompt 要求多个并列外层对象；value 内部可以是数组 / 对象，API 通常序列化为字符串。模型自报 pages 归一后存 model_pages；source_pages 读取时推导，见溯源手册。
+
+所有关键词 / query 的 label 必须与 prompt 对应。表格 label 为 table_name_pattern 或“表格”，page 固定 page_content，hybrid 固定“混合检索结果”。全部无命中时生产抽取一般直接空结果；有其它路命中而某个占位符缺失时，该占位符替换成“未找到”文字；调试流可展示其实际请求。
+
+排查顺序：先确认文件产物与 PDF 存在，再检查已选版本和类型实参，查看流式 search_results / prompt.user_prompt / llm_response.raw_response；hybrid 先看每路状态与 adopted_count。不要把同步 llm_output 当作原始模型JSON，也不要把同步 table 的全部表格预览误认为最终命中集。
+
+### 15.5 `source_refs` 溯源结构与页码定位
+
+> 对应服务版本 0.3.0。
+
+#### 1. 先读顶层页码，再查看具体证据
+
+字段结果查询、文件完整详情、field_done 与 extracting 阶段汇总中的字段结果均提供 pages 与 source_pages；只想跳页时优先读 source_pages，不必遍历溯源。调试 SSE 各分支 result 结构不同，不能笼统保证具有 source_pages，见4.7。
+
+| 字段 | 类型 | 含义 | 存储与边界 |
 |---|---|---|---|
-| **text** | 无 `_vl` / `_tables` | 检索关键词 label（page 检索固定 `page_content`）+ `_texts` | `refs[label][i].page_num`（string） |
-| **table** | 含 `_tables` | 固定 `_tables` + `_texts` | `refs._tables[i].page_num`（string） |
-| **vl** | 含 `_vl` | 固定 `_vl` | `refs._vl.key_pages`（int[] / null） |
+| pages | integer[] | text/table 模型自报的实际参考页，1起始、去重升序 | 落库 model_pages；VL、use_llm=0、未返回时[]；模型范围串最多展开50页，跨度超过50时回退起始页 |
+| source_pages | integer[] | 有效 pages 优先；无则从真实 source_refs 推导命中页 | 输出时现算，不落库；键恒存在于完整字段结果，但可以为[] |
+| source_refs | object/null | 原文证据、坐标、高亮框、提示词注入文本、视觉 / 混合 / 进阶来源 | 无引用或失败可为null；有元数据不代表有真实命中 |
 
----
-
-#### 3. 特殊键（`_` 前缀）一览
-
-顶层所有 `_` 开头的 key 都是**元数据**，遍历 text 命中时应统一跳过（§10 的取页函数用 `label.startswith("_")` 自动跳过）。全清单：
-
-| 键 | 出现布局 | 类型 | 含义 | 含页码 |
-|---|---|---|---|:--:|
-| `_texts` | text / table | `{label: string}` | 各 label 实际注入占位符的完整文本 | 否 |
-| `_tables` | table | `[ref]` | 表格命中 ref 数组（key 固定，**不是**关键词） | 是（`ref.page_num`） |
-| `_vl` | vl | `{method,total_pages,key_pages,target_pages,pages_capped,...}` | VL 视觉抽取元信息；`target_pages`=本次纳入视野的页（1-indexed），`pages_capped`=是否因 `max_pages` 截断 | 是（`key_pages` / `target_pages`） |
-| `_model_pages` | **已废弃**（仅存量数据） | `int[]` | 模型自报参考页。已提升为顶层 `pages`（参见本文内 §7），API 输出时剔除；仅直接读库可能见到 | 是（模型自报） |
-| `_web_search` | analysis judge（可选） | `{query,results,error?}` | 联网搜索溯源（参见本文内 §8） | 否（外部网页） |
-| `_resolved_refs` | 进阶字段（`is_advanced=1`，可选） | `{field_id: string}` | 各 `<field_result>` 引用实际填入的值 | 否 |
-| `_page_link` | 进阶字段 + `page` 检索联动（可选） | `{source_field,source_pages,pages_from,mode:"range",derived_range,capped}` | 由来源字段可用页码派生的**连续取文区间** | 是（`source_pages` / `derived_range`） |
-| `_page_link` | 进阶字段 + VL 联动（可选） | `{source_field,source_pages,pages_from,mode:"discrete",derived_pages,capped}` | 由来源字段可用页码派生的**离散目标页**（VL 按页出图，不看中间页） | 是（`source_pages` / `derived_pages`） |
-| `bboxes` | text / table 的**单条 ref 内**（可选，非顶层） | `[{page_num:int,bbox,page_size}]` | PDF 块级高亮框（参见本文内 §9.4） | 是（int，恒单页） |
-
-> `_resolved_refs` / `_page_link` 是**进阶字段**的解析溯源，与该字段自身的检索 ref 并存（进阶字段解析完仍走普通抽取核心，布局判定不变）。`_page_link` 的 `mode` 键区分两种形态：`"range"`（text `page` 检索，连续区间）/ `"discrete"`（VL，只看这几页）；`pages_from` 标记页码来自模型自报（`"model"`）还是程序命中页兜底（`"refs"`）。配置方法见第 12.4 节第 6 小节。
-
-> 存量老数据可能缺 `text` / `_texts` / `bboxes` / `_vl.target_pages` / `_vl.pages_capped` / `_page_link.mode` / `_page_link.pages_from` 等键（老 `page_mapping` 无 bbox，重新解析后才有；无 `mode` 时按 `"range"` 解读）——消费方一律用 `.get()` 容错，缺键不代表整条无效。反过来，存量数据还可能**多**一个 `_model_pages`（已提升为顶层 `pages`，API 输出会剔除）。
-
----
-
-#### 4. text 类布局
-
-```jsonc
-{
-  "投资估算":  [ {ref}, {ref} ],   // key = 检索关键词 label，value = 命中数组
-  "总投资":    [ {ref} ],
-  "_texts": { "投资估算": "...", "总投资": "..." }   // 注入 prompt 的全文，非页码，跳过
-}
+```json
+{"field_id":"company_name","value":"示例科技有限公司","reason":"第3页明确写出公司全称。","pages":[3],"source_pages":[3],"source_refs":{"公司名称":[{"type":"context","start_pos":1000,"end_pos":1040,"page_num":"3","text":"公司名称：示例科技有限公司"}],"_texts":{"公司名称":"【第3页】公司名称：示例科技有限公司"}}}
 ```
 
-**取页码：**遍历顶层，**跳过所有 `_` 开头的 key**，其余每个 value 是 ref 数组，逐条读 `ref["page_num"]`：
+旧记录的模型页码可能在 source_refs._model_pages，读取经 read_model_pages 兼容提升到 pages；对外source_refs剔除该旧键。直接查库仍可能看到。
 
-```python
-for label, refs_list in source_refs.items():
-    if label.startswith("_"):        # 跳过 _texts / _model_pages 等元数据
-        continue
-    for ref in refs_list:
-        page = ref.get("page_num", "")   # "3" / "3-5" / ""
-```
+#### 2. 来源布局及特殊键
 
-##### 4.1 单条 text ref 的完整结构
+不同来源允许同时出现，尤其 hybrid union 可能既含文本 ref 又含 _tables。应遍历全部真实 ref，不要遇到 _tables 就提前返回。
 
-```jsonc
-{
-  "type": "context",              // 检索方式：context/section/rule/chunk_db/vector_db/page
-  "start_pos": 5120,              // markdown 全文起始位置
-  "end_pos": 5680,                // markdown 全文结束位置
-  "page_num": "3",                // ★页码（string），来源参见本文内 §4.2
-  "chunk_id": "xxx",              // 仅 chunk_db/vector_db 有
-  "chunk_index": 7,               // 仅 chunk_db/vector_db 有
-  "text": "命中的原始片段...",     // 注入 prompt 的原文
-  "bboxes": [                     // 可选，块级框，内部另有 int 页码，参见本文内 §9.4
-    {"page_num": 3, "bbox": [88.0, 120.5, 507.3, 680.2], "page_size": [595.0, 842.0]}
-  ]
-}
-```
-
-##### 4.2 text 类 page_num 的两条来源（关键）
-
-| 检索方式（`ref.type`） | `page_num` 来源 | 说明 |
+| 键 | 值类型 | 来源与含义 |
 |---|---|---|
-| `chunk_db` / `vector_db` | 检索结果自带（取自 `file_chunk.page_num`） | chunking 阶段已算好，直接透传 |
-| `context` / `section` / `rule` | `lookup_page_num(page_mapping, start_pos, end_pos)` 实时反查 | 由 `start_pos`/`end_pos` 反查 `page_mapping`，可能跨页 `"3-5"` |
-| `page` | 回填字段配置的 `page_range` 原串 | 参见本文内 §4.4，不是算出来的 |
+| 任意检索 label | ref[] | text：关键词 / 章节模式 / query_text；page固定page_content；union 的文本label可加通道id前缀 |
+| _tables | ref[] | 表格真实证据；虽然以_开头，仍必须参与证据与页码汇总 |
+| _texts | {label:string} | 各路实际注入提示词的文本，含页码标记并可能被字符 / Token预算裁剪；与未裁剪的ref.text不必逐字相同 |
+| _vl | object | 视觉模型 method / total_pages / key_pages / target_pages / pages_capped / vl_total_tokens 等 |
+| _hybrid | object | strategy / items / 可选selected_item；记录通道执行与采用状态 |
+| _resolved_refs | {field_id:string} | 进阶字段引用实际填入值 |
+| _page_link | object | 单一路径页码联动 source_field/source_pages/pages_from/mode/derived_range或derived_pages/capped |
+| _hybrid_page_links | {item_id:object} | 混合通道各自页码联动，与_page_link结构相同 |
+| _empty_refs | string[] | 进阶字段中未取得值的依赖ID |
+| _params | object | 已渲染的类型实参 |
+| _web_search | object | judge/custom外部网页来源，不含PDF页码 |
+| _model_pages | integer[] | 旧数据兼容键，新API输出剔除 |
 
-> 对消费方而言**无需关心是哪条来源**——统一读 `ref["page_num"]` 即可。上表只解释「为什么同是 text 类，页码格式可能是单值也可能是区间」。
+特殊元数据都不能当 ref 数组；_tables 是例外，属于真实引用。兼容存量数据时，应允许缺少 text、bboxes、page_nums、mapping_quality、target_pages 等可选键。
 
-##### 4.3 `lookup_page_num` 反查算法（背景，了解即可）
+#### 3. text 与 table 的单条 ref
 
-`context/section/rule` 的页码由此函数产出（`utils/page_mapping.py`）：
-
-1. `page_mapping` 是 `[{start_pos, end_pos, page_num, bbox?, page_size?}]`，按 `start_pos` 升序。
-2. 对 `start_pos` 数组 `bisect_right - 1` 定位命中片段起点所在块 → `page_start`。
-3. 同法定位 `end_pos` → `page_end`。
-4. `page_start == page_end` → 返回 `"3"`；否则返回 `"3-5"`。
-5. `page_mapping` 为空 → 返回 `""`。
-
-##### 4.4 特例：`page` 检索方式
-
-当 `ref.type == "page"`（字段配置用「按页码切片」检索），布局仍是 text，但 label 固定为 `page_content`，`page_num` **直接回填字段配置的 `page_range` 原始字符串**：
-
-```jsonc
-{
-  "page_content": [
-    { "type": "page", "page_range": "5-8", "page_num": "5-8",
-      "start_pos": 8000, "end_pos": 24000, "length": 16000,
-      "truncated": false, "text": "...整页切片..." }
-  ],
-  "_texts": { "page_content": "..." }
-}
-```
-
-- `page_num` 就是配置的 `page_range`，格式取决于用户怎么填（常参见本文内 `"5"` / `"5-8"`；理论上可能有逗号列表，按 §10 的 `parse_page_num_str` 兜底解析）。
-- **page 方式的 ref 不含 `bboxes`**（整页切片无块级坐标），只能靠 `page_num` 跳页。
-
----
-
-#### 5. table 类布局
-
-```jsonc
-{
-  "_tables": [                    // ★ key 固定是 "_tables"，不是关键词
-    {
-      "type": "table",
-      "table_index": 1,
-      "table_name": "投资估算表",
-      "start_pos": 5120,
-      "end_pos": 6890,
-      "page_num": "12",           // ★页码（string），直取 file_table.page_num
-      "text": "表格名称: 投资估算表\n<table>...</table>",
-      "bboxes": [                 // 可选，整表框，内部 int 页码参见本文内 §9.4
-        {"page_num": 12, "bbox": [88.0, 120.5, 507.3, 680.2], "page_size": [595.0, 842.0]}
-      ]
-    }
-  ],
-  "_texts": { "投资估算表": "..." }
-}
-```
-
-**取页码：**读 `source_refs["_tables"]` 数组，逐条 `ref["page_num"]`：
-
-```python
-for ref in source_refs.get("_tables", []):
-    page = ref.get("page_num", "")   # "12" / ""，来自 file_table.page_num
-```
-
-- table 类页码**恒直取** `file_table.page_num`（tableing 阶段落库），不走反查。
-- 单表一般单页，但表名与内容跨页时 `file_table.page_num` 也可能是 `""` 或含区间，仍用 `parse_page_num_str` 兜底。
-
----
-
-#### 6. vl 类布局（无 page_num，读 key_pages）
-
-```jsonc
-{
-  "_vl": {
-    "method": "vl_locate",        // vl_model / vl_progressive / vl_locate
-    "total_pages": 48,            // PDF 总页数
-    "key_pages": [12, 13, 15],    // ★页码在这里：int 数组（1-indexed）
-    "vl_total_tokens": 8421,
-    "batches_with_info": null     // 仅 vl_progressive 出现
-  }
-}
-```
-
-**取页码：**读 `source_refs["_vl"]["key_pages"]`，**已是 int 数组、1-indexed、无需解析**：
-
-```python
-vl = source_refs["_vl"]
-pages = vl.get("key_pages")       # [12,13,15] 或 None
-if pages is None:
-    # vl_progressive：全文扫描，未定位具体页 → 用 total_pages 兜底或标记「全篇」
-    pages = list(range(1, vl["total_pages"] + 1))
-```
-
-| `method` | `key_pages` 取值 | 含义 |
+| 单条ref键 | 类型 | 条件与说明 |
 |---|---|---|
-| `vl_model` | 配置 `page_range` 解析后的页（1-indexed int[]） | 指定页整体喂 VL |
-| `vl_locate` | 缩略图定位命中的关键页（去重排序，受 `key_pages_limit` 截断；定位不到回退前 `fallback_pages` 页） | 真正高清提取的页 |
-| `vl_progressive` | **`null`** | 逐批扫全篇，不定位具体页；需页码请用 `total_pages` 兜底 |
+| type | string | context/section/rule/chunk_db/bm25/vector_db/page/table |
+| start_pos、end_pos | integer/null | Markdown原文半开区间坐标；page原生投影不保证具有该坐标 |
+| text | string | 该条裸原文；table含“表格名称: …”前缀 |
+| page_num | string/integer | 常规文本与表格多为字符串“3”/“3-5”/空；page逐页ref为整数 |
+| page_nums | integer[]，可选 | 常规文本跨页时精确逐页集合，优先于宽泛范围串 |
+| chunk_id、chunk_index | string、integer，可选 | chunk_db/bm25/vector_db分块来源 |
+| table_index、table_name | integer、string，可选 | table来源 |
+| bboxes | object[]，可选 | 命中的PDF块级高亮框，真实逐页，未必精确到每个字符 |
+| bboxes[].page_num | integer | PDF真实页码，从1开始 |
+| bboxes[].bbox | number[4] | [x0,y0,x1,y1]，与page_size使用同一坐标体系 |
+| bboxes[].page_size | number[2] | 原PDF页宽、高，用于按显示尺寸缩放高亮框 |
 
-> ⚠️ vl 类**没有** `page_num` 字段，也**没有** `bboxes`；`source_refs["_vl"]["page_num"]` 会 KeyError。vl 类同样**不产生** `_model_pages`（VL 不走 `{reason,value,pages}` 文本解析）。
+text常规布局：
 
----
-
-#### 7. 顶层 `pages` / `source_pages`（页码不再藏在 source_refs 里）
-
-页码是**与 `value` / `reason` 平级的顶层字段**，不在 `source_refs` 内部：
-
-```jsonc
-{
-  "field_id": "project_name",
-  "value": "某某产业园建设项目",
-  "reason": "第3页「项目概况」段落明确写明项目全称",
-  "pages": [3],                     // ★模型自报参考页（可能为 []）
-  "source_pages": [3],              // ★可用页码（键恒存在，值可能为 []）
-  "source_refs": { ... }            // 纯溯源，不含页码汇总
-}
+```json
+{"注册资本":[{"type":"context","start_pos":5120,"end_pos":5680,"page_num":"3-4","page_nums":[3,4],"text":"注册资本：1000万元。","bboxes":[{"page_num":3,"bbox":[88,120.5,507.3,150.2],"page_size":[595,842]},{"page_num":4,"bbox":[88,72,507,95],"page_size":[595,842]}]}],"_texts":{"注册资本":"【第3页】注册资本：\n【第4页】1000万元。"}}
 ```
 
-| 字段 | 含义 | 何时为空 |
-|---|---|---|
-| `pages` | **模型自报**：LLM 输出 `{reason, value, pages}` 里的 `pages`，即「我得出该值实际参考了哪几页」 | 模型未返回 / 解析失败 / `use_llm=0` / VL 类 |
-| `source_pages` | **可用页码**：`pages` 非空时等于它，否则回落到程序从 `source_refs` 算出的命中页 | 两者皆无（失败字段 / 检索无命中 / `vl_progressive`） |
+table布局：
 
-**关键约定：**
-
-- **两者都是已展开的 `int[]`**（1-indexed、去重升序）。**不会出现 `"12-15"` 这类区间串** —— 后端 `parse_page_num_str` 已把 `ref.page_num` 的区间展开为逐页。
-- **`source_pages` 保证「键一定存在」，不保证「非空」**。消费方可以少写遍历逻辑，但仍要判空。
-- 区间展开有上限：单个区间串最多取前 **5** 页（`_MAX_SOURCE_PAGE_SPAN`），`"1-200"` → `[1,2,3,4,5]`。`bboxes[].page_num` 与 `page_nums` 是真实逐页数据，**不受此限**。
-- 要区分「模型真的说了参考哪页」与「程序推出来的页」，读 `pages`；只想跳转 / 展示，读 `source_pages`。
-- 前端提取卡片把两者分别渲染为「模型自报页码」「实际参考页码」两行，PDF 定位（📍）直接跳 `source_pages` 首项。
-
-**`source_pages` 的计算规则**（后端 `collect_ref_pages`，每条 ref 按精度降序取第一个可用来源）：
-
-1. `ref["bboxes"][i]["page_num"]` —— 已是 int、恒单页，最精确
-2. `ref["page_nums"]` —— 跨页命中时逐页算好的 int 数组
-3. `ref["page_num"]` —— int 或 str，str 走区间展开
-
-vl 类另读 `_vl.key_pages`。`_` 前缀的元数据键一律跳过。
-
-> **存量数据**：本次改动前落库的结果，模型自报页码存在 `source_refs["_model_pages"]` 里。后端读取时会自动兼容（`read_model_pages`）并提升到顶层 `pages`，**对外输出的 `source_refs` 已剔除该键**。直接读库的消费方仍可能看到它。
-
----
-
-#### 8. analyzing 规则的 source_refs（嵌套依赖字段）
-
-分析规则（`judge` / `calc`）本身**不产生新页码**，它的溯源是**把每个依赖字段的抽取 source_refs 原样嵌进来**（`analysis_service.py:run_analysis`）：
-
-```jsonc
-{
-  "uuid-field-1": { /* 字段1 的完整抽取 source_refs（text/table/vl 三种布局之一）*/ },
-  "uuid-field-2": { /* 字段2 的完整抽取 source_refs */ },
-  "_web_search": {                                  // 可选：judge 联网搜索溯源，无 PDF 页码
-    "query": "拼接后的搜索词",
-    "results": [ {"name": "...", "url": "...", "siteName": "...",
-                  "datePublished": "...", "summary": "..."} ],
-    "error": "搜索失败提示"                          // 仅失败时出现
-  }
-}
+```json
+{"_tables":[{"type":"table","table_index":1,"table_name":"资产负债表","start_pos":5120,"end_pos":6890,"page_num":"12","text":"表格名称: 资产负债表\n<table>...</table>","bboxes":[{"page_num":12,"bbox":[88,120,507,680],"page_size":[595,842]}]}],"_texts":{"资产负债表":"【第12页】表格名称: 资产负债表\n<table>...</table>"}}
 ```
 
-**取页码：**遍历 `source_refs`，跳过 `_web_search`，剩下每个 value 就是一个字段的抽取 source_refs，**递归套用 §2–§7 的逻辑**（复用 §10 的 `pages_of_extraction`）。
+chunk_db/bm25/vector_db通常使用分块自带page_num；context/section/rule通过原文坐标查page_mapping；table读file_table.page_num。page_mapping使用有界锚点，不应将任意空白区间无条件归属上一个锚点的页面；未知时页码可为空。
 
-- `_web_search` 溯源里**没有 PDF 页码**（是外部网页），只有 `url` / `siteName` 等。
-- 依赖字段若抽取失败（source_refs 为 null），它不会进规则的 source_refs → 天然跳过。
-- `input_values`（依赖字段取值）与 `source_refs` 是两个字段，前者是值、后者是溯源。
+#### 4. page 检索的三种ref形态
 
----
+文本page_range仅单页或连续区间；“all”与“1,3,5”不是文本page方法的合法输入。优先使用middle_json原生页面投影，再回退旧page_mapping。
 
-#### 9. 页码的类型与格式（完整说明规则）
-
-##### 9.1 页码出现的全部位置（总览）
-
-| # | 事件 / 接口 | 路径 | 类型 | 说明 |
-|---|---|---|---|---|
-| 1 | `stage_done`(tableing) / `GET /file/{id}/tables` | `tables[i].page_num` | **string** | 表格所在页，直取 |
-| 2 | `stage_done`(chunking) / `GET /file/{id}/chunks` | `chunks[i].page_num` | **string** | 分块所在页，直取 |
-| 3 | `field_done` / extracting 结果 | `source_refs` 内（§4/§5/§6） | **string / int[]** | 逐条 ref 的溯源页码，随布局分 3 种 |
-| 3′ | `field_done` / extracting 结果 | **顶层 `source_pages`**（§7） | **int[]** | ★**首选**：已归一展开的可用页码，键恒存在 |
-| 3″ | `field_done` / extracting 结果 | **顶层 `pages`**（§7） | **int[]** | 模型自报参考页（text/table，可能为 `[]`） |
-| 4 | `rule_done` / analyzing 结果 | `source_refs[field_id]` 内（§8） | 同 #3 | 嵌套依赖字段的抽取 source_refs |
-
-> **位置 3′ 是取页码的首选** —— 后端已做完区间展开、去重排序、模型页优先与命中页兜底，消费方直接读即可，不必自己遍历 `source_refs`（位置 3 只在需要逐条溯源时才用）。位置 4 的分析结果**没有**顶层页码字段，仍需按 §10 自行汇总。
-
-> `parsing` 阶段 `stage_done.data.page_mapping` 是**原始映射表**（文本位置 → 页码），不是某条数据的页码，通常无需直读；它是位置 1/3/4 反查页码的底层数据。
-
-##### 9.2 string 页码的取值与统一约定
-
-位置 1 / 2 / 3(text,table) / 4 的 `page_num` 统一是**字符串**：
-
-| 取值样例 | 含义 | 处理 |
+| 路径 | 关键字段 | 说明 |
 |---|---|---|
-| `"12"` | 单页 | `int("12")` |
-| `"12-15"` | 跨页区间（含首尾） | 按 `-` split，展开成 `[12,13,14,15]` |
-| `"5-8"` | page 检索回填的 `page_range` 原串 | 同上；也可能是 `"1,3,5"` 等自定义格式 |
-| `""` | 取不到（无 `file_content` / `page_mapping` 为空 / 该 chunk 无页码） | 视为「未知页」，**不可强转 int** |
+| middle_json投影 | page_num为int；source_pages:int[]；mapping_quality="middle_json"；text/length/bboxes | 每页一条，不保证start_pos/end_pos；具备原生PDF页及块框 |
+| page_mapping逐页切片 | page_num为int；start_pos/end_pos/length/text；可选bboxes | 每页一条，与原文坐标对应 |
+| 旧映射低置信整段回退 | page_num为原page_range字符串；start_pos/end_pos/length/truncated/text；可能leading_unmapped=true | 无法给未知前导文本断言单页归属时保留范围ref |
 
-**统一约定：**
+```json
+{"page_content":[{"type":"page","page_range":"3-4","length":8,"page_num":3,"source_pages":[3],"text":"第3页业务概况。","bboxes":[],"mapping_quality":"middle_json"},{"type":"page","page_range":"3-4","length":8,"page_num":4,"source_pages":[4],"text":"第4页业务范围。","bboxes":[],"mapping_quality":"middle_json"}],"_texts":{"page_content":"【第3页】第3页业务概况。\n---\n【第4页】第4页业务范围。"}}
+```
 
-- 所有页码 **1-indexed**（第 1 页 = `1`，解析时 `page_idx + 1`），直接对应 PDF 第几页，无需 +1/-1。
-- string 页码**禁止直接 `int()`**：先判空、再判 `-`，统一走 §10 的 `parse_page_num_str`。
-- 需要「命中页集合」时归一成 `List[int]`。
-- 位置 3(vl) 没有 `page_num`，页码在 `_vl.key_pages`，是 **int 数组（1-indexed）或 null**（§6）。
+ref.text可能保存完整页原文，_texts才是实际受max_length / 模型预算限制后注入的内容；不能根据ref.text推断全部文字均已发给模型。page并非必然没有bboxes。
 
-##### 9.3 直取页码：tableing / chunking
+#### 5. VL溯源与扫描范围
 
-这两处最简单，`page_num` 就在数组元素上，直接读（均为 string，可能 `""` 或区间，仍用 `parse_page_num_str` 归一）：
+```json
+{"_vl":{"method":"vl_locate","total_pages":48,"target_pages":[11,12,13,14,15],"pages_capped":false,"key_pages":[12,13,15],"vl_total_tokens":8421}}
+```
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| method | string | vl_model/vl_progressive/vl_locate |
+| total_pages | integer | PDF总页数，不是本次扫描数量 |
+| target_pages | integer[] | 纳入候选范围的页，1起始，受page_range/max_pages限制 |
+| pages_capped | boolean | 是否因max_pages限制截断候选页 |
+| key_pages | integer[]/null | model为实际送入视觉模型的页；locate为最终高清提取页；progressive为null |
+| vl_total_tokens | integer | 视觉请求累积token用量，取决于供应商返回usage |
+| batches_with_info | integer | 仅progressive，产生有效摘要的批次数 |
+
+VL不带文字ref/page_num/bboxes，模型pages=[]。progressive.key_pages=null意味着无法确定具体引用页，source_pages=[]；可单独展示target_pages作为“已扫描范围”，不能用total_pages自动补成全部“证据页”。
+
+#### 6. 混合检索溯源
+
+_hybrid.strategy为union或fallback，items按配置顺序记录下表字段，fallback采用某路时另有selected_item。
+
+| 通道字段 | 类型 | 说明 |
+|---|---|---|
+| id、source_type、method | string | 通道标识、来源及方法 |
+| index | integer | 通道配置序号，1开始 |
+| status | string | pending/running/matched/empty/error/skipped |
+| matched、adopted | boolean | 是否命中 / 是否真正采用 |
+| hit_count、adopted_count | integer | 原始命中数 / 去重与字符预算后采用数 |
+| elapsed_ms | number | 通道耗时，毫秒 |
+| source_pages | integer[] | 本路可用页码 |
+| preview | string | 结果预览，最多1000字符 |
+| message | string | 空值原因、采用说明等 |
+| error | string/null | 该通道错误；通道失败不一定导致整个字段失败 |
+
+union的文本引用可能成为“通道id:label”，表格统一保留在_tables，_texts固定“混合检索结果”。fallback保留被选通道原始布局，并附加_hybrid。
+
+```json
+{"正文:营业收入":[{"type":"context","start_pos":100,"end_pos":160,"page_num":"2","text":"营业收入100万元。"}],"_tables":[{"type":"table","table_index":1,"table_name":"利润表","page_num":"3","text":"表格名称: 利润表\n<table>...</table>"}],"_texts":{"混合检索结果":"【第2页】营业收入100万元。\n---\n【第3页】利润表…"},"_hybrid":{"strategy":"union","items":[{"id":"正文","index":1,"source_type":"text","method":"context","status":"matched","matched":true,"adopted":true,"hit_count":1,"adopted_count":1,"elapsed_ms":3.2,"source_pages":[2],"preview":"营业收入100万元。","message":"已加入组合证据","error":null},{"id":"报表","index":2,"source_type":"table","method":"table_match","status":"matched","matched":true,"adopted":true,"hit_count":1,"adopted_count":1,"elapsed_ms":2.1,"source_pages":[3],"preview":"利润表…","message":"已加入组合证据","error":null}]}}
+```
+
+#### 7. 分析规则的嵌套溯源
+
+分析结果通常以field_id为key嵌套对应字段的source_refs；联网judge/custom另有_web_search。独立values模式没有PDF字段来源，一般没有依赖字段的文档引用。分析结果没有统一顶层pages/source_pages，要汇总PDF页需逐字段下钻。
+
+```json
+{"total_assets":{"_tables":[{"type":"table","table_index":1,"table_name":"资产负债表","page_num":"12","text":"资产总计1000万元"}]},"_web_search":{"query":"行业负债率","results":[{"name":"行业统计","url":"https://example.org/report","siteName":"示例站点","datePublished":"2026-01-01","summary":"行业统计信息"}]}}
+```
+
+_web_search是外部网页，URL不是PDF来源页。分析中嵌套字段缺少引用时应跳过，input_values只保存参与分析的值，不能拿它当作来源定位。
+
+#### 8. 与后端相同的页码汇总规则
+
+优先级：顶层有效pages > source_refs的真实引用页。每条ref依次采用非空bboxes[].page_num、非空page_nums、page_num；VL另加key_pages。结果去重升序。旧page_num单个区间串最多展开前5页（1-200→1,2,3,4,5），逐页bboxes/page_nums不受此限制；模型输出范围串的50页限制是另一套规则。
+
+下面参考代码同时支持text/table/VL/hybrid，未将未知引用页虚构成全篇：
 
 ```python
-for t in data["tables"]:   # tableing：来自 file_table.page_num
-    page = t["page_num"]        # "12" / "12-15" / ""
-for c in data["chunks"]:   # chunking：来自 file_chunk.page_num
-    page = c["page_num"]        # "1" / ""
-```
+from typing import Any
 
-##### 9.4 两个 page_num 别搞混：顶层 string vs bboxes 内 int
+NON_REF_KEYS = {
+    "_texts", "_vl", "_web_search", "_model_pages", "_resolved_refs",
+    "_page_link", "_empty_refs", "_params", "_hybrid", "_hybrid_page_links",
+}
 
-text / table 类 ref 里**有两个都叫 `page_num` 的字段，类型和用途不同**：
+def positive_int(value: Any):
+    if isinstance(value, bool):
+        return None
+    try:
+        number = value if isinstance(value, int) else int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return number if number >= 1 else None
 
-| 位置 | 类型 | 值样例 | 用途 |
-|---|---|---|---|
-| `ref.page_num` | **string** | `"3"` / `"3-5"` / `""` | 展示 / 跳页，**可能是区间** |
-| `ref.bboxes[i].page_num` | **int** | `3` | PDF 高亮画框，**恒单页整数** |
-
-- 只要「命中在第几页」→ 读 **`ref.page_num`**（string，注意区间）。
-- 要「在某页画高亮框」→ 读 **`ref.bboxes[i].page_num`**（int）配合 `bbox` + `page_size`。
-- `bboxes` 是**可选键**：存量老数据 / page 检索 / vl 类都没有它，读之前判存在。
-- 同一条 ref 的 `bboxes` 可能横跨多页（跨页命中），每个元素各带自己的 int `page_num`。
-
----
-
-#### 10. 参考实现（可直接抄）
-
-> **抽取结果（`field_done` / `GET /file/{id}/extraction`）不需要这套函数** —— 直接读顶层 `source_pages`（§7），后端已算好。下面的实现是给 **tableing / chunking 的 `page_num`** 和 **analyzing 规则的嵌套 source_refs**（位置 1/2/4）用的，它们没有顶层页码字段。
-
-一套把「任意 source_refs」归一成 `List[int]` 页码的函数：
-
-```python
-from typing import Any, List, Optional
-
-
-def parse_page_num_str(s: Optional[str]) -> List[int]:
-    """把 string 页码归一成 int 列表。
-    "12" -> [12]；"12-15" -> [12,13,14,15]；"1,3,5" -> [1,3,5]；"" / None -> []。
-
-    注：后端同名函数对单个区间串有 5 页上限（"1-200" -> [1,2,3,4,5]），
-    这里的参考实现不设上限——按你的场景自行取舍。
-    """
-    if not s or not isinstance(s, str):
+def parse_page_num(value: Any) -> list[int]:
+    direct = positive_int(value)
+    if direct is not None:
+        return [direct]
+    if not isinstance(value, str):
         return []
-    pages: List[int] = []
-    for part in s.replace("，", ",").split(","):
+    pages = set()
+    for part in value.replace("，", ",").split(","):
         part = part.strip()
-        if not part:
-            continue
         if "-" in part:
-            try:
-                a, b = part.split("-", 1)
-                a, b = int(a), int(b)
-                if a <= b:
-                    pages.extend(range(a, b + 1))
-            except ValueError:
-                continue
+            left, _, right = part.partition("-")
+            start, end = positive_int(left), positive_int(right)
+            if start is not None and end is not None and start <= end:
+                pages.update(range(start, min(end, start + 4) + 1))
         else:
-            try:
-                pages.append(int(part))
-            except ValueError:
+            number = positive_int(part)
+            if number is not None:
+                pages.add(number)
+    return sorted(pages)
+
+def pages_of_extraction(refs: Any) -> list[int]:
+    if not isinstance(refs, dict):
+        return []
+    pages = set()
+    vl = refs.get("_vl")
+    if isinstance(vl, dict):
+        for value in vl.get("key_pages") or []:
+            number = positive_int(value)
+            if number is not None:
+                pages.add(number)
+    for key, rows in refs.items():
+        if key in NON_REF_KEYS or not isinstance(rows, list):
+            continue
+        for ref in rows:
+            if not isinstance(ref, dict):
                 continue
-    return sorted(set(pages))
+            boxes = ref.get("bboxes")
+            if isinstance(boxes, list) and boxes:
+                values = [box.get("page_num") for box in boxes if isinstance(box, dict)]
+            elif isinstance(ref.get("page_nums"), list) and ref["page_nums"]:
+                values = ref["page_nums"]
+            else:
+                pages.update(parse_page_num(ref.get("page_num")))
+                continue
+            pages.update(number for value in values if (number := positive_int(value)) is not None)
+    return sorted(pages)
 
-
-def model_pages_of_extraction(source_refs: Any) -> List[int]:
-    """【已过时】取存量数据里的 source_refs._model_pages。
-
-    新数据请直接读顶层 pages 字段（§7）——API 输出的 source_refs 已剔除该键。
-    本函数只在你直接读库、面对存量 JSON 时才需要。
-    """
-    if not isinstance(source_refs, dict):
+def pages_of_rule(refs: Any) -> list[int]:
+    if not isinstance(refs, dict):
         return []
-    mp = source_refs.get("_model_pages")
-    if not isinstance(mp, list):
-        return []
-    return sorted({int(p) for p in mp if isinstance(p, int) or str(p).isdigit()})
-
-
-def pages_of_extraction(source_refs: Any) -> List[int]:
-    """从「一个抽取字段」的 source_refs 里取所有命中页（1-indexed，去重排序）。
-    覆盖 text / table / vl / page / 失败 全部形态。
-    注：这是**程序算出的命中页**；模型自报页请另用 model_pages_of_extraction。
-    """
-    if not isinstance(source_refs, dict):
-        return []                     # None（失败字段）或异常形态
-
-    # —— vl 类 ——
-    if "_vl" in source_refs:
-        vl = source_refs["_vl"] or {}
-        kp = vl.get("key_pages")
-        if isinstance(kp, list):
-            return sorted({int(p) for p in kp})
-        # vl_progressive: key_pages=null，全篇扫描，用 total_pages 兜底
-        total = vl.get("total_pages")
-        return list(range(1, total + 1)) if isinstance(total, int) else []
-
-    pages: List[int] = []
-
-    # —— table 类 ——
-    if "_tables" in source_refs:
-        for ref in source_refs.get("_tables") or []:
-            pages += parse_page_num_str(ref.get("page_num"))
-        return sorted(set(pages))
-
-    # —— text 类（含 page 检索）——
-    for label, refs_list in source_refs.items():
-        if label.startswith("_"):     # 跳过 _texts / _model_pages 等元数据键
+    pages = set()
+    for key, field_refs in refs.items():
+        if key.startswith("_"):
             continue
-        for ref in refs_list or []:
-            pages += parse_page_num_str(ref.get("page_num"))
-    return sorted(set(pages))
-
-
-def pages_of_rule(rule_source_refs: Any) -> List[int]:
-    """从「一条分析规则」的 source_refs 里取所有命中页（下钻依赖字段）。"""
-    if not isinstance(rule_source_refs, dict):
-        return []
-    pages: List[int] = []
-    for key, field_refs in rule_source_refs.items():
-        if key == "_web_search":      # 联网搜索无 PDF 页码
-            continue
-        pages += pages_of_extraction(field_refs)
-    return sorted(set(pages))
+        pages.update(pages_of_extraction(field_refs))
+    return sorted(pages)
 ```
 
-回调 / 结果分发时这样用：
+消费方不要直接int(ref.page_num)，不要只读第一条ref，不要把所有下划线键一概丢弃（_tables是引用），也不要把候选扫描范围当已确认来源页。高亮需同时存在bbox与page_size；未知页、空数组、null均需容错。
 
-```python
-event = payload.get("event")
-data  = payload.get("data") or {}
-
-if event == "field_done":                       # extracting 单字段
-    pages = data.get("source_pages") or []      # ★首选：后端已归一好
-    model_pages = data.get("pages") or []       # 可选：模型自报页
-
-elif event == "rule_done":                      # analyzing 单规则
-    pages = pages_of_rule(data.get("source_refs"))
-
-elif event == "stage_done" and payload["status"] == "tableing":
-    for t in data["tables"]:
-        pages = parse_page_num_str(t["page_num"])
-
-elif event == "stage_done" and payload["status"] == "chunking":
-    for c in data["chunks"]:
-        pages = parse_page_num_str(c["page_num"])
-```
-
----
-
-#### 11. 容错清单（务必逐条落地）
-
-0. **抽取结果优先读顶层 `source_pages`**：它恒存在、是已展开的 `int[]`，下面 3~5 条的解析坑后端都替你踩过了。只有 tableing / chunking / analyzing（无顶层页码字段）才需要自己解析。
-1. **先判 `source_refs is None`**：失败字段 / 规则的 `source_refs` 是 `null`，没有任何页码。
-2. **先分流再取字段**：`_vl` 类没有 `page_num`，text/table 类没有 `key_pages`；用错字段会 KeyError。
-3. **string 页码禁止直接 `int()`**：可能是 `"3-5"` 区间或 `""` 空串，统一走 `parse_page_num_str`。
-4. **区间要展开**：`"3-5"` 代表 3、4、5 三页，不是「第 3 到 5 号」的两个数。
-5. **跳过 `_` 开头的 key**：text 类的 `_texts`、进阶字段的 `_resolved_refs` / `_page_link` / `_empty_refs`、分析类的 `_web_search` 都不是命中页数据。
-6. **`bboxes` 是可选键**：存量老数据（老 `page_mapping` 无 bbox）、page 检索回退路径、vl 类都没有；`ref.get("bboxes")` 判空后再用。
-7. **vl_progressive 的 `key_pages=null`**：不是错误，是「全篇扫描无具体定位页」，此时 `source_pages` 会是 `[]`，按 `total_pages` 兜底或标记「全篇」。
-8. **页码是 1-indexed**：直接对应 PDF 第几页，无需 +1/-1。
-9. **`ref.page_num` 有两种类型**：`page` 检索走 `page_mapping` 主路径时是 **int**（逐页 ref），`context/section/rule` 反查时是 **string**（可能是 `"3-5"`）；`bboxes[i].page_num` 恒为 int 单页。展示 / 跳页用前者，画框用后者。
-10. **`source_pages` 键恒存在但可能为空数组**：失败字段、检索无命中、`vl_progressive` 三种情况下是 `[]`，仍要判空。
-11. **`pages`（模型自报）与 `source_pages`（可用页码）别混用**：要区分「模型真的说了参考哪页」用 `pages`；只想跳转 / 展示用 `source_pages`。`pages` 在 VL 类 / `use_llm=0` / 模型未返回时恒为 `[]`。
-12. **存量数据的 `source_refs` 可能多一个 `_model_pages`**：API 输出已剔除（值提升到顶层 `pages`），直接读库才会见到。
-
-
-### 12.6 库表结构
+### 15.6 库表结构
 
 > 对应服务版本 0.3.0
+
+当前共有 15 张关系表；下方 ORM 逐列表与 SQL 为当前定义。ORM= 是 SQLAlchemy 插入默认，DB= 是数据库服务端默认；两者不同。
 
 数据库表结构、JSON 子结构（`page_mapping` / `search_config` / `vl_config` / `source_refs` / `web_search`）、Milvus 集合与建表 SQL 的**完整说明**。本文接口章节中的响应字段与 `source_refs` 结构均已在本节展开。
 
@@ -6074,52 +6917,24 @@ elif event == "stage_done" and payload["status"] == "chunking":
 
 ---
 
-#### 目录
-
-1. [表关系总览](#1-表关系总览)
-2. [文件处理相关表](#2-文件处理相关表)
-   - [2.1 doc_type - 文档类型表](#21-doc_type---文档类型表)
-   - [2.2 files - 文件主表](#22-files---文件主表)
-   - [2.3 file_content - 文件内容表](#23-file_content---文件内容表)
-   - [2.4 file_table - 文件表格表](#24-file_table---文件表格表)
-   - [2.5 file_chunk - 文件分块表](#25-file_chunk---文件分块表)
-3. [配置相关表](#3-配置相关表)
-   - [3.1 extraction_field - 字段提取配置表](#31-extraction_field---字段提取配置表)
-   - [3.2 analysis_rule - 逻辑分析规则表](#32-analysis_rule---逻辑分析规则表)
-4. [结果相关表](#4-结果相关表)
-   - [4.1 extraction_result - 提取结果表](#41-extraction_result---提取结果表)
-   - [4.2 analysis_result - 分析结果表](#42-analysis_result---分析结果表)
-5. [向量数据库](#5-向量数据库-milvus)
-6. [建表 SQL](#6-建表-sql)
-
----
-
 #### 1. 表关系总览
 
-##### 1.1 ER 图
+##### 1.1 表关联
 
-```
-┌─────────────────┐
-│    doc_type     │ 1:N（type_id 作用域隔离）
-│  (文档类型表)    │ ──────────┬──────────────────┬─────────────────┐
-└─────────────────┘           ▼                  ▼                 ▼
-                     ┌─────────────────┐ ┌─────────────────┐ ┌─────────────────┐
-                     │     files       │ │extraction_field │ │  analysis_rule  │
-                     │   (文件主表)     │ │  (字段提取配置)  │ │  (逻辑分析配置)  │
-                     └────────┬────────┘ └────────┬────────┘ └────────┬────────┘
-                              │ 1:1               │ 根据配置提取       │ 根据配置分析
-                              ▼                   ▼                   ▼
-                     ┌─────────────────┐ ┌─────────────────┐ ┌─────────────────┐
-                     │  file_content   │ │extraction_result│ │ analysis_result │
-                     │ (全文/页码映射)  │ │   (提取结果)     │◀┤   (分析结果)     │
-                     └────────┬────────┘ └─────────────────┘ └─────────────────┘
-                              │ 1:N                 ▲ 被 analysis 引用
-                  ┌───────────┴───────────┐
-                  ▼                       ▼
-         ┌─────────────────┐     ┌─────────────────┐
-         │   file_table    │     │   file_chunk    │
-         │  (解析出的表格)  │     │  (文本分块)      │
-         └─────────────────┘     └─────────────────┘
+下图是业务关联，不代表每条边都有数据库外键。两个版本子表对主配置表声明了 ON DELETE CASCADE 外键；其余按业务 ID 查询和清理。
+
+```text
+project ── doc_type ─┬─ type_param
+                    ├─ files ─┬─ file_content
+                    │         ├─ file_table
+                    │         ├─ file_chunk ── Milvus 子块
+                    │         ├─ extraction_result
+                    │         └─ analysis_result
+                    ├─ extraction_field ── extraction_field_version
+                    └─ analysis_rule ── analysis_rule_version
+
+analysis_task：保存独立分析 async 任务状态与批次结果
+invocation_log：按 log_id 保存三类正式调用，file_id/task_id 为可空关联标识
 ```
 
 ##### 1.2 表清单
@@ -6135,6 +6950,12 @@ elif event == "stage_done" and payload["status"] == "chunking":
 | 7 | `analysis_rule` | 逻辑分析规则配置（按 type_id 隔离） | `rule_id` |
 | 8 | `extraction_result` | 字段提取结果 | `file_id` + `field_id` |
 | 9 | `analysis_result` | 逻辑分析结果 | `file_id` + `rule_id` |
+| 10 | `analysis_task` | 独立分析异步任务状态和结果 | `task_id` |
+| 11 | `invocation_log` | 文件上传、重试、独立分析的调用记录 | `log_id` |
+| 12 | `project` | 文档类型的项目归类 | `project_id` |
+| 13 | `type_param` | 类型入参定义 | `type_id` + `param_key` |
+| 14 | `extraction_field_version` | 字段各版本完整配置 | `field_id` + `version` |
+| 15 | `analysis_rule_version` | 规则各版本完整配置 | `rule_id` + `version` |
 
 > 表结构来自 `model/tables.py` ORM 定义；启动时 `service/init_service.py:run_init` 会自动建库建表并对旧库做增量 ALTER 迁移。本文已内联当前表结构说明。
 
@@ -6148,19 +6969,20 @@ elif event == "stage_done" and payload["status"] == "chunking":
 
 ###### 表结构
 
-| 字段名 | 类型 | 约束 | 默认值 | 说明 |
-|--------|------|------|--------|------|
-| `type_id` | VARCHAR(64) | PK, NOT NULL | - | 类型唯一标识（默认类型固定为 `default`） |
-| `type_name` | VARCHAR(200) | NOT NULL | - | 类型显示名称 |
-| `description` | TEXT | NULLABLE | NULL | 类型描述 |
-| `max_parse_pages` | INT | NULLABLE | NULL | 解析页数上限（NULL=不限制） |
-| `enable_embedding` | TINYINT | NOT NULL | 1 | 是否执行 embedding 阶段（0=跳过向量化） |
-| `is_default` | TINYINT | - | 0 | 默认类型标记（默认类型不可删除） |
-| `is_template` | TINYINT | - | 0 | 模板标记（`POST /doctype/{id}/promote|demote` 切换；顶部选择器只展示模板+默认+当前） |
-| `parent_type_id` | VARCHAR(64) | NULLABLE | NULL | 复制来源类型（`copy_from`/`import` 自动记录的血缘） |
-| `enabled` | TINYINT | - | 1 | 是否启用 |
-| `created_at` | DATETIME | - | CURRENT_TIMESTAMP | 创建时间 |
-| `updated_at` | DATETIME | - | CURRENT_TIMESTAMP | 更新时间（自动更新） |
+| 字段名 | MySQL 类型 | 可空 | 约束 / 默认 | 说明 |
+|---|---|:--:|---|---|
+| `type_id` | `VARCHAR(64)` | 否 | PK | 类型唯一标识（默认类型固定为 `default`） |
+| `type_name` | `VARCHAR(200)` | 否 | — | 类型显示名称 |
+| `description` | `TEXT` | 是 | — | 类型描述 |
+| `max_parse_pages` | `INTEGER` | 是 | — | 解析页数上限（NULL=不限制） |
+| `enable_embedding` | `TINYINT` | 否 | ORM=1 | 是否执行 embedding 阶段（0=跳过向量化） |
+| `is_default` | `TINYINT` | 否 | ORM=0 | 默认类型标记（默认类型不可删除） |
+| `is_template` | `TINYINT` | 否 | ORM=0 | 模板标记；promote/demote 接口切换，0=普通类型、1=模板 |
+| `parent_type_id` | `VARCHAR(64)` | 是 | — | copy_from 来源；import 当前不自动记录来源 |
+| `project_id` | `VARCHAR(64)` | 是 | — | 项目归类，当前源码保留此维度 |
+| `enabled` | `TINYINT` | 否 | ORM=1 | 是否启用 |
+| `created_at` | `DATETIME` | 否 | DB=now() | 创建时间 |
+| `updated_at` | `DATETIME` | 否 | DB=now() | 更新时间（自动更新） |
 
 ###### 说明
 
@@ -6175,28 +6997,30 @@ elif event == "stage_done" and payload["status"] == "chunking":
 
 ###### 表结构
 
-| 字段名 | 类型 | 约束 | 默认值 | 说明 |
-|--------|------|------|--------|------|
-| `file_id` | VARCHAR(64) | PK, NOT NULL | - | 文件唯一标识（`SHA256(type_id|file_name|纳秒时间戳|随机盐)[:32]`，每次上传必产新 ID，同名重传不去重） |
-| `type_id` | VARCHAR(64) | NOT NULL | 'default' | 所属文档类型（决定字段/规则配置作用域） |
-| `file_name` | VARCHAR(512) | NOT NULL | - | 原始文件名 |
-| `file_size` | BIGINT | - | 0 | 文件大小（字节） |
-| `create_time` | DATETIME | - | CURRENT_TIMESTAMP | 文件上传时间 |
-| `start_parsing_time` | DATETIME | NULLABLE | NULL | 开始解析时间 |
-| `end_parsing_time` | DATETIME | NULLABLE | NULL | 解析完成时间 |
-| `start_tableing_time` | DATETIME | NULLABLE | NULL | 开始表格名识别时间 |
-| `end_tableing_time` | DATETIME | NULLABLE | NULL | 表格名识别完成时间 |
-| `start_chunking_time` | DATETIME | NULLABLE | NULL | 开始分块时间 |
-| `end_chunking_time` | DATETIME | NULLABLE | NULL | 分块完成时间 |
-| `start_embedding_time` | DATETIME | NULLABLE | NULL | 开始向量化时间 |
-| `end_embedding_time` | DATETIME | NULLABLE | NULL | 向量化完成时间 |
-| `start_extracting_time` | DATETIME | NULLABLE | NULL | 开始字段提取时间 |
-| `end_extracting_time` | DATETIME | NULLABLE | NULL | 字段提取完成时间 |
-| `start_analyzing_time` | DATETIME | NULLABLE | NULL | 开始逻辑分析时间 |
-| `end_analyzing_time` | DATETIME | NULLABLE | NULL | 逻辑分析完成时间 |
-| `progress` | VARCHAR(32) | - | 'parsing' | 当前处理进度状态 |
-| `error` | TEXT | NULLABLE | NULL | 错误信息（失败时记录） |
-| `updated_at` | DATETIME | - | CURRENT_TIMESTAMP | 最后更新时间（自动更新） |
+| 字段名 | MySQL 类型 | 可空 | 约束 / 默认 | 说明 |
+|---|---|:--:|---|---|
+| `file_id` | `VARCHAR(64)` | 否 | PK | 文件唯一标识；上传按类型、文件名、纳秒时间和随机盐计算 SHA256 前32位 |
+| `type_id` | `VARCHAR(64)` | 否 | ORM=default | 类型唯一标识（默认类型固定为 `default`） |
+| `file_name` | `VARCHAR(512)` | 否 | — | 原始文件名 |
+| `file_size` | `BIGINT` | 否 | ORM=0 | 文件大小（字节） |
+| `input_params` | `JSON` | 是 | — | 调用参数与类型默认值合并后的快照，重试沿用 |
+| `config_snapshot` | `JSON` | 是 | — | 本次执行实际配置快照 |
+| `create_time` | `DATETIME` | 否 | DB=now() | 文件上传时间 |
+| `start_parsing_time` | `DATETIME` | 是 | — | 开始解析时间 |
+| `end_parsing_time` | `DATETIME` | 是 | — | 解析完成时间 |
+| `start_tableing_time` | `DATETIME` | 是 | — | 开始表格名识别时间 |
+| `end_tableing_time` | `DATETIME` | 是 | — | 表格名识别完成时间 |
+| `start_chunking_time` | `DATETIME` | 是 | — | 开始分块时间 |
+| `end_chunking_time` | `DATETIME` | 是 | — | 分块完成时间 |
+| `start_embedding_time` | `DATETIME` | 是 | — | 开始向量化时间 |
+| `end_embedding_time` | `DATETIME` | 是 | — | 向量化完成时间 |
+| `start_extracting_time` | `DATETIME` | 是 | — | 开始字段提取时间 |
+| `end_extracting_time` | `DATETIME` | 是 | — | 字段提取完成时间 |
+| `start_analyzing_time` | `DATETIME` | 是 | — | 开始逻辑分析时间 |
+| `end_analyzing_time` | `DATETIME` | 是 | — | 逻辑分析完成时间 |
+| `progress` | `VARCHAR(32)` | 否 | ORM=parsing | 当前处理进度状态 |
+| `error` | `TEXT` | 是 | — | 错误摘要 |
+| `updated_at` | `DATETIME` | 否 | DB=now() | 更新时间（自动更新） |
 
 ###### 索引
 
@@ -6208,6 +7032,7 @@ elif event == "stage_done" and payload["status"] == "chunking":
 
 | 值 | 说明 | 下一状态 |
 |----|------|----------|
+| `queued` | 等待全进程管线令牌 | `parsing` 或重试目标阶段 |
 | `parsing` | 正在解析文件 | `tableing` / `parsing_failed` |
 | `parsing_failed` | 文件解析失败 | - |
 | `tableing` | 正在识别表格名称（LLM） | `chunking` / `tableing_failed` |
@@ -6225,7 +7050,7 @@ elif event == "stage_done" and payload["status"] == "chunking":
 ###### 状态流转图
 
 ```
-parsing ──▶ tableing ──▶ chunking ──▶ embedding ──▶ extracting ──▶ analyzing ──▶ complete
+queued ──▶ parsing ──▶ tableing ──▶ chunking ──▶ embedding ──▶ extracting ──▶ analyzing ──▶ complete
     │           │            │            │              │              │
     ▼           ▼            ▼            ▼              ▼              ▼
 parsing_   tableing_    chunking_   embedding_    extracting_    analyzing_
@@ -6236,7 +7061,7 @@ parsing_   tableing_    chunking_   embedding_    extracting_    analyzing_
 
 ```json
 {
-  "file_id": "a1b2c3d4e5f6",
+  "file_id": "3f2a7d4b0c2e45a98e0d6a5c1b8f9340",
   "type_id": "default",
   "file_name": "2024年度财务报告.pdf",
   "file_size": 2048576,
@@ -6267,12 +7092,12 @@ parsing_   tableing_    chunking_   embedding_    extracting_    analyzing_
 
 ###### 表结构
 
-| 字段名 | 类型 | 约束 | 默认值 | 说明 |
-|--------|------|------|--------|------|
-| `file_id` | VARCHAR(64) | PK, NOT NULL | - | 文件 ID（关联 files 表） |
-| `file_content` | LONGTEXT | NOT NULL | - | 解析后的全文内容（Markdown 格式） |
-| `middle_json` | LONGTEXT | NULLABLE | NULL | MinerU 原始布局 JSON（`pdf_info[].para_blocks` 结构，page_mapping 的构建来源） |
-| `page_mapping` | JSON | NULLABLE | NULL | Markdown 位置 → PDF 页码/bbox 映射（parsing 阶段由 `utils/page_mapping.py:build_page_mapping` 构建） |
+| 字段名 | MySQL 类型 | 可空 | 约束 / 默认 | 说明 |
+|---|---|:--:|---|---|
+| `file_id` | `VARCHAR(64)` | 否 | PK | 文件唯一标识；上传按类型、文件名、纳秒时间和随机盐计算 SHA256 前32位 |
+| `file_content` | `LONGTEXT` | 否 | — | 解析后的全文内容（Markdown 格式） |
+| `middle_json` | `LONGTEXT` | 是 | — | MinerU 原始布局 JSON（`pdf_info[].para_blocks` 结构，page_mapping 的构建来源） |
+| `page_mapping` | `JSON` | 是 | — | Markdown 位置 → PDF 页码/bbox 映射（parsing 阶段由 `utils/page_mapping.py:build_page_mapping` 构建） |
 
 ###### 说明
 
@@ -6284,7 +7109,7 @@ parsing_   tableing_    chunking_   embedding_    extracting_    analyzing_
 
 ```json
 {
-  "file_id": "a1b2c3d4e5f6",
+  "file_id": "3f2a7d4b0c2e45a98e0d6a5c1b8f9340",
   "file_content": "# 1 公司简介\n\n某某科技有限公司成立于2010年...\n\n# 2 财务报表\n\n## 2.1 资产负债表\n\n..."
 }
 ```
@@ -6300,12 +7125,10 @@ parsing_   tableing_    chunking_   embedding_    extracting_    analyzing_
 ]
 ```
 
-- **构建方式**（parsing 阶段，`build_page_mapping(md_content, middle_json)`）有两种锚点：
-  - **文本块**：取块文本前缀（依次尝试 50/30/20/10 字符）在 markdown 中前向扫描定位，`bbox` 为该段落块的框；
-  - **表格块**（middle_json 中 `type == "table"`，无 lines/spans 文本）：改在 markdown 中前向找 `<table` 字面量定位，`bbox` 为整表框；找不到 `<table` 或块无 bbox 时不产锚点。
+- **构建方式**：parsing 阶段由 `build_page_mapping(md_content, middle_json)` 根据文字 / 表格块建立有界映射；匹配投影、锚点范围与歧义降级规则统一见第15.8节 MinerU / 页码映射说明。
 - **坐标系**：`page_num` 为 1-indexed 页码；`bbox = [x0, y0, x1, y1]` 为左上原点坐标，与 `page_size = [w, h]` 同一单位（MinerU 输出）；前端按 `canvas尺寸 / page_size` 线性缩放画框。
 - **容错**：`bbox` / `page_size` 在 middle_json 缺失时不带该键（存量老数据全部不带 bbox）；`middle_json` 为空时 `page_mapping` 为 `[]`，下游页码/高亮功能降级。
-- page_mapping 是表格页码、分块页码、抽取结果 `source_refs.bboxes` 高亮的**唯一来源**。查询入口：`lookup_page_num(mapping, start, end)` 返回页码字符串（`"3"` 或跨页 `"3-5"`）；`lookup_bboxes(mapping, start, end)` 返回命中范围内 `[{page_num, bbox, page_size}]`（无 bbox 条目跳过）。
+- page_mapping 用于按 Markdown 位置反查表格、分块及一般文本命中的页码 / 坐标；文本 page 检索还可直接从 middle_json 构建原生逐页投影及 bbox，并不依赖此映射。查询入口：`lookup_page_num(mapping, start, end)` 返回页码字符串（`"3"` 或跨页 `"3-5"`）；`lookup_bboxes(mapping, start, end)` 返回命中范围内 `[{page_num, bbox, page_size}]`（无 bbox 条目跳过）。
 
 ---
 
@@ -6315,16 +7138,16 @@ parsing_   tableing_    chunking_   embedding_    extracting_    analyzing_
 
 ###### 表结构
 
-| 字段名 | 类型 | 约束 | 默认值 | 说明 |
-|--------|------|------|--------|------|
-| `file_id` | VARCHAR(64) | PK, NOT NULL | - | 文件 ID |
-| `table_index` | INT | PK, NOT NULL | - | 表格序号（从 0 开始） |
-| `total_table` | INT | - | 0 | 该文件的表格总数 |
-| `table_name` | VARCHAR(500) | - | '' | 表格名称（LLM 从前文识别，截断至 30 字符；失败回退表格前最后一行） |
-| `table_content` | LONGTEXT | NOT NULL | - | 表格内容（`<table>...</table>` HTML，MinerU 原样输出） |
-| `start_pos` | INT | - | 0 | 表格 HTML 在 markdown 全文中的起始位置 |
-| `end_pos` | INT | - | 0 | 表格 HTML 在 markdown 全文中的结束位置 |
-| `page_num` | VARCHAR(20) | NULLABLE | '' | 所在 PDF 页码（`"3"` 或跨页 `"3-5"`，经 page_mapping 查得） |
+| 字段名 | MySQL 类型 | 可空 | 约束 / 默认 | 说明 |
+|---|---|:--:|---|---|
+| `file_id` | `VARCHAR(64)` | 否 | PK | 文件唯一标识；上传按类型、文件名、纳秒时间和随机盐计算 SHA256 前32位 |
+| `table_index` | `INTEGER` | 否 | PK | 表格序号（从 1 开始） |
+| `total_table` | `INTEGER` | 否 | ORM=0 | 该文件的表格总数 |
+| `table_name` | `VARCHAR(500)` | 否 | ORM=空字符串 | 表格名称（LLM 从前文识别，截断至 30 字符；失败回退表格前最后一行） |
+| `table_content` | `LONGTEXT` | 否 | — | 表格内容（`<table>...</table>` HTML，MinerU 原样输出） |
+| `start_pos` | `INTEGER` | 否 | ORM=0 | 表格 HTML 在 markdown 全文中的起始位置 |
+| `end_pos` | `INTEGER` | 否 | ORM=0 | 表格 HTML 在 markdown 全文中的结束位置 |
+| `page_num` | `VARCHAR(20)` | 是 | ORM=空字符串 | 所在 PDF 页码（`"3"` 或跨页 `"3-5"`，经 page_mapping 查得） |
 
 ###### 索引
 
@@ -6342,8 +7165,8 @@ parsing_   tableing_    chunking_   embedding_    extracting_    analyzing_
 
 ```json
 {
-  "file_id": "a1b2c3d4e5f6",
-  "table_index": 0,
+  "file_id": "3f2a7d4b0c2e45a98e0d6a5c1b8f9340",
+  "table_index": 1,
   "total_table": 3,
   "table_name": "合并资产负债表",
   "table_content": "<table><tr><td>项目</td><td>期末余额</td><td>期初余额</td></tr><tr><td>货币资金</td><td>1,234,567</td><td>987,654</td></tr></table>",
@@ -6361,16 +7184,16 @@ parsing_   tableing_    chunking_   embedding_    extracting_    analyzing_
 
 ###### 表结构
 
-| 字段名 | 类型 | 约束 | 默认值 | 说明 |
-|--------|------|------|--------|------|
-| `file_id` | VARCHAR(64) | PK, NOT NULL | - | 文件 ID |
-| `chunk_id` | VARCHAR(64) | PK, NOT NULL | - | 分块唯一 ID（`SHA256(file_id + chunk_index)[:32]`，确定性可重算） |
-| `chunk_index` | INT | - | 0 | 分块序号（从 0 开始） |
-| `total_chunks` | INT | - | 0 | 该文件的分块总数 |
-| `chunk_content` | TEXT | NOT NULL | - | 分块文本内容 |
-| `start_pos` | INT | - | 0 | 在 markdown 全文中的起始位置 |
-| `end_pos` | INT | - | 0 | 在 markdown 全文中的结束位置 |
-| `page_num` | VARCHAR(20) | NULLABLE | '' | 所在 PDF 页码（`"3"` 或跨页 `"3-5"`） |
+| 字段名 | MySQL 类型 | 可空 | 约束 / 默认 | 说明 |
+|---|---|:--:|---|---|
+| `file_id` | `VARCHAR(64)` | 否 | PK | 文件唯一标识；上传按类型、文件名、纳秒时间和随机盐计算 SHA256 前32位 |
+| `chunk_id` | `VARCHAR(64)` | 否 | PK | 分块唯一 ID（`SHA256(file_id + chunk_index)[:32]`，确定性可重算） |
+| `chunk_index` | `INTEGER` | 否 | ORM=0 | 分块序号（从 0 开始） |
+| `total_chunks` | `INTEGER` | 否 | ORM=0 | 该文件的分块总数 |
+| `chunk_content` | `TEXT` | 否 | — | 分块文本内容 |
+| `start_pos` | `INTEGER` | 否 | ORM=0 | 表格 HTML 在 markdown 全文中的起始位置 |
+| `end_pos` | `INTEGER` | 否 | ORM=0 | 表格 HTML 在 markdown 全文中的结束位置 |
+| `page_num` | `VARCHAR(20)` | 是 | ORM=空字符串 | 所在 PDF 页码（`"3"` 或跨页 `"3-5"`，经 page_mapping 查得） |
 
 ###### 索引
 
@@ -6383,18 +7206,18 @@ parsing_   tableing_    chunking_   embedding_    extracting_    analyzing_
 - 与 `files` 表是 **1:N** 关系
 - 复合主键：`file_id` + `chunk_id`
 - 分块参数由 `configs/config.yaml` 的 `chunking` 节决定（默认 `chunk_size: 512`、`chunk_overlap: 50`，递归分隔符 `["\n\n", "\n", "。", " "]`）
-- **表格作为独立 chunk 保留**（不参与递归切分），`chunk_content` 含 `table_name\n<table>...` 前缀；超过 8192 字符的超长表格按 `</tr>` / `</td>` / `\n` 边界拆分
+- **表格作为独立 chunk 保留**（不参与递归切分），`chunk_content` 含 `table_name\n<table>...` 前缀；按当前 tokenizer.encoding 估算超过 8192 Token 的超长表格按 `</tr>` / `</td>` / `\n` 边界拆分
 - `start_pos`/`end_pos` 是 `chunk_db`/`vector_db` 检索结果做 bbox 定位的坐标来源
 
 ###### 示例数据
 
 ```json
 {
-  "file_id": "a1b2c3d4e5f6",
+  "file_id": "3f2a7d4b0c2e45a98e0d6a5c1b8f9340",
   "chunk_id": "9f86d081884c7d659a2feaa0c55ad015",
   "chunk_index": 0,
   "total_chunks": 15,
-  "chunk_content": "# 1 公司简介\n\n某某科技有限公司（以下简称"公司"）成立于2010年，是一家专注于人工智能技术研发的高新技术企业...",
+  "chunk_content": "# 1 公司简介\n\n某某科技有限公司（以下简称\"公司\"）成立于2010年，是一家专注于人工智能技术研发的高新技术企业...",
   "start_pos": 0,
   "end_pos": 512,
   "page_num": "1"
@@ -6411,33 +7234,38 @@ parsing_   tableing_    chunking_   embedding_    extracting_    analyzing_
 
 ###### 表结构
 
-| 字段名 | 类型 | 约束 | 默认值 | 说明 |
-|--------|------|------|--------|------|
-| `field_id` | VARCHAR(100) | PK, NOT NULL | - | 字段唯一标识 |
-| `type_id` | VARCHAR(64) | NOT NULL | 'default' | 所属文档类型（抽取时按 `file.type_id` 过滤） |
-| `field_name` | VARCHAR(200) | NOT NULL | - | 字段显示名称 |
-| `source_type` | ENUM | NOT NULL | - | 数据源类型 |
-| `enabled` | TINYINT | - | 1 | 是否启用（1=启用, 0=禁用） |
-| `priority` | INT | - | 0 | 执行优先级（越小越优先） |
-| `use_llm` | TINYINT | NOT NULL | 1 | 是否走 LLM 二次抽取（0=直接返回检索原文；仅 text / table 生效，vl 恒需模型） |
-| `is_advanced` | TINYINT | NOT NULL | 0 | 是否进阶字段（1=依赖前序普通字段，在普通字段全部抽完后执行；NULL/0=普通字段） |
-| `depend_fields` | JSON | NULLABLE | NULL | 进阶字段引用的普通字段 ID 数组（保存时由服务端扫描配置算出，非调用方指定） |
-| `created_at` | DATETIME | - | CURRENT_TIMESTAMP | 创建时间 |
-| `updated_at` | DATETIME | - | CURRENT_TIMESTAMP | 更新时间（自动更新） |
-| `table_name_pattern` | VARCHAR(500) | NULLABLE | NULL | 【表格类】表格名称匹配模式（兼容旧配置；也作为占位符 label） |
-| `table_match_type` | ENUM | NULLABLE | NULL | 【表格类】表格匹配方式 |
-| `table_match_keywords` | JSON | NULLABLE | NULL | 【表格类】匹配关键词数组（优先于 table_name_pattern） |
-| `table_match_max_results` | INT | NULLABLE | NULL | 【表格类】最多匹配的表格数（0/NULL=不限） |
-| `table_system_prompt` | TEXT | NULLABLE | NULL | 【表格类】LLM system 提示词（可选） |
-| `table_extract_prompt` | TEXT | NULLABLE | NULL | 【表格类】LLM 提取提示词 |
-| `search_type` | ENUM | NULLABLE | NULL | 【文本类】检索方式 |
-| `search_config` | JSON | NULLABLE | NULL | 【文本类】检索配置参数 |
-| `text_system_prompt` | TEXT | NULLABLE | NULL | 【文本类】LLM system 提示词（可选） |
-| `text_extract_prompt` | TEXT | NULLABLE | NULL | 【文本类】LLM 提取提示词 |
-| `vl_method` | ENUM | NULLABLE | NULL | 【VL 类】VL 抽取方法 |
-| `vl_config` | JSON | NULLABLE | NULL | 【VL 类】VL 方法参数（按 vl_method 不同） |
-| `vl_system_prompt` | TEXT | NULLABLE | NULL | 【VL 类】VL 系统提示词（可选） |
-| `vl_extract_prompt` | TEXT | NULLABLE | NULL | 【VL 类】VL 最终提取提示词（vl 类必填，含 `reason`/`value` 关键字；实际发送时固定要求先 reason 后 value） |
+| 字段名 | MySQL 类型 | 可空 | 约束 / 默认 | 说明 |
+|---|---|:--:|---|---|
+| `field_id` | `VARCHAR(100)` | 否 | PK | 字段唯一标识 |
+| `type_id` | `VARCHAR(64)` | 否 | ORM=default | 类型唯一标识（默认类型固定为 `default`） |
+| `latest_version` | `INTEGER` | 否 | ORM=1 | 当前最新配置版本 |
+| `field_name` | `VARCHAR(200)` | 否 | — | 字段显示名称 |
+| `source_type` | `ENUM('table','text','vl')` | 否 | — | 数据源类型 |
+| `enabled` | `TINYINT` | 否 | ORM=1 | 是否启用 |
+| `priority` | `INTEGER` | 否 | ORM=0 | 优先级 |
+| `is_advanced` | `TINYINT` | 否 | ORM=0 | 是否进阶字段（1=依赖前序普通字段，在普通字段全部抽完后执行；NULL/0=普通字段） |
+| `depend_fields` | `JSON` | 是 | — | 进阶字段引用的普通字段 ID 数组（保存时由服务端扫描配置算出，非调用方指定） |
+| `extra_params` | `JSON` | 是 | — | 指标级模型附加参数 |
+| `use_llm` | `TINYINT` | 否 | ORM=1 | 是否走 LLM 二次抽取（0=直接返回检索原文；仅 text / table 生效，vl 恒需模型） |
+| `empty_retry_enabled` | `TINYINT` | 否 | ORM=False | 空值追加重试开关 |
+| `empty_retry_count` | `INTEGER` | 否 | ORM=2 | 首次之外追加重试次数 |
+| `created_at` | `DATETIME` | 否 | DB=now() | 创建时间 |
+| `updated_at` | `DATETIME` | 否 | DB=now() | 更新时间（自动更新） |
+| `table_name_pattern` | `VARCHAR(500)` | 是 | — | 【表格类】表格名称匹配模式（兼容旧配置；也作为占位符 label） |
+| `table_match_type` | `ENUM('exact','fuzzy','contains','llm')` | 是 | — | 【表格类】表格匹配方式 |
+| `table_match_keywords` | `JSON` | 是 | — | 【表格类】匹配关键词数组（优先于 table_name_pattern） |
+| `table_match_max_results` | `INTEGER` | 是 | — | 【表格类】最多匹配的表格数（0/NULL=不限） |
+| `table_system_prompt` | `TEXT` | 是 | — | 【表格类】LLM system 提示词（可选） |
+| `table_match_prompt` | `TEXT` | 是 | — | 表名 LLM 匹配自定义模板；非空须包含 {table_list} |
+| `table_extract_prompt` | `TEXT` | 是 | — | 【表格类】LLM 提取提示词 |
+| `search_type` | `ENUM('context','section','rule','chunk_db','bm25','vector_db','page','hybrid')` | 是 | — | 【文本类】检索方式 |
+| `search_config` | `JSON` | 是 | — | 【文本类】检索配置参数 |
+| `text_system_prompt` | `TEXT` | 是 | — | 【文本类】LLM system 提示词（可选） |
+| `text_extract_prompt` | `TEXT` | 是 | — | 【文本类】LLM 提取提示词 |
+| `vl_method` | `ENUM('vl_model','vl_progressive','vl_locate')` | 是 | — | 【VL 类】VL 抽取方法 |
+| `vl_config` | `JSON` | 是 | — | 【VL 类】VL 方法参数（按 vl_method 不同） |
+| `vl_system_prompt` | `TEXT` | 是 | — | 【VL 类】VL 系统提示词（可选） |
+| `vl_extract_prompt` | `TEXT` | 是 | — | 【VL 类】VL 最终提取提示词（vl 类必填，含 `reason`/`value` 关键字；实际发送时固定要求先 reason 后 value） |
 
 ###### 索引
 
@@ -6453,17 +7281,17 @@ parsing_   tableing_    chunking_   embedding_    extracting_    analyzing_
 
 | 值 | 说明 |
 |----|------|
-| `table` | 从 file_table 表中匹配表格后送 LLM 抽取 |
-| `text` | 从 file_content / file_chunk / Milvus 检索后送 LLM 抽取 |
-| `vl` | 直接读 `uploads/{file_id}.pdf`，由 VL 视觉模型先输出 reason 再输出 value，直出 `{reason, value}` JSON，**不**走文本 LLM 二次抽取 |
+| `table` | 从 file_table 表中匹配表格后送 LLM 抽取；use_llm=0 返回命中的表格原文 |
+| `text` | 从 file_content / file_chunk / Milvus 检索后送 LLM 抽取；支持 hybrid 组合来源，use_llm=0 可返回检索原文 |
+| `vl` | 直接读原始 PDF（由 `vl_model.pdf_storage_dir` 定目录，默认 `uploads/{file_id}.pdf`），由 VL 视觉模型先输出 reason 再输出 value，直出 `{reason, value}` JSON，**不**走文本 LLM 二次抽取 |
 
 **table_match_type（表格匹配方式）**
 
 | 值 | 说明 |
 |----|------|
-| `exact` | 精确匹配 |
-| `fuzzy` | 模糊匹配（相似度≥80%） |
-| `contains` | 包含匹配 |
+| `exact` | Python 正则 fullmatch |
+| `fuzzy` | 普通词用 SequenceMatcher，相似度≥80%；含正则元字符的词用正则 search |
+| `contains` | Python 正则 search |
 | `llm` | LLM 语义匹配 |
 
 **search_type（文本检索方式）**
@@ -6471,11 +7299,13 @@ parsing_   tableing_    chunking_   embedding_    extracting_    analyzing_
 | 值 | 说明 |
 |----|------|
 | `context` | 上下文检索（关键词 + 前后文窗口） |
-| `section` | 章节检索（按 `# 编号 标题` 匹配） |
+| `section` | 章节检索，支持 Markdown # 标题及编号标题，匹配章节包含子章节 |
 | `rule` | 规则检索（关键词 + 停止词边界） |
-| `chunk_db` | 数据库分块检索（file_chunk LIKE） |
-| `vector_db` | 向量数据库检索（Milvus 语义） |
-| `page` | 按页码直接切 markdown 喂 LLM（占位符固定 `page_content`） |
+| `chunk_db` | 对 file_chunk 父分块按关键词检索 |
+| `bm25` | 对分块快照做 BM25 词法排序，无需 embedding |
+| `vector_db` | 单文件子块向量打分后回填父块；超规模时降级 Milvus ANN |
+| `page` | 按单页 / 连续区间取原生逐页文本；旧数据回退 Markdown 位置映射，占位符固定 `page_content` |
+| `hybrid` | 按 items 顺序组合多路文本 / 表格；union 合并证据，fallback 采用首个命中通道并可用 VL 兜底 |
 
 **vl_method（VL 抽取方法）**
 
@@ -6487,7 +7317,7 @@ parsing_   tableing_    chunking_   embedding_    extracting_    analyzing_
 
 ###### search_config JSON 结构
 
-根据 `search_type` 不同，结构有所差异：
+根据 `search_type` 不同，结构有所差异。下列是配置示例值；逐键默认值、边界及完整保存请求见附录“字段提取配置手册”，不要把示例中的 top_k 当服务器默认值：
 
 **context 模式**
 ```json
@@ -6506,7 +7336,8 @@ parsing_   tableing_    chunking_   embedding_    extracting_    analyzing_
   "section_pattern": "章节标题",
   "section_match_type": "contains",
   "threshold": 0.8,
-  "max_results": 3
+  "max_results": 3,
+  "section_match_prompt": null
 }
 ```
 
@@ -6536,9 +7367,26 @@ parsing_   tableing_    chunking_   embedding_    extracting_    analyzing_
 {
   "query_text": "查询文本",
   "top_k": 5,
-  "score_threshold": 0.5
+  "score_threshold": 0.5,
+  "score_ratio": 0.85
 }
 ```
+
+top_k 可省略；未指定上限时由 milvus.max_results（模型默认20）兜底。默认 COSINE 分数越大越相似，score_threshold 为下限；内部检索与直接返回 Milvus 子块的 POST /search 不同。
+
+**bm25 模式**
+```json
+{"query_text":["营业收入","主营业务收入"],"top_k":10,"k1":1.5,"b":0.75}
+```
+
+query_text 支持字符串 / 字符串数组，每个非空查询独立作为搜索占位符 label。top_k 为正整数，k1 有限且大于0，b 在0–1。
+
+**hybrid 模式**
+```json
+{"strategy":"union","max_length":20000,"items":[{"id":"正文","source_type":"text","method":"context","config":{"keywords":["营业收入"]}},{"id":"报表","source_type":"table","method":"table_match","config":{"table_name_pattern":"利润表","table_match_type":"contains"}}]}
+```
+
+strategy 必填为 union / fallback，items 为非空数组、id 唯一。union 禁止 VL；fallback 最多一个 VL 通道。最终文本抽取占位符固定为 `<search_result>混合检索结果</search_result>`。source_refs 可同时包含文本引用、_tables 和 _hybrid。
 
 **page 模式**
 ```json
@@ -6547,7 +7395,7 @@ parsing_   tableing_    chunking_   embedding_    extracting_    analyzing_
   "max_length": 30000
 }
 ```
-- `page_range`：`"3"` / `"3-5"`，按 page_mapping 切出对应页的 markdown
+- `page_range`：仅 `"3"` / `"3-5"`，不支持 all 或逗号列表。优先从 middle_json 构建逐页投影；不可用时回退 page_mapping 切 Markdown。原生投影 ref 可带逐页 bbox / source_pages / mapping_quality，且不保证有 Markdown start_pos/end_pos。
 - `max_length`：注入 prompt 的最大字符数，超出从末尾截断（默认 30000）
 - `page_source_field`（仅 `is_advanced=1`）：来源普通字段的 `field_id`。抽取时取该字段的
   **`source_pages`（可用页码：模型自报优先、程序命中页兜底）** 派生 `page_range = [min, max]`，
@@ -6565,7 +7413,7 @@ parsing_   tableing_    chunking_   embedding_    extracting_    analyzing_
   "max_pixels": 4000000
 }
 ```
-- `page_range`：`"all"` 或 `"1-3"` / `"1-3,5"`；后端 `parse_page_range` 解析，超界页码会被 clamp
+- `page_range`：`"all"` 或 `"1-3"` / `"1-3,5"`；超出文档页数的页过滤，重复页去重并排序，不会把越界页改成末页。三种 VL 方法均支持；max_pages 可限制排序后的前 N 个候选页。
 - `max_pixels`：单图像素上限，超出按比例缩
 
 **vl_progressive 模式**
@@ -6595,8 +7443,8 @@ parsing_   tableing_    chunking_   embedding_    extracting_    analyzing_
   "locate_prompt_template": null
 }
 ```
-- `grid_pages` × `grid_cols`：第一轮每张网格图的布局（如 6 页 × 3 列 = 2 行）
-- `max_concurrent`：第一轮多网格并行上限（与全局 `vl_model.global_max_concurrency` 取小）
+- `grid_pages` / `grid_cols`：每张缩略图网格的页数与列数，如 grid_pages=6、grid_cols=3 时为2行
+- `max_concurrent`：第一轮多网格并行上限，模型请求还受全局 `concurrency.global_vl` 并发池限制；旧 vl_model.global_max_concurrency 只作兼容迁移来源
 - `thumb_scale`：缩略图缩放系数
 - `key_pages_limit`：第一轮命中的关键页上限（去重排序后截断）
 - `fallback_pages`：第一轮一页未命中时回退取前 N 页
@@ -6685,22 +7533,24 @@ parsing_   tableing_    chunking_   embedding_    extracting_    analyzing_
 
 ###### 表结构
 
-| 字段名 | 类型 | 约束 | 默认值 | 说明 |
-|--------|------|------|--------|------|
-| `rule_id` | VARCHAR(100) | PK, NOT NULL | - | 规则唯一标识 |
-| `type_id` | VARCHAR(64) | NOT NULL | 'default' | 所属文档类型（分析时按 `file.type_id` 过滤） |
-| `rule_name` | VARCHAR(200) | NOT NULL | - | 规则显示名称 |
-| `rule_type` | ENUM | NOT NULL | - | 规则类型 |
-| `expression` | TEXT | NOT NULL | - | 表达式/提示词 |
-| `system_prompt` | TEXT | NULLABLE | NULL | LLM system 提示词（judge / custom 类可选） |
-| `depend_fields` | JSON | NULLABLE | NULL | 依赖的字段 ID 列表 |
-| `web_search` | JSON | NULLABLE | NULL | 网络搜索配置（judge / custom 类可选，见下） |
-| `is_formatted` | TINYINT | NOT NULL | 0 | 格式化输出开关（custom 类，1=按 `output_schema` 返回结构化 JSON） |
-| `output_schema` | JSON | NULLABLE | NULL | 格式化输出的字段树（custom 且 `is_formatted=1` 时必填，见下） |
-| `enabled` | TINYINT | - | 1 | 是否启用 |
-| `priority` | INT | - | 0 | 执行优先级 |
-| `created_at` | DATETIME | - | CURRENT_TIMESTAMP | 创建时间 |
-| `updated_at` | DATETIME | - | CURRENT_TIMESTAMP | 更新时间 |
+| 字段名 | MySQL 类型 | 可空 | 约束 / 默认 | 说明 |
+|---|---|:--:|---|---|
+| `rule_id` | `VARCHAR(100)` | 否 | PK | 规则唯一标识 |
+| `type_id` | `VARCHAR(64)` | 否 | ORM=default | 类型唯一标识（默认类型固定为 `default`） |
+| `latest_version` | `INTEGER` | 否 | ORM=1 | 当前最新配置版本 |
+| `rule_name` | `VARCHAR(200)` | 否 | — | 规则显示名称 |
+| `rule_type` | `ENUM('judge','calc','custom')` | 否 | — | 规则类型 |
+| `expression` | `TEXT` | 否 | — | 表达式/提示词 |
+| `system_prompt` | `TEXT` | 是 | — | LLM system 提示词（judge / custom 类可选） |
+| `depend_fields` | `JSON` | 是 | — | 调用方显式声明的规则依赖字段 ID 数组；不从 expression 自动补齐，用于输入留痕、值校验、溯源及独立分析覆盖门控 |
+| `extra_params` | `JSON` | 是 | — | 指标级模型附加参数 |
+| `web_search` | `JSON` | 是 | — | 网络搜索配置（judge / custom 类可选，见下） |
+| `is_formatted` | `TINYINT` | 否 | ORM=0 | 格式化输出开关（custom 类，1=按 `output_schema` 返回结构化 JSON） |
+| `output_schema` | `JSON` | 是 | — | 格式化输出的字段树（custom 且 `is_formatted=1` 时必填，见下） |
+| `enabled` | `TINYINT` | 否 | ORM=1 | 是否启用 |
+| `priority` | `INTEGER` | 否 | ORM=0 | 优先级 |
+| `created_at` | `DATETIME` | 否 | DB=now() | 创建时间 |
+| `updated_at` | `DATETIME` | 否 | DB=now() | 更新时间（自动更新） |
 
 ###### 索引
 
@@ -6802,14 +7652,15 @@ custom 类规则 `is_formatted=1` 时的输出字段树（`utils/output_schema.p
 
 ###### 表结构
 
-| 字段名 | 类型 | 约束 | 默认值 | 说明 |
-|--------|------|------|--------|------|
-| `file_id` | VARCHAR(64) | PK, NOT NULL | - | 文件 ID |
-| `field_id` | VARCHAR(100) | PK, NOT NULL | - | 字段 ID（关联 extraction_field） |
-| `extracted_value` | LONGTEXT | NOT NULL | '' | 提取的值 |
-| `reason` | TEXT | NULLABLE | NULL | 提取理由/依据（LLM 返回） |
-| `source_refs` | JSON | NULLABLE | NULL | 参考块（检索来源/页码/检索原文/bboxes/VL 元数据），提取失败时为 NULL |
-| `model_pages` | JSON | NULLABLE | NULL | 模型自报参考页 `int[]`（LLM 输出的 `pages`）；VL 类 / `use_llm=0` / 模型未返回时为 NULL |
+| 字段名 | MySQL 类型 | 可空 | 约束 / 默认 | 说明 |
+|---|---|:--:|---|---|
+| `file_id` | `VARCHAR(64)` | 否 | PK | 文件 ID，与 field_id 共同标识单文件单字段结果 |
+| `field_id` | `VARCHAR(100)` | 否 | PK | 字段唯一标识 |
+| `field_version` | `INTEGER` | 是 | — | 执行字段版本，API 对外名 version |
+| `extracted_value` | `LONGTEXT` | 否 | ORM=空字符串 | 提取的值 |
+| `reason` | `TEXT` | 是 | — | 提取理由/依据（LLM 返回） |
+| `source_refs` | `JSON` | 是 | — | 参考块（检索来源/页码/检索原文/bboxes/VL 元数据），提取失败时为 NULL |
+| `model_pages` | `JSON` | 是 | — | 模型自报页码，对外 pages；source_pages 读取派生 |
 
 ###### 索引
 
@@ -6828,17 +7679,18 @@ custom 类规则 `is_formatted=1` 时的输出字段树（`utils/output_schema.p
   `source_pages`（模型自报优先、程序命中页兜底，恒为已展开的 `int[]`）——
   `source_pages` **不落库**，是 `model_pages` + `source_refs` 的纯派生值，
   每次输出时由 `derive_source_pages()` 现算，避免与 `source_refs` 脱节。
-  见第 12.5 节第 7 小节。
+  模型自报范围串最多完整展开50页，超限只取起始页；程序引用 ref.page_num 的范围串只取前5页。这两种上限不同，逐页 bboxes / page_nums 不受范围串上限限制。
+  见第 15.5 节第 7 小节。
 - `extracted_value` 用 **LONGTEXT** 而非 TEXT：TEXT 上限 65535 **字节**，utf8mb4 下中文只能存约
   21845 字；而 `search_type=page` + `use_llm=0` 会把整段原文直接当字段值落库，`max_length`
-  默认 30000 **字符**（≈90000 字节）即已超 TEXT 上限。字符与字节的单位错配曾导致线上
-  `DataError 1406`（2026-07-28）。`analysis_result.result_value` 同理 —— 规则通过
+  默认 30000 **字符**（≈90000 字节）即已超 TEXT 上限。字符与字节的单位错配可能导致数据库
+  `DataError 1406`。`analysis_result.result_value` 同理 —— 规则通过
   `<field_result>` 引用超长字段时结果也会超限。旧库由 `service/init_service.py` 的
   `longtext_migrations` 自动 `MODIFY COLUMN` 扩容，幂等。
 
 ###### source_refs JSON 结构
 
-按占位符 label 分组的 dict，形态随字段的 `source_type` 不同（生成位置：`service/extraction_service.py` 的 `_build_table_source_refs` / `_build_text_source_refs`）。
+JSON 对象。普通文本按占位符 label 分组，表格使用 _tables，视觉使用 _vl；hybrid 可同时包含文本 label、_tables 和 _hybrid。不能把这些形态视为互斥分支；完整字段表及页码汇总代码见附录“source_refs 溯源数据”。
 
 **table 类**（固定 `_tables` 键）：
 
@@ -6878,26 +7730,30 @@ custom 类规则 `is_formatted=1` 时的输出字段树（`utils/output_schema.p
 }
 ```
 
-**vl 类**（整个 source_refs 仅含 `_vl` 一个键，无检索文本）：
+**vl 类**（主要引用元数据位于 `_vl`；进阶联动 / 实参来源等元数据可并存）：
 
 ```json
-{"_vl": {"method": "vl_locate", "total_pages": 48, "key_pages": [12, 13, 15], "vl_total_tokens": 8421}}
+{"_vl":{"method":"vl_locate","total_pages":48,"target_pages":[12,13,14,15],"pages_capped":false,"key_pages":[12,13,15],"vl_total_tokens":8421}}
 ```
 
 字段说明：
 
-- 每条 ref 通用字段：`type`、`start_pos`、`end_pos`、`page_num`（字符串，可能为范围如 `"3-5"`）、`text`（该条命中注入 prompt 的原始片段，table 类含 `表格名称: xxx\n` 前缀）。
-- `chunk_db` / `vector_db` 检索的 ref 另带 `chunk_id` / `chunk_index`；table 类另带 `table_index` / `table_name`；page 检索 ref 为 `{type:"page", page_range, start_pos, end_pos, length, truncated, page_num, text}`。
+- 真实 ref 常含 `type`、`text`、`page_num`；page_num 可以是整数或字符串（包括 `"3-5"`）。start_pos / end_pos 是可选 Markdown 位置，不能假设所有方法均有。
+- `chunk_db` / `bm25` / `vector_db` 检索 ref 可带 `chunk_id` / `chunk_index`；调试检索候选的 score 不会自动保存在通用 ref。table ref 另带从1开始的 `table_index` / `table_name`。
+- page 检索优先使用原生逐页投影，ref 可含 `page_range`、`length`、整数 `page_num`、`source_pages`、`bboxes` 及 `mapping_quality="middle_json"`，不保证 Markdown 位置；旧映射路径可能带 start_pos/end_pos，前导无映射内容还可能带 leading_unmapped。truncated 是旧整段回退路径的布尔标记，原生 / 逐页路径不保证带该键。
 - 顶层 `_texts` 键 = `{label: 拼接后实际注入 <search_result> 占位符的完整文本}`（多条命中以 `\n---\n` 拼接）。
-- `bboxes` = `[{page_num(int), bbox, page_size}]`，由 `lookup_bboxes` 从 `file_content.page_mapping` 查得，text 5 种检索（context/section/rule/chunk_db/vector_db）与 table 类携带（**非空才挂键**）；page 检索（整页切片）与 vl 类不挂。
+- `bboxes` = `[{page_num(int), bbox, page_size}]`，一般来自 page_mapping 反查；page 原生投影还可直接从 middle_json 提取。缺失布局时可无该键。VL 是图像推理元数据，不提供这一套 bbox。
+- _vl.key_pages 是明确查看的关键页：vl_model 为选中页，vl_locate 为定位 / 回退后高清查看页；vl_progressive 为 null，表示不知道精确来源页。total_pages / target_pages 是文档总页数 / 候选扫描范围，不能据此虚构所有页为来源。
+- `_hybrid` 记录 strategy、items、可选 selected_item；items 含每路 status / hit_count / adopted_count / source_pages 等诊断，真实引用仍在文本 label / _tables / _vl。消费方应合并这些实际来源。
 - **容错**：提取失败时整个 `source_refs` 为 NULL；存量老数据无 `text` / `_texts` / `bboxes` 键（老文件 page_mapping 无 bbox，重新解析后才有），消费方读取时需容错。
-- **进阶字段专属键**（`is_advanced=1` 才可能出现）：`_resolved_refs` = `{被引用 field_id: 实际填入的值}`；`_page_link` = `{source_field, model_pages, derived_range: [start, end], capped}`（仅 `page` 检索且配了 `page_source_field` 时）。
+- **进阶字段元数据**：`_resolved_refs` 为引用字段及替换值；`_page_link` 为顶层 page / VL 页码联动，text page 使用连续 derived_range，VL 使用离散 derived_pages；hybrid 各通道的页联动记录于 _hybrid_page_links。另可能有 _empty_refs / _params；均不作为真实 ref 列表遍历。
+- 程序命中页按每条 ref 的非空 bboxes[].page_num → 非空 page_nums → page_num 的优先级汇总，并加 _vl.key_pages。有效顶层 pages 优先于程序命中页；均无时 source_pages=[]。
 
 ###### 示例数据
 
 ```json
 {
-  "file_id": "a1b2c3d4e5f6",
+  "file_id": "3f2a7d4b0c2e45a98e0d6a5c1b8f9340",
   "field_id": "total_revenue",
   "extracted_value": "150000000",
   "reason": "从合并利润表第3行「营业总收入」列提取，金额为1.5亿元"
@@ -6912,14 +7768,15 @@ custom 类规则 `is_formatted=1` 时的输出字段树（`utils/output_schema.p
 
 ###### 表结构
 
-| 字段名 | 类型 | 约束 | 默认值 | 说明 |
-|--------|------|------|--------|------|
-| `file_id` | VARCHAR(64) | PK, NOT NULL | - | 文件 ID |
-| `rule_id` | VARCHAR(100) | PK, NOT NULL | - | 规则 ID（关联 analysis_rule） |
-| `result_value` | LONGTEXT | NOT NULL | '' | 分析结果值 |
-| `input_values` | JSON | NULLABLE | NULL | 输入字段值快照 |
-| `reason` | TEXT | NULLABLE | NULL | 分析理由/依据 |
-| `source_refs` | JSON | NULLABLE | NULL | 依赖字段的参考块，`{field_id: 该字段的 extraction_result.source_refs}`；启用网络搜索的规则另含 `_web_search` 键（query/结果列表溯源）。无依赖参考时为 NULL |
+| 字段名 | MySQL 类型 | 可空 | 约束 / 默认 | 说明 |
+|---|---|:--:|---|---|
+| `file_id` | `VARCHAR(64)` | 否 | PK | 文件唯一标识；上传按类型、文件名、纳秒时间和随机盐计算 SHA256 前32位 |
+| `rule_id` | `VARCHAR(100)` | 否 | PK | 规则唯一标识 |
+| `rule_version` | `INTEGER` | 是 | — | 执行规则版本，API 对外名 version |
+| `result_value` | `LONGTEXT` | 否 | ORM=空字符串 | 分析结果值 |
+| `input_values` | `JSON` | 是 | — | 输入字段值快照 |
+| `reason` | `TEXT` | 是 | — | 分析理由或程序生成的计算依据 |
+| `source_refs` | `JSON` | 是 | — | 按依赖字段 ID 嵌套的提取溯源，可含 _web_search/_params 等分析元数据；无来源时可空 |
 
 ###### 索引
 
@@ -6930,9 +7787,9 @@ custom 类规则 `is_formatted=1` 时的输出字段树（`utils/output_schema.p
 ###### 说明
 
 - 复合主键：`file_id` + `rule_id`
-- `result_value` 对于 judge 类型为 `"true"` 或 `"false"`
-- `result_value` 对于 calc 类型为计算结果（保留2位小数）
-- `result_value` 对于 custom 类型为模型自由生成的 `value`（`is_formatted=1` 时为按 `output_schema` 组织的结构化 JSON 字符串）
+- `result_value` 对于 judge 通常为字符串 `"true"` / `"false"`；当前实现也可保留非标准文本，且按子串归一化有误判边界，详见 15.2 的 judge 小节
+- `result_value` 对于 calc 为计算结果字符串；整数不带小数，非整数按 analysis.calc_precision 格式化（内置默认2位）
+- `result_value` 对于 custom 类型为模型自由生成的 `value`（`is_formatted=1` 时提示模型按 `output_schema` 组织结构化 JSON 字符串；服务端不逐字段校验模型结果类型）
 - `input_values` 记录分析时使用的字段值，便于追溯
 
 ###### input_values JSON 结构
@@ -6949,7 +7806,7 @@ custom 类规则 `is_formatted=1` 时的输出字段树（`utils/output_schema.p
 **判断类结果**
 ```json
 {
-  "file_id": "a1b2c3d4e5f6",
+  "file_id": "3f2a7d4b0c2e45a98e0d6a5c1b8f9340",
   "rule_id": "is_profitable",
   "result_value": "true",
   "input_values": {
@@ -6962,7 +7819,7 @@ custom 类规则 `is_formatted=1` 时的输出字段树（`utils/output_schema.p
 **计算类结果**
 ```json
 {
-  "file_id": "a1b2c3d4e5f6",
+  "file_id": "3f2a7d4b0c2e45a98e0d6a5c1b8f9340",
   "rule_id": "profit_margin",
   "result_value": "3.33",
   "input_values": {
@@ -6975,230 +7832,353 @@ custom 类规则 `is_formatted=1` 时的输出字段树（`utils/output_schema.p
 
 ---
 
+#### 4.3 新增任务、日志、项目、入参与版本表
+
+##### `analysis_task`
+
+| 字段名 | MySQL 类型 | 可空 | 约束 / 默认 | 说明 |
+|---|---|:--:|---|---|
+| `task_id` | `VARCHAR(64)` | 否 | PK | 独立分析异步任务标识 |
+| `status` | `VARCHAR(32)` | 否 | — | 对应任务/调用状态 |
+| `result` | `JSON` | 是 | — | 保存的完整业务结果 |
+| `error` | `TEXT` | 是 | — | 错误摘要 |
+| `created_at` | `DATETIME` | 否 | DB=now() | 创建时间 |
+| `updated_at` | `DATETIME` | 否 | DB=now() | 更新时间（自动更新） |
+
+##### `invocation_log`
+
+| 字段名 | MySQL 类型 | 可空 | 约束 / 默认 | 说明 |
+|---|---|:--:|---|---|
+| `log_id` | `VARCHAR(64)` | 否 | PK | 正式业务调用标识 |
+| `kind` | `VARCHAR(32)` | 否 | — | file_parse/file_retry/independent_analysis |
+| `status` | `VARCHAR(32)` | 否 | — | 对应任务/调用状态 |
+| `file_id` | `VARCHAR(64)` | 是 | — | 文件唯一标识；上传按类型、文件名、纳秒时间和随机盐计算 SHA256 前32位 |
+| `task_id` | `VARCHAR(64)` | 是 | — | 独立分析三种模式的关联标识；只有 async 额外有 analysis_task 可轮询 |
+| `type_id` | `VARCHAR(64)` | 是 | — | 类型唯一标识（默认类型固定为 `default`） |
+| `file_name` | `VARCHAR(512)` | 是 | — | 原始文件名 |
+| `file_size` | `BIGINT` | 是 | — | 文件大小（字节） |
+| `request_input` | `JSON` | 是 | — | 脱敏业务输入 |
+| `parameters` | `JSON` | 是 | — | 业务参数摘要 |
+| `stage_times` | `JSON` | 是 | — | 本次调用六阶段时间快照 |
+| `result` | `JSON` | 是 | — | 保存的完整业务结果 |
+| `error` | `TEXT` | 是 | — | 错误摘要 |
+| `created_at` | `DATETIME` | 否 | DB=now() | 创建时间 |
+| `started_at` | `DATETIME` | 是 | — | 执行开始时间 |
+| `finished_at` | `DATETIME` | 是 | — | 执行结束时间 |
+| `updated_at` | `DATETIME` | 否 | DB=now() | 更新时间（自动更新） |
+
+##### `project`
+
+| 字段名 | MySQL 类型 | 可空 | 约束 / 默认 | 说明 |
+|---|---|:--:|---|---|
+| `project_id` | `VARCHAR(64)` | 否 | PK | 项目归类，当前源码保留此维度 |
+| `project_name` | `VARCHAR(200)` | 否 | — | 项目显示名称 |
+| `description` | `TEXT` | 是 | — | 类型描述 |
+| `created_at` | `DATETIME` | 否 | DB=now() | 创建时间 |
+| `updated_at` | `DATETIME` | 否 | DB=now() | 更新时间（自动更新） |
+
+##### `type_param`
+
+| 字段名 | MySQL 类型 | 可空 | 约束 / 默认 | 说明 |
+|---|---|:--:|---|---|
+| `type_id` | `VARCHAR(64)` | 否 | PK | 类型唯一标识（默认类型固定为 `default`） |
+| `param_key` | `VARCHAR(64)` | 否 | PK | 类型入参键，与 type_id 为复合主键 |
+| `param_name` | `VARCHAR(200)` | 否 | — | 入参显示名称 |
+| `description` | `TEXT` | 是 | — | 类型描述 |
+| `default_value` | `TEXT` | 是 | — | 调用未传时兜底值 |
+| `required` | `TINYINT` | 否 | ORM=0 | 是否必需 |
+| `priority` | `INTEGER` | 否 | ORM=0 | 优先级 |
+| `created_at` | `DATETIME` | 否 | DB=now() | 创建时间 |
+| `updated_at` | `DATETIME` | 否 | DB=now() | 更新时间（自动更新） |
+
+##### `analysis_rule_version`
+
+| 字段名 | MySQL 类型 | 可空 | 约束 / 默认 | 说明 |
+|---|---|:--:|---|---|
+| `rule_id` | `VARCHAR(100)` | 否 | PK; FK analysis_rule.rule_id ON DELETE CASCADE | 规则唯一标识 |
+| `version` | `INTEGER` | 否 | PK | 历史版本号 |
+| `type_id` | `VARCHAR(64)` | 否 | ORM=default | 类型唯一标识（默认类型固定为 `default`） |
+| `config` | `JSON` | 否 | — | 该历史版本的完整配置 JSON |
+| `created_at` | `DATETIME` | 否 | DB=now() | 创建时间 |
+| `updated_at` | `DATETIME` | 否 | DB=now() | 更新时间（自动更新） |
+
+##### `extraction_field_version`
+
+| 字段名 | MySQL 类型 | 可空 | 约束 / 默认 | 说明 |
+|---|---|:--:|---|---|
+| `field_id` | `VARCHAR(100)` | 否 | PK; FK extraction_field.field_id ON DELETE CASCADE | 字段唯一标识 |
+| `version` | `INTEGER` | 否 | PK | 历史版本号 |
+| `type_id` | `VARCHAR(64)` | 否 | ORM=default | 类型唯一标识（默认类型固定为 `default`） |
+| `config` | `JSON` | 否 | — | 该历史版本的完整配置 JSON |
+| `created_at` | `DATETIME` | 否 | DB=now() | 创建时间 |
+| `updated_at` | `DATETIME` | 否 | DB=now() | 更新时间（自动更新） |
+
 #### 5. 向量数据库 (Milvus)
 
-除 MySQL 外，系统还使用 Milvus 存储文本分块的向量表示（embedding 阶段写入；`doc_type.enable_embedding=0` 的类型跳过）。
+Milvus 保存子块，MySQL file_chunk 保存父块；不能假定 chunk_id 与记录数一一对应。普通父块按128个当前长度单位（characters/tokens）目标再切子块，表格一般不细分；内部 vector_db 提取以 parent_chunk_id 回填父块文本。POST /search 直接返回 Milvus 子块及 parent_chunk_id，不执行该回填。子块位置、页码、序号继承父块。
 
-##### 5.1 Collection 结构
+| 字段 | 类型 / 约束 | 说明 |
+|---|---|---|
+| `chunk_id` | VARCHAR(64)，主键 | 子块 ID，形如父块 ID_s序号 |
+| `file_id` | VARCHAR(64) | 所属文件 |
+| `parent_chunk_id` | VARCHAR(64) | 对应 MySQL 父块 |
+| `chunk_index/total_chunks` | INT64 | 继承父块序号与数量 |
+| `chunk_content` | VARCHAR(65535) | 子块文本 |
+| `start_pos/end_pos` | INT64 | 父块原文范围 |
+| `page_num` | VARCHAR(20) | 继承父块页码 |
+| `embedding` | FLOAT_VECTOR | dim=embedding.embedding_dim |
 
-**Collection 名称**: 由 `configs/config.yaml` 的 `milvus.collection_name` 配置，启动时自动创建（`utils/milvus_client.py:ensure_collection`）。
+Embedding 客户端把每段输入按当前本地编码截至8192 Token；这不是供应商模型实际可接受长度的保证。模型默认集合名 file_chunks，索引 IVF_FLAT、COSINE、nlist=1024，部署配置可覆盖。写入按字段固定顺序并按 max_insert_bytes 预算分批；已有集合缺 parent_chunk_id、顺序不一致或可读取向量维度不符时会报 schema 不匹配。
 
-| 字段名 | 类型 | 说明 |
-|--------|------|------|
-| `chunk_id` | VARCHAR(64) | 主键（与 `file_chunk.chunk_id` 一致） |
-| `file_id` | VARCHAR(64) | 文件 ID |
-| `chunk_index` | INT64 | 分块序号 |
-| `total_chunks` | INT64 | 分块总数 |
-| `chunk_content` | VARCHAR(65535) | 分块文本（冗余存储，检索结果直接可用） |
-| `start_pos` | INT64 | 在 markdown 全文中的起始位置 |
-| `end_pos` | INT64 | 在 markdown 全文中的结束位置 |
-| `page_num` | VARCHAR(20) | 所在 PDF 页码 |
-| `embedding` | FLOAT_VECTOR | 向量（维度 = `embedding.embedding_dim` 配置，须与所用嵌入模型输出维度一致） |
+#### 6. 当前 ORM 建表 SQL
 
-##### 5.2 索引配置
-
-由 `milvus` 配置节决定（默认值参见本文内 `utils/config.py`）：
-
-- **索引类型**: `index_type`（默认 IVF_FLAT）
-- **度量方式**: `metric_type`（默认 L2 欧氏距离）
-- **nlist**: `nlist` 配置项
-- **检索 topK**: `search_topk` 配置项
-
-> `vector_db` 检索返回的 `chunk_content`/`start_pos`/`end_pos`/`page_num` 直接来自 Milvus 冗余字段，无需回查 MySQL；`start_pos`/`end_pos` 同样用于 `source_refs.bboxes` 定位。
-
----
-
-#### 6. 建表 SQL
-
-> 实际建库建表由启动时 `service/init_service.py:run_init` 按 `model/tables.py` ORM 自动完成（含旧库增量 ALTER 迁移），库名取 `configs/config.yaml` 的 `mysql.database`。以下 SQL 仅作参考。
+以下为 MySQL 方言编译结果，不含建库/字符集/存量 ALTER，Python 侧默认不自动转数据库 DEFAULT。部署以 run_init 的建表与迁移为准。
 
 ```sql
--- 创建数据库（库名取 mysql.database 配置）
-CREATE DATABASE IF NOT EXISTS wanz_parse
-  DEFAULT CHARACTER SET utf8mb4
-  DEFAULT COLLATE utf8mb4_unicode_ci;
+CREATE TABLE analysis_result (
+	file_id VARCHAR(64) NOT NULL,
+	rule_id VARCHAR(100) NOT NULL,
+	rule_version INTEGER,
+	result_value LONGTEXT NOT NULL,
+	input_values JSON,
+	reason TEXT,
+	source_refs JSON,
+	PRIMARY KEY (file_id, rule_id)
+);
+CREATE INDEX ix_analysis_result_file_id ON analysis_result (file_id);
 
-USE wanz_parse;
+CREATE TABLE analysis_rule (
+	rule_id VARCHAR(100) NOT NULL,
+	type_id VARCHAR(64) NOT NULL,
+	latest_version INTEGER NOT NULL,
+	rule_name VARCHAR(200) NOT NULL,
+	rule_type ENUM('judge','calc','custom') NOT NULL,
+	expression TEXT NOT NULL,
+	system_prompt TEXT,
+	depend_fields JSON,
+	extra_params JSON,
+	web_search JSON,
+	is_formatted TINYINT NOT NULL,
+	output_schema JSON,
+	enabled TINYINT NOT NULL,
+	priority INTEGER NOT NULL,
+	created_at DATETIME NOT NULL DEFAULT now(),
+	updated_at DATETIME NOT NULL DEFAULT now(),
+	PRIMARY KEY (rule_id)
+);
+CREATE INDEX ix_analysis_rule_type_id ON analysis_rule (type_id);
 
--- 0. doc_type 表
-CREATE TABLE IF NOT EXISTS doc_type (
-  type_id VARCHAR(64) PRIMARY KEY,
-  type_name VARCHAR(200) NOT NULL,
-  description TEXT NULL,
-  max_parse_pages INT NULL,
-  enable_embedding TINYINT NOT NULL DEFAULT 1,
-  is_default TINYINT DEFAULT 0,
-  is_template TINYINT DEFAULT 0,
-  parent_type_id VARCHAR(64) NULL,
-  enabled TINYINT DEFAULT 1,
-  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+CREATE TABLE analysis_task (
+	task_id VARCHAR(64) NOT NULL,
+	status VARCHAR(32) NOT NULL,
+	result JSON,
+	error TEXT,
+	created_at DATETIME NOT NULL DEFAULT now(),
+	updated_at DATETIME NOT NULL DEFAULT now(),
+	PRIMARY KEY (task_id)
+);
+CREATE INDEX ix_analysis_task_status ON analysis_task (status);
 
--- 1. files 表
-CREATE TABLE IF NOT EXISTS files (
-  file_id VARCHAR(64) PRIMARY KEY,
-  type_id VARCHAR(64) NOT NULL DEFAULT 'default',
-  file_name VARCHAR(512) NOT NULL,
-  file_size BIGINT DEFAULT 0,
-  create_time DATETIME DEFAULT CURRENT_TIMESTAMP,
-  start_parsing_time DATETIME NULL,
-  end_parsing_time DATETIME NULL,
-  start_tableing_time DATETIME NULL,
-  end_tableing_time DATETIME NULL,
-  start_chunking_time DATETIME NULL,
-  end_chunking_time DATETIME NULL,
-  start_embedding_time DATETIME NULL,
-  end_embedding_time DATETIME NULL,
-  start_extracting_time DATETIME NULL,
-  end_extracting_time DATETIME NULL,
-  start_analyzing_time DATETIME NULL,
-  end_analyzing_time DATETIME NULL,
-  progress VARCHAR(32) DEFAULT 'parsing',
-  error TEXT NULL,
-  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-  INDEX ix_files_type_id (type_id)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+CREATE TABLE doc_type (
+	type_id VARCHAR(64) NOT NULL,
+	type_name VARCHAR(200) NOT NULL,
+	description TEXT,
+	max_parse_pages INTEGER,
+	enable_embedding TINYINT NOT NULL,
+	is_default TINYINT NOT NULL,
+	is_template TINYINT NOT NULL,
+	parent_type_id VARCHAR(64),
+	project_id VARCHAR(64),
+	enabled TINYINT NOT NULL,
+	created_at DATETIME NOT NULL DEFAULT now(),
+	updated_at DATETIME NOT NULL DEFAULT now(),
+	PRIMARY KEY (type_id)
+);
 
--- 2. file_content 表
-CREATE TABLE IF NOT EXISTS file_content (
-  file_id VARCHAR(64) PRIMARY KEY,
-  file_content LONGTEXT NOT NULL,
-  middle_json LONGTEXT NULL,
-  page_mapping JSON NULL
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+CREATE TABLE extraction_field (
+	field_id VARCHAR(100) NOT NULL,
+	type_id VARCHAR(64) NOT NULL,
+	latest_version INTEGER NOT NULL,
+	field_name VARCHAR(200) NOT NULL,
+	source_type ENUM('table','text','vl') NOT NULL,
+	enabled TINYINT NOT NULL,
+	priority INTEGER NOT NULL,
+	is_advanced TINYINT NOT NULL,
+	depend_fields JSON,
+	extra_params JSON,
+	use_llm TINYINT NOT NULL,
+	empty_retry_enabled TINYINT NOT NULL,
+	empty_retry_count INTEGER NOT NULL,
+	created_at DATETIME NOT NULL DEFAULT now(),
+	updated_at DATETIME NOT NULL DEFAULT now(),
+	table_name_pattern VARCHAR(500),
+	table_match_type ENUM('exact','fuzzy','contains','llm'),
+	table_match_keywords JSON,
+	table_match_max_results INTEGER,
+	table_system_prompt TEXT,
+	table_match_prompt TEXT,
+	table_extract_prompt TEXT,
+	search_type ENUM('context','section','rule','chunk_db','bm25','vector_db','page','hybrid'),
+	search_config JSON,
+	text_system_prompt TEXT,
+	text_extract_prompt TEXT,
+	vl_method ENUM('vl_model','vl_progressive','vl_locate'),
+	vl_config JSON,
+	vl_system_prompt TEXT,
+	vl_extract_prompt TEXT,
+	PRIMARY KEY (field_id)
+);
+CREATE INDEX ix_extraction_field_type_id ON extraction_field (type_id);
 
--- 3. file_table 表
-CREATE TABLE IF NOT EXISTS file_table (
-  file_id VARCHAR(64) NOT NULL,
-  table_index INT NOT NULL,
-  total_table INT DEFAULT 0,
-  table_name VARCHAR(500) DEFAULT '',
-  table_content LONGTEXT NOT NULL,
-  start_pos INT DEFAULT 0,
-  end_pos INT DEFAULT 0,
-  page_num VARCHAR(20) NULL DEFAULT '',
-  PRIMARY KEY (file_id, table_index),
-  INDEX ix_file_table_file_id (file_id)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+CREATE TABLE extraction_result (
+	file_id VARCHAR(64) NOT NULL,
+	field_id VARCHAR(100) NOT NULL,
+	field_version INTEGER,
+	extracted_value LONGTEXT NOT NULL,
+	reason TEXT,
+	source_refs JSON,
+	model_pages JSON,
+	PRIMARY KEY (file_id, field_id)
+);
+CREATE INDEX ix_extraction_result_file_id ON extraction_result (file_id);
 
--- 4. file_chunk 表
-CREATE TABLE IF NOT EXISTS file_chunk (
-  file_id VARCHAR(64) NOT NULL,
-  chunk_id VARCHAR(64) NOT NULL,
-  chunk_index INT DEFAULT 0,
-  total_chunks INT DEFAULT 0,
-  chunk_content TEXT NOT NULL,
-  start_pos INT DEFAULT 0,
-  end_pos INT DEFAULT 0,
-  page_num VARCHAR(20) NULL DEFAULT '',
-  PRIMARY KEY (file_id, chunk_id),
-  INDEX ix_file_chunk_file_id (file_id)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+CREATE TABLE file_chunk (
+	file_id VARCHAR(64) NOT NULL,
+	chunk_id VARCHAR(64) NOT NULL,
+	chunk_index INTEGER NOT NULL,
+	total_chunks INTEGER NOT NULL,
+	chunk_content TEXT NOT NULL,
+	start_pos INTEGER NOT NULL,
+	end_pos INTEGER NOT NULL,
+	page_num VARCHAR(20),
+	PRIMARY KEY (file_id, chunk_id)
+);
+CREATE INDEX ix_file_chunk_file_id ON file_chunk (file_id);
 
--- 5. extraction_field 表
-CREATE TABLE IF NOT EXISTS extraction_field (
-  field_id VARCHAR(100) PRIMARY KEY,
-  type_id VARCHAR(64) NOT NULL DEFAULT 'default',
-  field_name VARCHAR(200) NOT NULL,
-  source_type ENUM('table', 'text', 'vl') NOT NULL,
-  enabled TINYINT DEFAULT 1,
-  priority INT DEFAULT 0,
-  use_llm TINYINT NOT NULL DEFAULT 1,
-  is_advanced TINYINT NOT NULL DEFAULT 0,
-  depend_fields JSON NULL,
-  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-  table_name_pattern VARCHAR(500) NULL,
-  table_match_type ENUM('exact', 'fuzzy', 'contains', 'llm') NULL,
-  table_match_keywords JSON NULL,
-  table_match_max_results INT NULL,
-  table_system_prompt TEXT NULL,
-  table_extract_prompt TEXT NULL,
-  search_type ENUM('context', 'section', 'rule', 'chunk_db', 'vector_db', 'page') NULL,
-  search_config JSON NULL,
-  text_system_prompt TEXT NULL,
-  text_extract_prompt TEXT NULL,
-  vl_method VARCHAR(32) NULL,        -- 应用层 enum：vl_model/vl_progressive/vl_locate
-  vl_config JSON NULL,
-  vl_system_prompt TEXT NULL,
-  vl_extract_prompt TEXT NULL,
-  INDEX ix_extraction_field_type_id (type_id)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+CREATE TABLE file_content (
+	file_id VARCHAR(64) NOT NULL,
+	file_content LONGTEXT NOT NULL,
+	middle_json LONGTEXT,
+	page_mapping JSON,
+	PRIMARY KEY (file_id)
+);
 
--- 注：vl_method 在 ORM (model/tables.py) 层用 ENUM('vl_model','vl_progressive','vl_locate')；
--- DDL 用 VARCHAR(32) 是 init_service.py 自动迁移逻辑的兼容选择，旧库 ALTER ADD 时不需重排 ENUM。
+CREATE TABLE file_table (
+	file_id VARCHAR(64) NOT NULL,
+	table_index INTEGER NOT NULL,
+	total_table INTEGER NOT NULL,
+	table_name VARCHAR(500) NOT NULL,
+	table_content LONGTEXT NOT NULL,
+	start_pos INTEGER NOT NULL,
+	end_pos INTEGER NOT NULL,
+	page_num VARCHAR(20),
+	PRIMARY KEY (file_id, table_index)
+);
+CREATE INDEX ix_file_table_file_id ON file_table (file_id);
 
--- 6. analysis_rule 表
-CREATE TABLE IF NOT EXISTS analysis_rule (
-  rule_id VARCHAR(100) PRIMARY KEY,
-  type_id VARCHAR(64) NOT NULL DEFAULT 'default',
-  rule_name VARCHAR(200) NOT NULL,
-  rule_type ENUM('judge', 'calc', 'custom') NOT NULL,
-  expression TEXT NOT NULL,
-  system_prompt TEXT NULL,
-  depend_fields JSON NULL,
-  web_search JSON NULL,
-  is_formatted TINYINT NOT NULL DEFAULT 0,
-  output_schema JSON NULL,
-  enabled TINYINT DEFAULT 1,
-  priority INT DEFAULT 0,
-  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-  INDEX ix_analysis_rule_type_id (type_id)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+CREATE TABLE files (
+	file_id VARCHAR(64) NOT NULL,
+	type_id VARCHAR(64) NOT NULL,
+	file_name VARCHAR(512) NOT NULL,
+	file_size BIGINT NOT NULL,
+	input_params JSON,
+	config_snapshot JSON,
+	create_time DATETIME NOT NULL DEFAULT now(),
+	start_parsing_time DATETIME,
+	end_parsing_time DATETIME,
+	start_tableing_time DATETIME,
+	end_tableing_time DATETIME,
+	start_chunking_time DATETIME,
+	end_chunking_time DATETIME,
+	start_embedding_time DATETIME,
+	end_embedding_time DATETIME,
+	start_extracting_time DATETIME,
+	end_extracting_time DATETIME,
+	start_analyzing_time DATETIME,
+	end_analyzing_time DATETIME,
+	progress VARCHAR(32) NOT NULL,
+	error TEXT,
+	updated_at DATETIME NOT NULL DEFAULT now(),
+	PRIMARY KEY (file_id)
+);
+CREATE INDEX ix_files_type_id ON files (type_id);
 
--- 7. extraction_result 表
-CREATE TABLE IF NOT EXISTS extraction_result (
-  file_id VARCHAR(64) NOT NULL,
-  field_id VARCHAR(100) NOT NULL,
-  extracted_value LONGTEXT NOT NULL,
-  reason TEXT NULL,
-  source_refs JSON NULL,
-  model_pages JSON NULL,
-  PRIMARY KEY (file_id, field_id),
-  INDEX ix_extraction_result_file_id (file_id)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+CREATE TABLE invocation_log (
+	log_id VARCHAR(64) NOT NULL,
+	kind VARCHAR(32) NOT NULL,
+	status VARCHAR(32) NOT NULL,
+	file_id VARCHAR(64),
+	task_id VARCHAR(64),
+	type_id VARCHAR(64),
+	file_name VARCHAR(512),
+	file_size BIGINT,
+	request_input JSON,
+	parameters JSON,
+	stage_times JSON,
+	result JSON,
+	error TEXT,
+	created_at DATETIME NOT NULL DEFAULT now(),
+	started_at DATETIME,
+	finished_at DATETIME,
+	updated_at DATETIME NOT NULL DEFAULT now(),
+	PRIMARY KEY (log_id)
+);
+CREATE INDEX ix_invocation_log_created_at ON invocation_log (created_at);
+CREATE INDEX ix_invocation_log_file_id ON invocation_log (file_id);
+CREATE INDEX ix_invocation_log_kind ON invocation_log (kind);
+CREATE INDEX ix_invocation_log_status ON invocation_log (status);
+CREATE INDEX ix_invocation_log_task_id ON invocation_log (task_id);
+CREATE INDEX ix_invocation_log_type_id ON invocation_log (type_id);
 
--- 8. analysis_result 表
-CREATE TABLE IF NOT EXISTS analysis_result (
-  file_id VARCHAR(64) NOT NULL,
-  rule_id VARCHAR(100) NOT NULL,
-  result_value LONGTEXT NOT NULL,
-  input_values JSON NULL,
-  reason TEXT NULL,
-  source_refs JSON NULL,
-  PRIMARY KEY (file_id, rule_id),
-  INDEX ix_analysis_result_file_id (file_id)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+CREATE TABLE project (
+	project_id VARCHAR(64) NOT NULL,
+	project_name VARCHAR(200) NOT NULL,
+	description TEXT,
+	created_at DATETIME NOT NULL DEFAULT now(),
+	updated_at DATETIME NOT NULL DEFAULT now(),
+	PRIMARY KEY (project_id)
+);
+
+CREATE TABLE type_param (
+	type_id VARCHAR(64) NOT NULL,
+	param_key VARCHAR(64) NOT NULL,
+	param_name VARCHAR(200) NOT NULL,
+	description TEXT,
+	default_value TEXT,
+	required TINYINT NOT NULL,
+	priority INTEGER NOT NULL,
+	created_at DATETIME NOT NULL DEFAULT now(),
+	updated_at DATETIME NOT NULL DEFAULT now(),
+	PRIMARY KEY (type_id, param_key)
+);
+
+CREATE TABLE analysis_rule_version (
+	rule_id VARCHAR(100) NOT NULL,
+	version INTEGER NOT NULL,
+	type_id VARCHAR(64) NOT NULL,
+	config JSON NOT NULL,
+	created_at DATETIME NOT NULL DEFAULT now(),
+	updated_at DATETIME NOT NULL DEFAULT now(),
+	PRIMARY KEY (rule_id, version),
+	FOREIGN KEY(rule_id) REFERENCES analysis_rule (rule_id) ON DELETE CASCADE
+);
+CREATE INDEX ix_analysis_rule_version_type_id ON analysis_rule_version (type_id);
+
+CREATE TABLE extraction_field_version (
+	field_id VARCHAR(100) NOT NULL,
+	version INTEGER NOT NULL,
+	type_id VARCHAR(64) NOT NULL,
+	config JSON NOT NULL,
+	created_at DATETIME NOT NULL DEFAULT now(),
+	updated_at DATETIME NOT NULL DEFAULT now(),
+	PRIMARY KEY (field_id, version),
+	FOREIGN KEY(field_id) REFERENCES extraction_field (field_id) ON DELETE CASCADE
+);
+CREATE INDEX ix_extraction_field_version_type_id ON extraction_field_version (type_id);
+
 ```
 
----
-
-#### 附录：字段类型速查
-
-| MySQL 类型 | 存储范围 | 用途 |
-|------------|----------|------|
-| VARCHAR(64) | 最多 64 字符 | ID 类字段 |
-| VARCHAR(100) | 最多 100 字符 | 配置 ID |
-| VARCHAR(200) | 最多 200 字符 | 名称字段 |
-| VARCHAR(500) | 最多 500 字符 | 模式/结果值 |
-| VARCHAR(512) | 最多 512 字符 | 文件名 |
-| TEXT | 最多 64KB | 中等文本 |
-| LONGTEXT | 最多 4GB | 大文本（全文、表格内容） |
-| JSON | 变长 | 结构化配置 |
-| TINYINT | 0-255 | 布尔标志 |
-| INT | ±21亿 | 序号、计数 |
-| BIGINT | ±922亿亿 | 文件大小 |
-| DATETIME | 日期时间 | 时间戳 |
-| ENUM | 枚举值 | 固定选项 |
-
----
-
-*文档版本: 2.0.0 | 最后更新: 2026-06 | 表结构说明同步自 model/tables.py*
-
-
-### 12.7 枚举值与状态机
+### 15.7 枚举值与状态机
 
 > 对应服务版本 0.3.0
 
@@ -7210,12 +8190,17 @@ CREATE TABLE IF NOT EXISTS analysis_result (
 
 | 枚举 | 配置位置 | 取值 |
 |---|---|---|
-| [SourceType](#sourcetype) | `extraction_field.source_type` | `table` · `text` · `vl` |
-| [TableMatchType](#tablematchtype) | `table` 来源的 `table_match_type` | `exact` · `fuzzy` · `contains` · `llm` |
-| [SearchType](#searchtype) | `text` 来源的 `search_type` | `context` · `section` · `rule` · `chunk_db` · `vector_db` · `page` |
-| [VLMethod](#vlmethod) | `vl` 来源的 `vl_method` | `vl_model` · `vl_progressive` · `vl_locate` |
-| [RuleType](#ruletype) | `analysis_rule.rule_type` | `judge` · `calc` · `custom` |
-| [progress](#progress) | `files.progress` | 参见本文内 [progress 状态机](#progress-状态机) |
+| [SourceType](#sourcetype-字段来源类型) | `extraction_field.source_type` | `table` · `text` · `vl` |
+| [TableMatchType](#tablematchtype-表格匹配方式) | `table` 来源的 `table_match_type` | `exact` · `fuzzy` · `contains` · `llm` |
+| [SearchType](#searchtype-文本检索方式) | `text` 来源的 `search_type` | `context` · `section` · `rule` · `chunk_db` · `bm25` · `vector_db` · `page` · `hybrid` |
+| [VLMethod](#vlmethod-vl-抽取方法) | `vl` 来源的 `vl_method` | `vl_model` · `vl_progressive` · `vl_locate` |
+| [RuleType](#ruletype-分析规则类型) | `analysis_rule.rule_type` | `judge` · `calc` · `custom` |
+| 运行方式 | 文件上传 / 重试、独立分析的 mode | `sync` · `async` · `stream`；字段 / 规则调试仅支持 sync、stream |
+| 分析来源 | 独立分析 source | `values` · `file` |
+| 回调粒度 | callback_mode | `full` · `simple` |
+| 混合策略 | search_config.strategy | `union` · `fallback` |
+| 混合通道状态 | _hybrid.items[].status | `pending` · `running` · `matched` · `empty` · `error` · `skipped` |
+| [progress](#progress-状态机) | `files.progress` | 参见本文内 [progress 状态机](#progress-状态机) |
 
 ---
 
@@ -7227,8 +8212,8 @@ CREATE TABLE IF NOT EXISTS analysis_result (
 
 | 值 | 说明 |
 |----|------|
-| `table` | 从已提取的表格中匹配并 LLM 抽取 |
-| `text` | 从 Markdown 文本检索后 LLM 抽取 |
+| `table` | 从已提取的表格中匹配并 LLM 抽取；use_llm=0 返回检索原文 |
+| `text` | 从文本 / 分块检索后 LLM 抽取，或 hybrid 多源检索；use_llm=0 可返回检索原文 |
 | `vl` | 直接对原 PDF 走 VL 视觉模型抽取 |
 
 <a id="tablematchtype"></a>
@@ -7239,9 +8224,9 @@ CREATE TABLE IF NOT EXISTS analysis_result (
 
 | 值 | 说明 |
 |----|------|
-| `exact` | 精确匹配 |
-| `fuzzy` | 模糊匹配 |
-| `contains` | 包含匹配 |
+| `exact` | Python 正则 fullmatch |
+| `fuzzy` | 普通词按 SequenceMatcher 相似度≥0.8；含正则元字符时用正则 search |
+| `contains` | Python 正则 search |
 | `llm` | LLM 语义匹配（可携带 `table_match_keywords`） |
 
 <a id="searchtype"></a>
@@ -7256,8 +8241,10 @@ CREATE TABLE IF NOT EXISTS analysis_result (
 | `section` | 章节标题匹配 |
 | `rule` | 关键词起点 + 停止词边界 |
 | `chunk_db` | MySQL 内分块检索 |
-| `vector_db` | Milvus 语义检索 |
-| `page` | 按 `page_range` 直接切 Markdown 喂 LLM；占位符固定为 `<search_result>page_content</search_result>`，可配 `max_length` 末尾截断 |
+| `bm25` | 分块快照 BM25 词法检索，无需 embedding |
+| `vector_db` | 单文件子块向量评分并回填父块；超规模降级 Milvus ANN |
+| `page` | page_range 仅单页 / 连续区间；优先 middle_json 原生逐页文本，回退 Markdown 映射；固定 page_content 占位符，可用 max_length 截断 |
+| `hybrid` | 按 items 顺序组合多路文本 / 表格；union 合并证据，fallback 采用首个命中通道并允许 VL 兜底 |
 
 <a id="vlmethod"></a>
 
@@ -7293,6 +8280,8 @@ CREATE TABLE IF NOT EXISTS analysis_result (
 
 **成功路径：** `parsing` → `tableing` → `chunking` → `embedding` → `extracting` → `analyzing` → `complete`
 
+新上传文件先进入 `queued`，等待全局管线并发池后进入 parsing。queued 也属于处理中状态；尚未进入 parsing 时没有相应阶段开始时间。
+
 每个 `*ing` 状态都有对应的 `*_failed` 失败态；阶段失败时 `progress` 置为 `<stage>_failed` 并把错误写入 `files.error`。
 
 ```
@@ -7312,6 +8301,7 @@ parsing ──► tableing ──► chunking ──► embedding ──► extr
 
 | 值 | 说明 |
 |----|------|
+| `queued` | 已受理，等待全局管线令牌 |
 | `parsing` / `parsing_failed` | 解析（MinerU） |
 | `tableing` / `tableing_failed` | 表格识别（LLM 命名） |
 | `chunking` / `chunking_failed` | 分块 |
@@ -7320,214 +8310,359 @@ parsing ──► tableing ──► chunking ──► embedding ──► extr
 | `analyzing` / `analyzing_failed` | 逻辑分析 |
 | `complete` | 处理完成 |
 
-> 启动时 `init_service` 会把所有残留的 `*ing` 状态强制改为 `*_failed`（崩溃恢复），并清理对应的孤儿数据。兼容旧值 `table_name_validating` → `tableing`。
+> 启动时 `init_service` 会把所有残留的 `*ing` 状态强制改为 `*_failed`，queued 改为 parsing_failed，并清理对应的孤儿数据。兼容旧值 `table_name_validating` → `tableing`。
 
 > 重试（`POST /file/{id}/retry/{stage}`）会重置目标阶段及所有下游阶段的开始/结束时间戳，清理下游数据后从该阶段重跑。阶段与接口细节已在本文 `/file` 章节列出。
 
-
-### 12.8 MinerU 解析集成
+### 15.8 MinerU 解析集成
 
 > 对应服务版本 0.3.0
 
-本文档面向维护者，描述本系统当前对 MinerU 解析服务的完整调用实现（请求 → 返回 → 后处理、page_mapping 构建、错误边界），供其他 AI / 开发者对接或复刻时参考。
+本节描述本仓库对外部 MinerU 的调用实现，不将外部服务接口计入本系统业务路由数量。依据 service/mineru_client.py、service/parse_service.py、service/pipeline_service.py 和 utils/page_mapping.py。
 
-涉及代码：`service/mineru_client.py`（HTTP 调用）、`service/parse_service.py`（业务封装）、`utils/page_mapping.py`（后处理）、`utils/config.py`（配置）。
+#### 1. 调用链与完成边界
 
-#### 1. 总览
-
-MinerU 是外部部署的 PDF 解析服务。本系统在管线的 **parsing 阶段**调用它，将 PDF 二进制转换为 Markdown 全文（`md_content`）和结构化布局信息（`middle_json`），随后基于二者构建「markdown 位置 → PDF 页码/bbox」映射（`page_mapping`），三者一并落库到 `file_content` 表。
-
-```
-上传 PDF（blue_print/file_router.py，校验 max_file_size）
-        │ file_content_bytes
-        ▼
-parse_service.parse_file()        ← 更新 files.progress = "parsing"，记录开始时间
-        │
-        ▼
-mineru_client.parse_pdf()         ← POST {base_url}/file_parse（multipart）
-        │ 同步等待响应（单次 HTTP 请求，无轮询）
-        ▼
-{md_content, middle_json}
-        │
-        ▼
-page_mapping.build_page_mapping() ← middle_json + md_content → 位置/页码/bbox 映射
-        │                           （文本块前缀锚定 + 表格块 <table 字面量锚定）
-        ▼
-parse_service.save_file_content() ← 写入 file_content 表（md + middle_json + page_mapping）
+```text
+POST /file/parse 创建 files（初态 queued）并尝试保存原始 PDF
+  → 等待 global_pipeline 并发槽
+  → parse_service.parse_file：progress=parsing，写 start_parsing_time 并提交
+  → 读取文件所属类型 max_parse_pages，释放只读数据库事务
+  → 等待 mineru_parse 独立并发槽
+  → 单次 POST {mineru.base_url}/file_parse，同一 HTTP 响应返回结果，无轮询
+  → 释放 mineru_parse 槽，写 end_parsing_time 并提交
+  → 管线构建 page_mapping
+  → save_file_content 保存 Markdown、middle_json、page_mapping
+  → 回调 parsing/stage_done 或 SSE content_saved，再进入 tableing
 ```
 
-#### 2. 配置（`configs/config.yaml` → `MineruConfig`）
+end_parsing_time 在 MinerU 返回后记录，未包含后续映射构建和大字段保存耗时；而 start_parsing_time 在等待 mineru_parse 槽之前记录，因此包含该独立队列的等待。上传侧 global_pipeline 的排队等待不计入解析耗时。出现“解析已完成”日志也不代表 file_content 已可靠落库。
+
+#### 2. 配置与限制
+
+下表为 Pydantic 模型默认值，不把某个部署 YAML 的私有地址或覆盖值当作统一默认值：
+
+| 配置 | 类型 | 模型默认 | 约束与说明 |
+|---|---|---|---|
+| mineru.base_url | string | http://localhost:8888 | 去除末尾 / 后拼 /file_parse |
+| mineru.backend | string | vllm-async-engine | 原样传给 MinerU backend 表单字段 |
+| mineru.queue_width | integer | 1 | >=1；当前进程独立的 MinerU 请求并发上限，仍受 global_pipeline 总闸限制 |
+| mineru.parse_timeout | integer | 300 | >=1，单位秒；传给 httpx.AsyncClient(timeout=...)，不应理解为整个处理管线的总超时 |
+| mineru.max_file_size | integer | 104857600 | >=1，单位字节；上传路由读取完整文件后检查，超限 HTTP 200 + code=400 |
+| doc_type.max_parse_pages | integer/null | null | 文档类型配置，只解析前 N 页；请求实际用所属类型运行时配置 |
+
+不要混淆 doc_type 的 max_parse_pages 与 /file/parse 表单参数：上传没有同名参数；应先配置类型。客户端函数若收到 <=0 会视为不限页数，但类型请求模型本身要求设置时 >=1。
+
+示例（非真实部署配置）：
 
 ```yaml
 mineru:
-  base_url: "http://36.151.147.207:7078"   # MinerU 服务地址
-  backend: "vllm-async-engine"             # 解析后端，随表单透传给 MinerU
-  queue_width: 1                           # 当前进程的 MinerU 解析并发上限（独立于 global_pipeline）
-  parse_timeout: 1200                      # HTTP 超时（秒），整个解析请求的等待上限
-  max_file_size: 104857600                 # 上传文件大小上限（字节），100MB，在上传路由校验
+  base_url: "http://localhost:8888"
+  backend: "vllm-async-engine"
+  queue_width: 1
+  parse_timeout: 300
+  max_file_size: 104857600
 ```
 
-Pydantic 模型默认值（`utils/config.py:25`）：`base_url="http://localhost:8888"`、`backend="vllm-async-engine"`、`parse_timeout=300`、`max_file_size=104857600`。
+#### 3. 外部请求逐项契约
 
-另有**按文档类型覆盖**的 `max_parse_pages`（最大解析页数）：`parse_service.parse_file` 通过 `get_file_type_runtime_config(file_id)` 读取文件所属类型的运行时配置，若设置了 `max_parse_pages` 则只解析前 N 页。
+一次只上传一个文件，接口为 POST /file_parse，Content-Type 为 multipart/form-data。文件 part 的字段名是 files（复数），不是本系统入口的 file。
 
-#### 3. HTTP 请求细节（`service/mineru_client.py:parse_pdf`）
+| 部分 | 字段 | 类型 | 本系统发送值 | 说明 |
+|---|---|---|---|---|
+| 文件 | files | 二进制 | (file_name, file_content, application/pdf) | 文件名为上传原名 |
+| 表单 | return_middle_json | string | true | 请求布局 JSON |
+| 表单 | return_model_output | string | false | 不取模型原始输出 |
+| 表单 | return_md | string | true | 请求 Markdown |
+| 表单 | return_images | string | false | 不取图片字节 |
+| 表单 | start_page_id | string | 0 | 0-indexed 起页 |
+| 表单 | end_page_id | string | N-1 或 99999 | 有 N 页限制时为闭区间末页，否则使用大值 |
+| 表单 | parse_method | string | auto | 透传固定解析方法 |
+| 表单 | lang_list | string | ch | 语言设置 |
+| 表单 | output_dir | string | ./{file_id}；未给 ID 时 . | MinerU 侧输出路径，不是本系统 uploads 路径 |
+| 表单 | backend | string | mineru.backend 配置值 | 外部服务后端名称 |
 
-**接口**：`POST {base_url}/file_parse`（`base_url` 去尾部 `/` 后拼接）
+不经过本系统入口的外部 MinerU 请求示例（这里只演示对接，不要求提供本系统 API Key）：
 
-**请求方式**：`httpx.AsyncClient` 单次 POST，`timeout=parse_timeout`（默认配置 1200s）。**同步等待整个解析完成**——没有任务 ID、没有轮询，MinerU 在这一个 HTTP 响应里直接返回解析结果。
-
-**multipart 文件部分**：
-
-```python
-files = {"files": (file_name, file_content, "application/pdf")}
+```bash
+curl -X POST "http://localhost:8888/file_parse" \
+  -F "files=@report.pdf;type=application/pdf" \
+  -F "return_middle_json=true" -F "return_model_output=false" \
+  -F "return_md=true" -F "return_images=false" \
+  -F "start_page_id=0" -F "end_page_id=2" \
+  -F "parse_method=auto" -F "lang_list=ch" \
+  -F "output_dir=./example-file-id" -F "backend=vllm-async-engine"
 ```
 
-**表单参数（data）**——全部为字符串：
+#### 4. 返回解析与内部规范化
 
-| 参数 | 值 | 说明 |
-|---|---|---|
-| `return_middle_json` | `"true"` | 要求返回 middle_json（布局结构） |
-| `return_model_output` | `"false"` | 不要模型原始输出 |
-| `return_md` | `"true"` | 要求返回 markdown |
-| `return_images` | `"false"` | 不要图片 |
-| `start_page_id` | `"0"` | 从第 0 页开始 |
-| `end_page_id` | `str(max_parse_pages - 1)` 或 `"99999"` | 有页数限制时为「页数-1」（0-indexed 闭区间）；无限制时给一个大值表示全部页 |
-| `parse_method` | `"auto"` | 解析方法 |
-| `lang_list` | `"ch"` | 中文 |
-| `output_dir` | `"./{file_id}"`（无 file_id 时 `"."`） | MinerU 侧输出目录隔离 |
-| `backend` | 配置中的 `backend` | 如 `vllm-async-engine` / `auto` |
-
-注意：`max_parse_pages <= 0` 会被归一化为 `None`（即解析全部页）。
-
-#### 4. 响应格式与解析
-
-**MinerU 响应（JSON）**：
+外部响应示例：
 
 ```json
 {
   "results": {
-    "<文件名（无后缀）>": {
-      "md_content": "...markdown 全文...",
-      "middle_json": "...（可能是 JSON 字符串，也可能直接是 dict）..."
+    "report": {
+      "md_content": "# 示例报告\n\n公司名称：示例公司。",
+      "middle_json": {
+        "pdf_info": [
+          {
+            "page_idx": 0,
+            "page_size": [595, 842],
+            "para_blocks": [
+              {"type":"text","bbox":[50,80,500,110],"lines":[{"spans":[{"content":"公司名称：示例公司。"}]}]}
+            ]
+          }
+        ]
+      }
     }
   }
 }
 ```
 
-**客户端解析逻辑**：
+| 读取字段 | 预期类型 | 实现行为 |
+|---|---|---|
+| results | object | 使用第一个 value，不按文件名 key 精确查找；空/缺失时返回空内容 |
+| results[first].md_content | string | 缺失时默认空字符串 |
+| results[first].middle_json | string/object/null | 非空且不是字符串则 JSON 序列化；空值归一空字符串 |
 
-1. `resp.raise_for_status()` —— 非 2xx 直接抛 `httpx.HTTPStatusError`。
-2. 取 `result["results"]` 中的**第一个 value**（不按文件名 key 查找，`next(iter(results.values()))`）。
-3. `md_content` 缺失时取空字符串。
-4. `middle_json` **兼容 dict 和 str 两种形态**：是 dict 则 `json.dumps(..., ensure_ascii=False)` 转字符串；统一以字符串形式向上返回/落库。
-5. `results` 为空时返回 `{"md_content": "", "middle_json": ""}`（不报错）。
+内部返回固定为 {md_content:string,middle_json:string}。middle_json 已是 JSON 字符串时保持原串，之后映射构建再解析；错误的 JSON 字符串不会在客户端阶段自动修复。MinerU 非 2xx 由 raise_for_status 抛异常；响应不是可解析 JSON、结构不符等也会使当前阶段失败。
 
-**返回值**：`{"md_content": str, "middle_json": str}`。
+#### 5. 解析结果保存与恢复
 
-#### 5. 业务封装与状态管理（`service/parse_service.py`）
+save_file_content 以 file_id 为主键幂等更新或插入 file_content 的 file_content/middle_json/page_mapping 三项并提交。MySQL 连接断开（包括 2006/2013/2055 或连接失效标志）会先回滚/使原连接失效，再以独立新会话按 1、2、4 秒延迟重试，最多共 4 次写入尝试；不属于连接断开的数据错误不重试。重试是按主键 upsert 语义，防止“服务端已提交、客户端未收到确认”造成重复记录。
 
-`parse_file(file_path, file_content_bytes, file_id, session)`：
+parsing 回调 stage_done 只在保存完成后发送；文件流中的 parsing 事件更早，content_saved 才表示保存完成。保存出错会由管线记录 parsing_failed。阶段重试接口不支持重新 parsing；需重新上传原始文件，会创建新的 file_id。
 
-1. 先把 `files.progress` 置为 `"parsing"`，写 `start_parsing_time`，commit。
-2. 读取 mineru 配置 + 文件类型的 `max_parse_pages`，释放只读事务，取得 `mineru_parse` 令牌后调用 `parse_pdf`，请求结束即释放令牌。
-3. 成功：写 `end_parsing_time`，返回 `(content, middle_json_str)`。**注意此处不改 progress**——进入下一阶段（tableing）时由管线置位。
-4. 失败：捕获任何异常，置 `progress="parsing_failed"`、写格式化后的错误信息到 `files.error`，commit 后 **re-raise**（由管线层处理回调/SSE error 事件）。
+#### 6. page_mapping 当前算法与输出
 
-`save_file_content(file_id, content, session, middle_json, page_mapping)`：upsert 到 `file_content` 表（已有记录则覆盖三个字段，否则插入新行）。
+page_mapping 由本系统构建，不是 MinerU 直接提供。输入是完整 Markdown 与 middle_json.pdf_info[].para_blocks。每个块递归收集 content/html 探针，优先整块拼接文本，再尝试各片段；PDF 页码由 page_idx+1 得到。
 
-#### 6. middle_json 后处理：page_mapping（`utils/page_mapping.py`）
+1. 每个候选探针先试完整文本，再按 160/80/40/25 字符长到短试前缀，长度不足 8 跳过；只接受范围内唯一匹配，重叠出现也算歧义。
+2. 跨页表格组与 Markdown table 的数量/顺序一致时，可在整表结束处补末页分界锚；人工锚不附整表 bbox，避免后续正文被画成表格高亮。
+3. 先按位置排序并用最长非降子序列清理页码逆序锚。
+4. 在两个保留的固定原始块锚之间补遗漏块：两边必须完整匹配整块探针，原始块序及 Markdown 位置相容；只用窗口内唯一的完整探针，冲突/重叠双方放弃。没有双侧可靠边界的文首文尾不做猜测，也不以新补锚递推窗口。
+5. 再排序并作一次页码非降清洗，保持输出 schema 与历史版本兼容。
 
-页码映射走 `build_page_mapping`（**全局唯一锚 + 跨页表格补锚 + LIS 单调清洗**，数据源仅
-middle_json）。对每个 para_block 取一组候选探针（整体拼接优先、逐片段兜底；文本块取 span
-content，表格块取 caption content 与 table_body span 的 html），在**整篇 md 做全局唯一匹配**
-（`count==1` 才认，避免歧义），得到可信锚 `(pos, page_num, bbox, page_size)`；跨页表格的后续页
-在 middle_json 里是提不出探针的空壳块，额外按表格组补一个末页锚（参见下方构建算法第 3 步）；
-锚点按位置排序后用 LIS 保留 page_num 非降的最长子序列，剔除极少数破坏单调的假唯一匹配。bbox
-直接取 middle_json 的原生页坐标，无需反归一化。
-
-解析完成后，管线层（`pipeline_service.py`）调用：
-
-```python
-page_mapping = build_page_mapping(content, middle_json_str)
-```
-
-**middle_json 关键结构**（MinerU 输出）：
+| 映射项字段 | 类型 | 说明 |
+|---|---|---|
+| start_pos | integer | Markdown 字符起点，从 0 开始 |
+| end_pos | integer | 该探针终点，半开区间；不是整页结尾 |
+| page_num | integer | PDF 页码，从 1 开始 |
+| bbox | number[4]，可省略 | [x0,y0,x1,y1]，来自 MinerU 块原始页坐标 |
+| page_size | number[2]，可省略 | [width,height]，与 bbox 同单位 |
 
 ```json
-{
-  "pdf_info": [
-    {
-      "page_idx": 0,                  // 0-indexed 页码
-      "page_size": [w, h],
-      "para_blocks": [
-        {
-          "bbox": [x0, y0, x1, y1],   // 块级框
-          "lines": [{"spans": [{"content": "文本片段"}]}]
-        },
-        {
-          "type": "table",            // 表格块（跨页表的首页）：html 是合并后的整表
-          "bbox": [x0, y0, x1, y1],   // 整表框
-          "blocks": [
-            {"type": "table_caption", "lines": [{"spans": [{"content": "表3 xxx"}]}]},
-            {"type": "table_body", "lines": [{"spans": [{"type": "table", "html": "<table>...</table>"}]}]}
-          ]
-        },
-        {
-          "type": "table",            // 跨页表的后续页：空壳，提不出任何文本
-          "bbox": [x0, y0, x1, y1],
-          "blocks": [{"type": "table_body", "lines": [], "lines_deleted": true}]
-        }
-      ]
-    }
-  ]
-}
+[{"start_pos":8,"end_pos":19,"page_num":1,"bbox":[50,80,500,110],"page_size":[595,842]}]
 ```
 
-> 跨页表格在 md 中只有**一个** `<table>`（MinerU 已合并），但在 middle_json 里占 N 个块：首块带完整 html，其余 N−1 块是上面那种 `lines_deleted` 空壳。生产抽样中 78% 的带表格文件存在跨页表，累计 328 个页面属于这种空壳块。
+lookup_page_num 依据区间两端之前最近的锚返回页码字符串，如 1 或 1-3；空映射为空字符串。lookup_bboxes 返回区间内带框锚的 {page_num,bbox,page_size?} 列表。表格跨页缺行级数据时不能保证在整表内部精确映射每一行的真实页码；bbox 也是块级框。
 
-**构建算法**（全局唯一锚 + 跨页表格补锚 + LIS 单调清洗）：
+另有 build_page_projection 按 middle_json 文本块/表格块生成页面内容投影，供 page 检索等路径使用；它与 GET /file/{id}/content 通过 page_mapping 切原 Markdown 的读取口径不同，不应混写为同一条实现。
 
-1. 逐页遍历 `para_blocks`，对每块递归收集探针文本（文本块取 span `content`，表格块取 caption 的 `content` 与 `table_body` span 的 `html`），产出一组候选探针：首个是各片段用空格拼接的整体探针，其后依次是各片段自身。
-2. 按候选顺序、每个再取前 40 / 25 字符，在**整篇 md 做全局唯一匹配**（`md.count(prefix) == 1` 才认），首个命中的候选产出锚点 `(pos, used_len, page_num, bbox, page_size)`；候选前缀不足 8 字符的跳过。所有候选都不唯一或找不到就不产锚——宁可缺锚，也不用歧义位置毒化映射。
-   - 逐片段兜底是必需的：MinerU 渲染 markdown 时片段之间未必是空格。表格上方的若干 `table_caption` 在 md 里由硬换行 `  \n` 分隔，拼接探针一旦跨过片段边界就与 md 逐字不符，`count` 恒为 0。首片段短于 25 字时前缀必然跨界，整块因而产不出锚；若该块是整页唯一的块（单页表格 PDF），`page_mapping` 会全空，导致 `search_type=page` 抽取直接失败。
-3. **跨页表格补末页锚**（`_cross_page_table_anchors`）：MinerU 把跨页表格合并成一个 `<table>` 写进 md，middle_json 里只有**首页**块携带完整 html，后续页退化成 `{"lines": [], "lines_deleted": true}` 的 `table_body` 空壳、提不出探针——表格覆盖的第 2..N 页因而一个锚点都没有。按「第 i 个表格组 ↔ md 中第 i 张 `<table>`」配对（表格枚举正则与 `table_service` 一致），给跨页组在 `</table>` 之后补一个零宽锚点（`page_num` = 组末页，**不带 bbox/page_size**——它落在表格之外，只作页码分界，挂整表框会让前端在正文位置画出表格高亮）。表格组数与 md 中表格数对不上时整体放弃补锚，避免错位污染。
-4. 锚点按 `pos` 排序，再用 LIS 保留 `page_num` 非降的最长子序列，剔除极少数破坏单调的假唯一匹配。
-5. 每个保留的锚点产出一条映射项（位置区间 + 页码 + bbox/page_size）——**`page_mapping` 完整字段结构已在本文“数据模型”汇编里的 `file_content` 小节列出；此处保留语义要点**。语义要点：`page_num` 为 1-indexed；`bbox`/`page_size` 在 middle_json 缺失时不带（存量老数据全部不带）；文本块 bbox 为该段落块的框，表格块为整表框；坐标系为左上原点、与 `page_size` 同一单位，前端按 `canvas尺寸 / page_size` 线性缩放画框。
+存量文件不会自动重算映射。POST /file/{file_id}/recompute_page_mapping 仅重写映射；已存表格/分块页码、抽取结果不会随之自动变化。
 
-> **为什么必须补末页锚**：`lookup_page_num` 的语义是「取 `start_pos` 之前最近的锚点页码」，锚点之间的空白一律继承前一个锚。跨页表格制造的锚点空洞可横跨数十页、长达数万字符，表格结束后的正文会因此继承表格**之前**的页码。实测：一份 40 页文档里 22–23 页的表，其后第 23 页正文被标成第 21 页；一份 90 页文档里 49–64 页的表，其后正文被标成第 45 页。补锚只新增锚点、不改动已有锚点（已在生产数据上验证「丢失原有锚点 = 0」且单调性保持）。表格**内部**的页码仍为首页——空壳块只有 bbox、没有行级信息，无从得知第 k 行落在哪一页，故不做估算。
+#### 7. 错误与边界
 
-**配套查询函数**（供下游 tableing/chunking/extraction 用）：
-
-- `lookup_page_num(mapping, start_pos, end_pos)` → 二分查找返回 `"1"` 或跨页 `"1-3"`；映射为空返回 `""`。
-- `lookup_bboxes(mapping, start_pos, end_pos)` → 返回命中范围内的 `[{page_num, bbox, page_size}]` 块级框列表（无 bbox 的老数据条目跳过），用于前端 PDF 高亮（`source_refs.bboxes`）。
-
-#### 7. 错误与边界行为汇总
-
-| 情形 | 行为 |
+| 情况 | 当前行为 |
 |---|---|
-| 上传文件超过 `max_file_size` | 上传路由返回 `code=400`「文件大小超过限制 (100MB)」，不进入解析 |
-| MinerU 返回非 2xx | `raise_for_status` 抛异常 → `parsing_failed` + error 落库 + re-raise |
-| HTTP 超时（> `parse_timeout` 秒） | httpx 抛 `TimeoutException` → 同上 |
-| 响应 `results` 为空 | 返回空 md / 空 middle_json，不报错（下游会得到空内容） |
-| `middle_json` 为 dict | 自动 `json.dumps` 转字符串 |
-| `middle_json` 为空 | `page_mapping` 直接为 `[]`，下游页码/bbox 功能降级（页码为空串、无高亮框） |
-| `max_parse_pages <= 0` | 视为不限页数 |
+| 上传超过 max_file_size | HTTP 200，业务 code=400；不进入 MinerU |
+| 请求等待/读写超时 | 抛 httpx 异常，文件 parsing_failed |
+| MinerU 非 2xx/非法 JSON | 抛异常，文件 parsing_failed |
+| results 为空 | 空 Markdown 与空 middle_json，不直接报错，下游可能没有内容 |
+| middle_json 缺失/空 | 映射 []，页码/bbox 功能降级 |
+| middle_json 非法 JSON 字符串 | 映射构建可能抛异常，由管线记录 parsing_failed |
+| 原 PDF 写盘失败 | 上传只记录 warning，MinerU 仍可用内存字节解析；后续 VL/PDF 预览可能 404 |
+| 单次解析结束后保存失败 | parsing_failed；不得仅凭 end_parsing_time 非空判断成功 |
 
-#### 8. 对接要点（给复刻方的提示）
+## 16. 文档智能体接口 `/agent`
 
-- MinerU 接口是**一次性同步 HTTP**，长文档解析时间全部消耗在这一个请求上，务必设置足够大的客户端超时（本系统生产配置 1200s）。
-- 响应中 `results` 的 key 是「文件名去后缀」，但实现上**不依赖 key**，直接取第一个 value——一次只传一个文件。
-- `middle_json` 的 dict/str 二态必须兼容（不同 MinerU 版本/部署行为不一致）。
-- `page_mapping` 不是 MinerU 直接给的，而是本系统自建的：对 `middle_json.pdf_info[].para_blocks` 逐块取足够长前缀（文本块靠 span content、表格块靠 table_body 的 html），在整篇 `md_content` 做**全局唯一匹配**得到可信锚，再用 LIS 剔除破坏单调者；它是后续表格页码、分块页码、抽取结果 bbox 高亮的唯一来源。
-- **已知坑（已根治）**：旧算法用「短前缀 + 单调游标 `md.find(prefix, cursor)`」定位，在长文档 + 重复公文套话/巨型 OCR 表格下，非唯一短前缀会让游标误跳过头，其后真实位置在游标之前的块全部 miss，造成大面积页码塌缩（436 页扫描拼接件实测：真实第 208/218/232 页的材料被塌到第 41/55 页）。content_list 顺序重放同样依赖单调游标、且表格探针唯一性更差（覆盖 42 页 < 老算法 68 页），未能根治，已移除。现行「全局唯一锚 + LIS」不依赖游标推进，同一文件覆盖 320 页、村庄材料回到正确页。
-- 上线前解析的存量文件不会自动修复，但可经 `POST /file/{file_id}/recompute_page_mapping` 用落库 md+middle_json 重算刷新（无需重新上传/解析）。
-- 解析阶段失败当前不能通过 `retry` 重新执行；要恢复解析结果，需要重新上传原始 PDF。
+智能体基于已处理完成的文件检索、读取证据并回答问题，使用独立的 `agent` 模型组。工作台页面 `GET /agent` 返回 HTML（需统一鉴权，不出现在 OpenAPI）；业务接口如下。它没有 sync/async 模式参数或后台任务查询，`POST /agent/stream` 只提供 SSE。
 
+### 16.1 `GET /agent/files` 搜索可引用文件
 
+只返回 `progress=complete` 的文件，按 `create_time DESC` 排序；无请求体，响应是**裸 JSON 对象**，不包 `code/message/data`。
 
+| 参数 | 位置 | 类型 | 必填 | 默认 / 约束 | 说明 |
+|---|---|---|:--:|---|---|
+| `q` | query | string | 否 | 空，最长 200 | 去首尾空白后按文件名或文件 ID 模糊查询，转义 `%/_` |
+| `page` | query | integer | 否 | 1，≥1 | 页码 |
+| `page_size` | query | integer | 否 | 20，1–50 | 页大小 |
 
+```bash
+curl 'http://localhost:5019/agent/files?page=1&page_size=20' -H 'Authorization: Bearer <API_KEY>'
+```
 
+```json
+{"items":[{"file_id":"<FILE_ID>","file_name":"report.pdf","create_time":"2026-11-25T16:00:00","type_id":"default"}],"total":1,"page":1,"page_size":20}
+```
 
+| 输出 | 类型 | 说明 |
+|---|---|---|
+| `items` | object[] | 当前页已完成文件 |
+| `items[].file_id/file_name/type_id` | string | 文件 ID、名称、类型（空类型回退 `default`） |
+| `items[].create_time` | datetime string/null | ISO 格式创建时间 |
+| `total/page/page_size` | integer | 匹配总数、页码、页大小 |
 
+### 16.2 `POST /agent/stream` 流式问答
 
+请求为 JSON，需要统一鉴权。每条消息最多引用 20 个已处理完成的文件。客户端负责保存并在下一轮带回 `history_state.messages`，接口没有服务器会话 ID。
+
+| 参数 | 位置 | 类型 | 必填 | 默认 / 约束 | 说明 |
+|---|---|---|:--:|---|---|
+| `file_ids` | body | string[] | 条件必填 | `[]`，最多 20 项 | 去空白/空项并按首次出现去重；与 file_id 合并后至少 1 个、最多 20 个 |
+| `file_id` | body | string/null | 条件必填 | `null`，最长 64 | 单文件旧客户端兼容键；非空时插入 file_ids 之首 |
+| `question` | body | string | 是 | 长度 1–12000 | 去首尾空白后不得为空 |
+| `history` | body | object[] | 否 | `[]`，最多 240 项 | 上轮返回的模型消息；接受 user/assistant/tool/system，过滤其它 role；system 仅保留 content 以 `[xijuan_agent_memory]` 开头的内容，其它 system 消息不使用 |
+
+`history` 的常用消息字段如下；服务会清理历史并移除持久历史中的原始 PDF 图片（保留文字占位），建议直接回传上轮 `history_state.messages`，避免破坏工具调用与工具回复配对。模型连接、上下文和并发由服务器设置决定；请求级 `model_config/mode` 无处理逻辑，当前 Pydantic 模型会忽略未定义键。
+
+| history 消息字段 | 类型 | 处理规则 |
+|---|---|---|
+| `role` | string | `user/assistant/tool/system`，其它值的整条消息丢弃 |
+| `content` | string/array/null | 一般文字最多保留 60000 字符，tool 最多 200000；多模态数组转文字。带非空 tool_calls 的 assistant 保留字符串或 null，不套用上述截断 |
+| `tool_calls` | object[] | 仅 assistant 消息使用，最多保留 20 个；兼容 OpenAI function 调用结构，function.arguments 为 JSON 字符串 |
+| `tool_call_id` | string | 仅 tool 消息使用，存在且非空时转字符串并截至 160 字符 |
+
+记忆消息按前缀筛选，不验证是否由服务器签发。历史中的其它自定义键会被移除；建议直接回传服务器返回状态。
+
+```bash
+curl -N 'http://localhost:5019/agent/stream' \
+  -H 'Authorization: Bearer <API_KEY>' -H 'Content-Type: application/json' \
+  -d '{"file_ids":["<FILE_ID>"],"question":"请总结营业收入，并给出证据页码","history":[]}'
+```
+
+**SSE 使用 `data: {"type":...}`，不带命名 `event:` 行**。每个 data 是一个 JSON 对象，由其 `type` 区分事件；不是六阶段管线事件。
+
+```text
+data: {"type":"status","message":"正在读取文档检索上下文"}
+
+data: {"type":"context_ready","files":[{"file_id":"<FILE_ID>","file_name":"report.pdf","chunk_count":12,"table_count":3,"section_count":5}]}
+
+data: {"type":"context_window","estimated_tokens":2200,"estimated_request_tokens":7000,"max_tokens":24000}
+
+data: {"type":"round_start","round":1,"max_rounds":25}
+
+data: {"type":"token","round":1,"text":"根据报告，营业收入为……"}
+
+data: {"type":"history_state","messages":[{"role":"user","content":"当前对话引用文件：……"},{"role":"assistant","content":"根据报告，营业收入为……"}]}
+
+data: {"type":"done","rounds":0,"usage":{"prompt_tokens":7000,"completion_tokens":100,"total_tokens":7100}}
+```
+
+上例为无需工具调用的简化成功序列；是否输出思考、工具及 usage 取决于模型。`rounds` 统计工具调用轮次数，直接回答时为 0；它与 `round_start.round` 的模型轮号口径不同。
+
+| `type` | 输出字段（除 type 外） | 类型 / 说明 |
+|---|---|---|
+| `status` | `message` | string，处理状态 |
+| `context_ready` | `files[]` | 各文件 file_id/file_name:string，chunk_count/table_count/section_count:integer |
+| `context_window` | `estimated_tokens,estimated_request_tokens,max_tokens` | integer，当前历史估算、含工具定义/输出预算的请求估算、上下文上限 |
+| `context_compact` | `state,task_id,estimated_tokens?` | state:string，为 started/waiting/completed/skipped/cancelled；task_id:integer，是本次压缩序号；仅 completed/skipped 含 estimated_tokens:integer；不对应 /analysis/tasks 任务 |
+| `round_start` | `round,max_rounds` | integer，模型轮号与配置的工具迭代上限 |
+| `thinking` / `token` | `round,text` | integer/string，推理增量或回答文本增量 |
+| `tool_call_delta` | `round,index,id,name_delta,arguments_delta` | integer/integer/string/string/string，按 index 聚合；name_delta/arguments_delta 为追加增量，id 已是当前累计 ID，应以最新值覆盖 |
+| `tool_call` | `round,index,tool_call_id,name,arguments` | integer/integer/string/string/object，一次完整工具调用 |
+| `tool_result` | `round,tool_call_id,name,content,images` | integer/string/string/string/object[]；content 为工具文字（常是 JSON 字符串），images 无图时为空数组，页图结构见下表 |
+| `retry` | `round,attempt,message` | integer/integer/string，模型连接重试 |
+| `synthesis_start` | `round` | integer，达到工具迭代上限后整理证据 |
+| `history_state` | `messages` | object[]，下一轮应传回的历史 |
+| `done` | `rounds,usage` | integer/object或null，正常结束；usage 为最后可用模型轮的供应商用量对象，不保证整次运行累计 |
+| `error` | `message` | string，流内错误并结束；不能假定随后一定有 done |
+
+`tool_result.images[]` 当前由 `pdf_reader` 生成，结构如下。它直接携带图片数据，客户端无需另找图片下载接口。
+
+| 图片字段 | 类型 | 说明 |
+|---|---|---|
+| `file_id/file_name` | string | 来源文件 ID 和名称 |
+| `page` | integer | 从 1 开始的原始 PDF 页码 |
+| `mime_type` | string | 当前为 `image/jpeg` |
+| `data_url` | string | `data:image/jpeg;base64,...`，页图的完整内嵌内容 |
+
+以下为一次工具读取的事件片段（前置 status/context_ready、后续 history_state/done 与上例相同；图片 Base64 省略）：
+
+```text
+data: {"type":"tool_call_delta","round":1,"index":0,"id":"call_pdf_1","name_delta":"pdf_reader","arguments_delta":"{\"file_id\":\"<FILE_ID>\",\"start_page\":1,\"end_page\":1}"}
+
+data: {"type":"tool_call","round":1,"index":0,"tool_call_id":"call_pdf_1","name":"pdf_reader","arguments":{"file_id":"<FILE_ID>","start_page":1,"end_page":1}}
+
+data: {"type":"tool_result","round":1,"tool_call_id":"call_pdf_1","name":"pdf_reader","content":"已读取文件 report.pdf（file_id=<FILE_ID>）PDF 第 1-1 页（共 10 页）。页图已附加给视觉模型分析。","images":[{"file_id":"<FILE_ID>","file_name":"report.pdf","page":1,"mime_type":"image/jpeg","data_url":"data:image/jpeg;base64,<BASE64>"}]}
+
+data: {"type":"round_start","round":2,"max_rounds":25}
+
+data: {"type":"token","round":2,"text":"第一页显示营业收入为……"}
+```
+
+上下文整理可能插入以下事件；waiting 仅在预计请求超出上限、需要等待摘要时产生，结束时仍有未完成摘要可能发 cancelled。skipped 表示该摘要完成但未修改当前历史。
+
+```text
+data: {"type":"context_compact","state":"started","task_id":1}
+
+data: {"type":"context_compact","state":"waiting","task_id":1}
+
+data: {"type":"context_compact","state":"completed","task_id":1,"estimated_tokens":6000}
+```
+
+模型请求失败在尚未输出可见内容、错误可重试且未耗尽次数时可发 retry；工具自身失败通常写入 tool_result.content 的错误 JSON，让模型继续处理，工具参数不是合法对象时可能只有 tool_result 而没有 tool_call。内部的 turn_complete/turn_error 不直接对外输出。
+
+```text
+data: {"type":"retry","round":1,"attempt":1,"message":"模型连接失败，正在重试"}
+
+data: {"type":"error","message":"Agent 模型返回了无法解析的流式数据"}
+```
+
+建流前：`agent.base_url/model` 未配置返回 HTTP 503；任一文件不存在 404；任一文件不是 complete 返回 409；结构不合法 422。开始推送后发生异常使用 `type=error`，HTTP 状态已是 200。
+
+---
+
+## 17. 健康检查、手册读取与服务页面
+
+### 17.1 `GET /health` 存活检查
+
+无路径/查询/请求体参数，不要求登录。返回 HTTP 200 裸 JSON：
+
+```bash
+curl 'http://localhost:5019/health'
+```
+
+```json
+{"status":"ok"}
+```
+
+| 输出 | 类型 | 说明 |
+|---|---|---|
+| `status` | string | 固定 ok，仅表示应用能响应；不验证 MySQL/Milvus/MinerU/模型是否可用 |
+
+中间件来源检查及代理配置冲突检查仍适用；此接口不在 OpenAPI 中。
+
+### 17.2 `GET /api-reference` 读取总手册
+
+无业务参数和请求体，需要统一鉴权，不在 OpenAPI 中。每次读取当前磁盘的 `docs/API_FULL_REFERENCE.md`；文件不存在返回 404。
+
+```bash
+curl 'http://localhost:5019/api-reference' -H 'Authorization: Bearer <API_KEY>'
+```
+
+```json
+{"code":200,"message":"success","data":{"file_name":"API_FULL_REFERENCE.md","content":"# 析卷 AI 全量接口手册\n……","size":400000,"updated_at":"2026-11-25T16:00:00"}}
+```
+
+| 输出 | 类型 | 说明 |
+|---|---|---|
+| `data.file_name` | string | 固定 API_FULL_REFERENCE.md |
+| `data.content` | string | 完整 UTF-8 Markdown，上例截短正文仅用于展示 |
+| `data.size` | integer | 磁盘文件字节大小，不是字符数 |
+| `data.updated_at` | datetime string | 文件 mtime 按服务器本地时间转 ISO，无时区后缀 |
+
+### 17.3 HTML、静态资源与跳转
+
+以下为页面/框架入口，除说明外无业务参数和 JSON 输出：
+
+| 方法与路径 | 身份 | 输出 / 行为 | 示例 |
+|---|---|---|---|
+| `GET /` | 统一鉴权 | 307 跳转 `/ui/`；未鉴权由中间件 303 到 `/ui/login` | `curl -I -X GET http://localhost:5019/` |
+| `GET /ui/` | 统一鉴权 | 静态后台首页 HTML | `curl -H 'Authorization: Bearer <API_KEY>' http://localhost:5019/ui/` |
+| `GET /agent` | 统一鉴权 | 智能体工作台 HTML；业务接口见第 16 章 | `curl -H 'Authorization: Bearer <API_KEY>' http://localhost:5019/agent` |
+| `GET/HEAD /ui/login` | 公开 | 登录 HTML | `curl http://localhost:5019/ui/login` |
+| `GET/HEAD /ui/login/`、`/ui/login.html` | 公开 | 303 跳转规范 `/ui/login` | `curl -I http://localhost:5019/ui/login.html` |
+| `GET /favicon.ico` | 公开 | 307 跳转 `/ui/favicon.svg` | `curl -I -X GET http://localhost:5019/favicon.ico` |
+| `GET /docs`、`/redoc`、`/openapi.json` | 统一鉴权 | Swagger/ReDoc HTML，或当前富化 OpenAPI JSON | `curl -H 'Authorization: Bearer <API_KEY>' http://localhost:5019/openapi.json` |
+
+`/ui/css/`、`/ui/js/`、`/ui/vendor/` 及 favicon 的 GET/HEAD 静态资源公开，仍受来源和路径检查；静态文件挂载路径不逐文件计作业务接口。
