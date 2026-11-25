@@ -2390,17 +2390,39 @@ h1, h2, h3, h4, h5, h6,
     border-bottom: 1px solid var(--border);
 }
 
-.upload-version-group {
-    margin-top: 18px;
-    padding-top: 14px;
-    border-top: 1px solid var(--border);
+.config-default-version {
+    min-width: 180px;
+    max-width: 250px;
+    font-size: 12px;
 }
 
-.upload-version-group h4 {
-    margin: 0 0 12px;
-    font-size: 13px;
-    font-weight: 600;
-    color: var(--text-primary);
+.config-history-modal { max-width: 1080px; }
+.config-history-body { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 20px; min-height: 420px; }
+.config-history-list { display: flex; flex-direction: column; gap: 6px; border-right: 1px solid var(--border); padding-right: 16px; }
+.config-history-item { display: flex; flex-direction: column; gap: 4px; width: 100%; padding: 12px; border: 1px solid transparent; border-radius: 8px; background: transparent; color: var(--text-primary); text-align: left; cursor: pointer; }
+.config-history-item:hover, .config-history-item.active { background: var(--bio-pale); border-color: var(--bio-light); }
+.config-history-item span { overflow-wrap: anywhere; }
+.config-history-item small { color: var(--text-secondary); }
+.config-history-preview { min-width: 0; }
+.config-history-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
+.config-history-heading h4 { margin: 0 0 4px; font-size: 16px; overflow-wrap: anywhere; }
+.config-history-heading p { margin: 0; color: var(--text-secondary); font-size: 12px; }
+.config-history-actions { display: flex; flex-shrink: 0; gap: 8px; }
+.config-history-meta { display: flex; flex-wrap: wrap; gap: 12px 28px; margin: 0 0 12px; font-size: 12px; }
+.config-history-meta dt { color: var(--text-secondary); margin-bottom: 4px; }
+.config-history-meta dd { margin: 0; overflow-wrap: anywhere; }
+.config-history-json { margin: 14px 0 0; padding: 16px; max-height: 52vh; overflow: auto; border: 1px solid var(--border); border-radius: 8px; background: var(--bio-pale); font-family: monospace; font-size: 12px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+@media (max-width: 700px) {
+    .config-history-body { grid-template-columns: 1fr; }
+    .config-history-list { flex-direction: row; overflow-x: auto; border-right: 0; border-bottom: 1px solid var(--border); padding: 0 0 12px; }
+    .config-history-item { width: 160px; flex-shrink: 0; }
+    .config-history-heading { flex-direction: column; }
+}
+
+.config-history-json:focus {
+    outline: 2px solid var(--bio-light);
+    outline-offset: 2px;
 }
 
 .form-row {

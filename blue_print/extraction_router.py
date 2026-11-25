@@ -22,6 +22,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from model.database import get_db
 from model.schemas import (
+    ConfigDefaultVersionRequest,
+    ConfigVersionNameRequest,
     ExtractionFieldCreate,
     ExtractionFieldResponse,
     ExtractionTestRequest,
@@ -37,10 +39,15 @@ from model.tables import (
     FileTable,
 )
 from service.config_version_service import (
+    ConfigVersionConflictError,
+    ConfigVersionNotFoundError,
     apply_config_to_row,
     config_from_request,
     config_from_row,
+    delete_config_version,
     get_field_config,
+    rename_config_version,
+    set_config_default_version,
 )
 from service.extraction_service import (
     JSON_OUTPUT_INSTRUCTION,
@@ -130,13 +137,19 @@ async def list_fields(type_id: str = "", db: AsyncSession = Depends(get_db)):
     fields = result.scalars().all()
     field_ids = [field.field_id for field in fields]
     version_rows = (await db.execute(
-        select(ExtractionFieldVersion.field_id, ExtractionFieldVersion.version)
+        select(
+            ExtractionFieldVersion.field_id,
+            ExtractionFieldVersion.version,
+            ExtractionFieldVersion.name,
+        )
         .where(ExtractionFieldVersion.field_id.in_(field_ids))
         .order_by(ExtractionFieldVersion.version)
     )).all() if field_ids else []
     versions_by_field: Dict[str, List[int]] = {}
-    for field_id, version in version_rows:
+    names_by_field: Dict[str, Dict[str, str | None]] = {}
+    for field_id, version, name in version_rows:
         versions_by_field.setdefault(field_id, []).append(version)
+        names_by_field.setdefault(field_id, {})[str(version)] = name
 
     return ResponseWrapper(
         data=[
@@ -170,6 +183,8 @@ async def list_fields(type_id: str = "", db: AsyncSession = Depends(get_db)):
                 created_at=f.created_at,
                 updated_at=f.updated_at,
                 version=max(1, int(f.latest_version or 1)),
+                default_version=f.default_version,
+                version_names=names_by_field.get(f.field_id, {}),
                 available_versions=versions_by_field.get(
                     f.field_id, [max(1, int(f.latest_version or 1))]
                 ),
@@ -304,6 +319,7 @@ async def upsert_field(
         db.add(ExtractionFieldVersion(
             field_id=field.field_id,
             version=version,
+            name=field.version_name,
             type_id=target_type_id,
             config=config,
         ))
@@ -329,6 +345,7 @@ async def upsert_field(
                 db.add(ExtractionFieldVersion(
                     field_id=field.field_id,
                     version=latest,
+                    name=None,
                     type_id=target_type_id,
                     config=config_from_row(existing, ExtractionFieldCreate, latest),
                 ))
@@ -336,6 +353,7 @@ async def upsert_field(
             version_row = ExtractionFieldVersion(
                 field_id=field.field_id,
                 version=version,
+                name=field.version_name,
                 type_id=target_type_id,
                 config=config,
             )
@@ -343,9 +361,13 @@ async def upsert_field(
         else:
             version_row.config = config
             version_row.type_id = target_type_id
+            if "version_name" in field.model_fields_set:
+                version_row.name = field.version_name
         if version == latest or field.version is None:
             apply_config_to_row(existing, config, ExtractionFieldCreate)
             existing.latest_version = version
+        # 启用状态是全局开关，保存历史版本时也同步更新主配置。
+        existing.enabled = field.enabled
         existing.updated_at = datetime.now()
 
     try:
@@ -381,6 +403,7 @@ async def list_field_versions(field_id: str, db: AsyncSession = Depends(get_db))
     versions = [
         {
             "version": row.version,
+            "name": row.name,
             "config": row.config,
             "created_at": row.created_at,
             "updated_at": row.updated_at,
@@ -391,6 +414,7 @@ async def list_field_versions(field_id: str, db: AsyncSession = Depends(get_db))
         current = max(1, int(parent.latest_version or 1))
         versions = [{
             "version": current,
+            "name": None,
             "config": config_from_row(parent, ExtractionFieldCreate, current),
             "created_at": parent.created_at,
             "updated_at": parent.updated_at,
@@ -411,7 +435,12 @@ async def get_field_version(field_id: str, version: int, db: AsyncSession = Depe
         )
     )).scalar_one_or_none()
     if row is not None:
-        return ResponseWrapper(data={"field_id": field_id, "version": version, "config": row.config})
+        return ResponseWrapper(data={
+            "field_id": field_id,
+            "version": version,
+            "name": row.name,
+            "config": row.config,
+        })
     parent = (await db.execute(
         select(ExtractionField).where(ExtractionField.field_id == field_id)
     )).scalar_one_or_none()
@@ -420,8 +449,75 @@ async def get_field_version(field_id: str, version: int, db: AsyncSession = Depe
     return ResponseWrapper(data={
         "field_id": field_id,
         "version": version,
+        "name": None,
         "config": config_from_row(parent, ExtractionFieldCreate, version),
     })
+
+
+@router.put("/fields/{field_id}/default-version", response_model=ResponseWrapper)
+async def set_field_default_version(
+    field_id: str,
+    payload: ConfigDefaultVersionRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        version = await set_config_default_version(
+            db,
+            identity=field_id,
+            version=payload.version,
+            parent_model=ExtractionField,
+            version_model=ExtractionFieldVersion,
+            identity_attr="field_id",
+            label="指标",
+        )
+    except ConfigVersionNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return ResponseWrapper(data={"field_id": field_id, "default_version": version})
+
+
+@router.patch("/fields/{field_id}/versions/{version}/name", response_model=ResponseWrapper)
+async def rename_field_version(
+    field_id: str,
+    version: int,
+    payload: ConfigVersionNameRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        name = await rename_config_version(
+            db,
+            identity=field_id,
+            version=version,
+            name=payload.name,
+            parent_model=ExtractionField,
+            version_model=ExtractionFieldVersion,
+            schema=ExtractionFieldCreate,
+            identity_attr="field_id",
+            label="指标",
+        )
+    except ConfigVersionNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return ResponseWrapper(data={"field_id": field_id, "version": version, "name": name})
+
+
+@router.delete("/fields/{field_id}/versions/{version}", response_model=ResponseWrapper)
+async def delete_field_version(
+    field_id: str, version: int, db: AsyncSession = Depends(get_db)
+):
+    try:
+        await delete_config_version(
+            db,
+            identity=field_id,
+            version=version,
+            parent_model=ExtractionField,
+            version_model=ExtractionFieldVersion,
+            identity_attr="field_id",
+            label="指标",
+        )
+    except ConfigVersionConflictError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except ConfigVersionNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return ResponseWrapper(message=f"指标 {field_id} 版本 V{version} 已删除")
 
 
 @router.delete("/fields/{field_id}", response_model=ResponseWrapper)

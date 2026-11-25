@@ -210,6 +210,7 @@
                             <th>字段名称</th>
                             <th>来源类型</th>
                             <th>优先级</th>
+                            <th>默认使用版本</th>
                             <th>启用</th>
                             <th>操作</th>
                         </tr>
@@ -235,6 +236,7 @@
                             <th>字段名称</th>
                             <th>来源类型</th>
                             <th>优先级</th>
+                            <th>默认使用版本</th>
                             <th>启用</th>
                             <th>操作</th>
                         </tr>
@@ -264,6 +266,7 @@
                             <th>规则名称</th>
                             <th>规则类型</th>
                             <th>优先级</th>
+                            <th>默认使用版本</th>
                             <th>启用</th>
                             <th>操作</th>
                         </tr>
@@ -1076,17 +1079,31 @@
         </div>
     </div>
 
+    <!-- 配置历史使用独立弹窗，完整配置只读，避免与编辑草稿混用。 -->
+    <div id="config-history-modal-overlay" class="rule-modal-overlay" role="dialog" aria-modal="true" aria-labelledby="config-history-title">
+        <div class="rule-modal config-history-modal">
+            <div class="rule-modal-header">
+                <h3 id="config-history-title">版本历史</h3>
+                <button class="rule-modal-close" onclick="RuleConfig.closeVersionHistory()" aria-label="关闭版本历史">&times;</button>
+            </div>
+            <div class="rule-modal-body config-history-body">
+                <nav id="config-history-list" class="config-history-list" aria-label="配置版本"></nav>
+                <section id="config-history-preview" class="config-history-preview" aria-label="版本配置预览"></section>
+            </div>
+            <div class="rule-modal-footer"><button class="btn btn-secondary" onclick="RuleConfig.closeVersionHistory()">关闭</button></div>
+        </div>
+    </div>
+
     <!-- Upload Params Modal：上传前收集该类型的入参 -->
     <div id="upload-params-modal-overlay" class="rule-modal-overlay">
         <div class="rule-modal" style="max-width:560px;">
             <div class="rule-modal-header">
-                <h3 id="upload-params-title">填写入参并选择配置版本</h3>
+                <h3 id="upload-params-title">填写入参</h3>
                 <button class="rule-modal-close" onclick="TypeParams.cancelUploadDialog()">&times;</button>
             </div>
             <div class="rule-modal-body">
                 <div id="upload-params-hint" class="form-hint" style="margin-bottom:12px;"></div>
                 <div id="upload-params-fields"></div>
-                <div id="upload-config-versions"></div>
                 <div id="upload-params-error" class="form-hint" style="color:#c0392b; margin-top:8px;"></div>
             </div>
             <div class="rule-modal-footer">

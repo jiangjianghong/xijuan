@@ -124,8 +124,6 @@ console.log(JSON.stringify(out));
     assert "当前日期" in result["errorText"]
     assert result["resolved"] == {
         "params": {"current_date": "2026-09-01"},
-        "field_versions": {},
-        "rule_versions": {},
     }
     assert result["dialogClosed"] is True
 
@@ -158,23 +156,18 @@ console.log(JSON.stringify({
 """
     )
 
-    assert result["values"] == {"params": {}, "field_versions": {}, "rule_versions": {}}
+    assert result["values"] == {"params": {}}
     assert result["dialogShown"] is False
 
 
-def test_upload_dialog_selects_field_rule_and_advanced_versions():
-    """普通指标、进阶指标与规则的历史版本分别进入请求映射。"""
+def test_upload_dialog_does_not_load_or_select_config_versions():
+    """即使存在历史版本，上传也不加载配置清单、不展示版本选择。"""
     result = _run(
         r"""
 sandbox.API.listTypeParams = async () => [];
-sandbox.API.getExtractionFields = async () => ([
-  { field_id: 'revenue', field_name: '收入', version: 2, available_versions: [1, 2] },
-  { field_id: 'advanced_total', field_name: '进阶合计', is_advanced: 1,
-    version: 3, available_versions: [1, 2, 3] },
-]);
-sandbox.API.getAnalysisRules = async () => ([
-  { rule_id: 'validity', rule_name: '有效性', version: 2, available_versions: [1, 2] },
-]);
+let configRequests = 0;
+sandbox.API.getExtractionFields = async () => { configRequests++; return []; };
+sandbox.API.getAnalysisRules = async () => { configRequests++; return []; };
 versionControls.push(
   { value: '1', dataset: { configKind: 'field', configId: 'revenue' }, focus() {} },
   { value: '2', dataset: { configKind: 'field', configId: 'advanced_total' }, focus() {} },
@@ -184,13 +177,12 @@ const p = TP.promptForUpload('demo');
 await new Promise(r => setTimeout(r, 0));
 const advancedControlRendered = els['upload-config-versions'].innerHTML.includes('advanced_total');
 TP.confirmUploadDialog();
-console.log(JSON.stringify({ selection: await p, advancedControlRendered }));
+console.log(JSON.stringify({ selection: await p, advancedControlRendered, configRequests }));
 """
     )
 
     assert result["selection"] == {
         "params": {},
-        "field_versions": {"revenue": 1, "advanced_total": 2},
-        "rule_versions": {"validity": 1},
     }
-    assert result["advancedControlRendered"] is True
+    assert result["advancedControlRendered"] is False
+    assert result["configRequests"] == 0

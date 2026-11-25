@@ -197,12 +197,10 @@ const App = {
             return;
         }
 
-        pdfFiles.forEach(file => this.uploadFile(
-            file, null, typeId, selection.params, selection,
-        ));
+        pdfFiles.forEach(file => this.uploadFile(file, null, typeId, selection.params));
     },
 
-    async uploadFile(file, retryId = null, uploadTypeId = null, params = null, configVersions = {}) {
+    async uploadFile(file, retryId = null, uploadTypeId = null, params = null) {
         const tempId = retryId || Utils.generateId();
         const typeId = uploadTypeId || API.getCurrentTypeId();
         this.addToQueue(tempId, file.name, 'uploading', 0, {
@@ -211,7 +209,6 @@ const App = {
             // 入队时把参数存下来，重试上传直接复用，不再弹窗——与后端
             // files.input_params 快照「retry 沿用当时的值」的语义一致
             params: params || {},
-            configVersions,
             uploadProgress: 0,
             error: null,
         });
@@ -219,7 +216,7 @@ const App = {
         try {
             const result = await API.uploadFileAsync(file, typeId, percent => {
                 this.updateUploadProgress(tempId, percent);
-            }, params || {}, configVersions);
+            }, params || {});
             const fileId = result.data && result.data.file_id;
 
             if (fileId) {
@@ -231,7 +228,6 @@ const App = {
                     stage: 'queued',
                     progress: Utils.getStageProgress('queued'),
                     typeId,
-                    configVersions,
                 });
                 Toast.info(`${file.name} 已提交处理`);
             } else {
@@ -289,7 +285,7 @@ const App = {
         const item = this.state.queue.get(id);
         if (!item || !item.file || item.stage !== 'upload_failed') return;
         // 复用入队时存下的入参，不再弹窗——重试的是同一次上传意图
-        await this.uploadFile(item.file, id, item.typeId, item.params || {}, item.configVersions || {});
+        await this.uploadFile(item.file, id, item.typeId, item.params || {});
     },
 
     updateQueueItem(id, stage, progress) {
@@ -683,22 +679,10 @@ const App = {
         const row = this.els.fileListBody.querySelector(`tr[data-id="${fileId}"]`);
         const fileName = row ? row.querySelector('.file-name-cell').textContent : 'unknown';
 
-        try {
-            fileDetail = fileDetail || await API.getFileDetail(fileId);
-        } catch (error) {
-            Toast.error(`读取文件配置失败: ${error.message}`);
-            return;
-        }
-        const configVersions = await TypeParams.promptForVersions(
-            fileDetail.type_id,
-            { includeFields: stage !== 'analyzing' },
-        );
-        if (configVersions === null) return;
-
         this.addToQueue(fileId, fileName, stage, Utils.getStageProgress(stage));
 
         try {
-            await API.retryFileAsync(fileId, stage, configVersions);
+            await API.retryFileAsync(fileId, stage);
             Toast.info(`${fileName} 已开始重试`);
             this.loadFileList();
         } catch (error) {
@@ -885,26 +869,13 @@ const App = {
             : '重新分析会清空现有「分析结果」并重新执行分析，确定继续？';
         if (!confirm(confirmMsg)) return;
 
-        let fileDetail;
-        try {
-            fileDetail = await API.getFileDetail(fileId);
-        } catch (error) {
-            Toast.error(`读取文件配置失败: ${error.message}`);
-            return;
-        }
-        const configVersions = await TypeParams.promptForVersions(
-            fileDetail.type_id,
-            { includeFields: isExtract },
-        );
-        if (configVersions === null) return;
-
         const item = this._fileItems && this._fileItems[fileId];
         const fileName = (item && item.file_name) || this.els.drawerFilename.textContent || 'unknown';
         this.closeDrawer();
         this.addToQueue(fileId, fileName, stage, Utils.getStageProgress(stage));
 
         try {
-            await API.retryFileAsync(fileId, stage, configVersions);
+            await API.retryFileAsync(fileId, stage);
             Toast.info(`${fileName} 已开始${label}`);
             this.loadFileList();
         } catch (error) {

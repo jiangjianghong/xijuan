@@ -4,6 +4,8 @@
 
 管理字段提取配置（table / text / vl 三类源）与调试。详细配置配方（各源类型的 `search_config` / `vl_config` / 占位符规则、端到端范例、错误排查）见 [extraction-config 指南](../guides/extraction-config.md)，本页只做接口参考。
 
+字段的长期默认版本、版本名称、只读预览及历史版本接口，见 [配置版本指南](../guides/config-versions.md)。
+
 ## 列出字段配置
 
 按 `priority` 升序返回字段配置。`type_id` 为空返回全量，非空按精确匹配过滤。

@@ -230,6 +230,7 @@ class ExtractionField(Base):
     field_id: Mapped[str] = mapped_column(String(100), primary_key=True)
     type_id: Mapped[str] = mapped_column(String(64), nullable=False, default="default")
     latest_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    default_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
     field_name: Mapped[str] = mapped_column(String(200), nullable=False)
     source_type: Mapped[str] = mapped_column(
         Enum("table", "text", "vl", name="source_type_enum"), nullable=False
@@ -293,6 +294,7 @@ class AnalysisRule(Base):
     rule_id: Mapped[str] = mapped_column(String(100), primary_key=True)
     type_id: Mapped[str] = mapped_column(String(64), nullable=False, default="default")
     latest_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    default_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
     rule_name: Mapped[str] = mapped_column(String(200), nullable=False)
     rule_type: Mapped[str] = mapped_column(
         Enum("judge", "calc", "custom", name="rule_type_enum"), nullable=False
@@ -327,6 +329,7 @@ class ExtractionFieldVersion(Base):
         String(100), ForeignKey("extraction_field.field_id", ondelete="CASCADE"), primary_key=True
     )
     version: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str | None] = mapped_column(String(200), nullable=True)
     type_id: Mapped[str] = mapped_column(String(64), nullable=False, default="default")
     config: Mapped[dict] = mapped_column(JSON, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
@@ -346,6 +349,7 @@ class AnalysisRuleVersion(Base):
         String(100), ForeignKey("analysis_rule.rule_id", ondelete="CASCADE"), primary_key=True
     )
     version: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str | None] = mapped_column(String(200), nullable=True)
     type_id: Mapped[str] = mapped_column(String(64), nullable=False, default="default")
     config: Mapped[dict] = mapped_column(JSON, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
@@ -442,7 +446,7 @@ def _snapshot_new_config_rows(session: Session, _flush_context, _instances) -> N
 
 def _new_row_config_snapshot(row: Any, version: int) -> dict:
     """读取新 ORM 对象配置，同时应用尚未 flush 的 SQLAlchemy 列默认值。"""
-    excluded = {"latest_version", "created_at", "updated_at"}
+    excluded = {"latest_version", "default_version", "created_at", "updated_at"}
     config = {}
     for column in row.__table__.columns:
         if column.key in excluded:

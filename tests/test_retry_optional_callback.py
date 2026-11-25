@@ -16,6 +16,7 @@ async def test_retry_async_callback_optional(client, monkeypatch, stage, callbac
     from app import app
     from model import database
     from model.database import get_db
+    from service import invocation_log_service
     router = importlib.import_module("blue_print.file_router")
     calls = []
 
@@ -24,6 +25,9 @@ async def test_retry_async_callback_optional(client, monkeypatch, stage, callbac
             return SimpleNamespace(scalar_one_or_none=lambda: SimpleNamespace(
                 file_id="file-1", file_name="example.pdf", type_id="default",
             ))
+
+        async def commit(self):
+            pass
 
     async def dependency():
         yield Session()
@@ -39,9 +43,24 @@ async def test_retry_async_callback_optional(client, monkeypatch, stage, callbac
     async def run(file_id, requested_stage, session, **kwargs):
         calls.append((file_id, requested_stage, kwargs))
 
+    async def empty_snapshot(session, type_id, field_versions=None, rule_versions=None):
+        return {"fields": [], "rules": []}
+
+    async def empty_configs(session, type_id, versions=None):
+        return []
+
+    async def create_log(**kwargs):
+        return kwargs["log_id"]
+
+    # 本用例只验证可选回调与后台调度；配置解析和日志持久化由各自测试覆盖。
     monkeypatch.setattr(database, "get_session_factory", lambda: session_factory)
     monkeypatch.setattr(router, "pipeline_slot", slot)
     monkeypatch.setattr(router, "run_from_stage", run)
+    monkeypatch.setattr(router, "resolve_file_config_snapshot", empty_snapshot)
+    monkeypatch.setattr(router, "resolve_field_configs", empty_configs)
+    monkeypatch.setattr(router, "resolve_rule_configs", empty_configs)
+    monkeypatch.setattr(router, "track_file_call", slot)
+    monkeypatch.setattr(invocation_log_service, "create_log", create_log)
     app.dependency_overrides[get_db] = dependency
     try:
         params = {"mode": "async"}

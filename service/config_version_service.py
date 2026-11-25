@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from datetime import datetime
 from typing import Any, Mapping
 
 from pydantic_core import to_jsonable_python
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from model.schemas import AnalysisRuleCreate, ExtractionFieldCreate
@@ -20,6 +21,14 @@ from model.tables import (
 
 class ConfigVersionError(ValueError):
     """配置版本不存在、格式错误或不属于当前文档类型。"""
+
+
+class ConfigVersionNotFoundError(ConfigVersionError):
+    """配置或指定版本不存在。"""
+
+
+class ConfigVersionConflictError(ConfigVersionError):
+    """最新版本或固定默认版本不能删除。"""
 
 
 def normalize_version_map(value: Any, label: str) -> dict[str, int]:
@@ -53,7 +62,7 @@ def config_from_row(row: Any, schema: type, version: int) -> dict[str, Any]:
     """快照 ORM 当前值，不用新版请求校验器拒绝历史存量配置。"""
     values = {}
     for name, field in schema.model_fields.items():
-        if name == "version":
+        if name in {"version", "version_name"}:
             continue
         if hasattr(row, name):
             values[name] = getattr(row, name)
@@ -68,7 +77,7 @@ def config_from_row(row: Any, schema: type, version: int) -> dict[str, Any]:
 
 
 def config_from_request(request_model: Any, *, depend_fields: list[str] | None = None) -> dict[str, Any]:
-    config = request_model.model_dump(mode="json", exclude={"version"})
+    config = request_model.model_dump(mode="json", exclude={"version", "version_name"})
     if isinstance(request_model, ExtractionFieldCreate) and request_model.is_advanced:
         config["depend_fields"] = list(depend_fields or [])
     return config
@@ -103,10 +112,25 @@ async def _resolve_configs(
         unknown = ", ".join(sorted(unknown_ids))
         raise ConfigVersionError(f"{label} 指定了当前类型不存在的配置：{unknown}")
 
-    ids = sorted(versions)
+    selected_by_id = {
+        getattr(row, identity_attr): versions.get(
+            getattr(row, identity_attr),
+            getattr(row, "default_version", None)
+            or max(1, int(getattr(row, "latest_version", 1) or 1)),
+        )
+        for row in parents
+    }
+    # 主表保留最新配置；只有历史默认或显式选版才需要额外读取版本快照。
+    clauses = [
+        (getattr(version_model, identity_attr) == identity)
+        & (version_model.version == selected)
+        for identity, selected in selected_by_id.items()
+        if identity in versions
+        or selected != max(1, int(getattr(parent_by_id[identity], "latest_version", 1) or 1))
+    ]
     version_rows = (await session.execute(
-        select(version_model).where(getattr(version_model, identity_attr).in_(ids))
-    )).scalars().all() if ids else []
+        select(version_model).where(or_(*clauses))
+    )).scalars().all() if clauses else []
     version_by_key = {
         (getattr(row, identity_attr), row.version): row
         for row in version_rows
@@ -117,7 +141,7 @@ async def _resolve_configs(
     for row in parents:
         identity = getattr(row, identity_attr)
         latest = max(1, int(getattr(row, "latest_version", 1) or 1))
-        selected = versions.get(identity, latest)
+        selected = selected_by_id[identity]
         version_row = version_by_key.get((identity, selected))
         if version_row is None:
             # 兼容绕过版本服务写入的旧集成/测试记录；正式部署会在启动迁移中补齐当前版本。
@@ -131,6 +155,8 @@ async def _resolve_configs(
             config["version"] = selected
             config[identity_attr] = identity
             config["type_id"] = row.type_id or "default"
+        # enabled 属于配置全局开关，历史版本不能恢复已关闭的字段或规则。
+        config["enabled"] = row.enabled
         grouped.setdefault(row.type_id or "default", []).append(config)
 
     return grouped
@@ -216,7 +242,9 @@ async def get_field_config(
     )).scalar_one_or_none()
     if row is None or (type_id is not None and (row.type_id or "default") != type_id):
         raise ConfigVersionError(f"指标 {field_id} 不存在于当前类型")
-    selected = max(1, int(row.latest_version or 1)) if version is None else version
+    selected = (
+        getattr(row, "default_version", None) or max(1, int(row.latest_version or 1))
+    ) if version is None else version
     version_row = (await session.execute(
         select(ExtractionFieldVersion).where(
             ExtractionFieldVersion.field_id == field_id,
@@ -230,6 +258,7 @@ async def get_field_config(
     else:
         raise ConfigVersionError(f"指标 {field_id} 的版本 V{selected} 不存在")
     config["version"] = selected
+    config["enabled"] = row.enabled
     return config
 
 
@@ -245,7 +274,9 @@ async def get_rule_config(
     )).scalar_one_or_none()
     if row is None or (type_id is not None and (row.type_id or "default") != type_id):
         raise ConfigVersionError(f"规则 {rule_id} 不存在于当前类型")
-    selected = max(1, int(row.latest_version or 1)) if version is None else version
+    selected = (
+        getattr(row, "default_version", None) or max(1, int(row.latest_version or 1))
+    ) if version is None else version
     version_row = (await session.execute(
         select(AnalysisRuleVersion).where(
             AnalysisRuleVersion.rule_id == rule_id,
@@ -259,6 +290,7 @@ async def get_rule_config(
     else:
         raise ConfigVersionError(f"规则 {rule_id} 的版本 V{selected} 不存在")
     config["version"] = selected
+    config["enabled"] = row.enabled
     return config
 
 
@@ -271,6 +303,117 @@ async def resolve_file_config_snapshot(
     fields = await resolve_field_configs(session, type_id, field_versions)
     rules = await resolve_rule_configs(session, type_id, rule_versions)
     return {"fields": fields, "rules": rules}
+
+
+async def set_config_default_version(
+    session: AsyncSession,
+    *,
+    identity: str,
+    version: int | None,
+    parent_model: type,
+    version_model: type,
+    identity_attr: str,
+    label: str,
+) -> int | None:
+    parent = (await session.execute(
+        select(parent_model)
+        .where(getattr(parent_model, identity_attr) == identity)
+        .with_for_update()
+    )).scalar_one_or_none()
+    if parent is None:
+        raise ConfigVersionNotFoundError(f"{label} {identity} 不存在")
+    if version is not None:
+        version_row = (await session.execute(
+            select(version_model).where(
+                getattr(version_model, identity_attr) == identity,
+                version_model.version == version,
+            )
+        )).scalar_one_or_none()
+        latest = max(1, int(parent.latest_version or 1))
+        if version_row is None and version != latest:
+            raise ConfigVersionNotFoundError(f"{label} {identity} 的版本 V{version} 不存在")
+    parent.default_version = version
+    await session.commit()
+    return version
+
+
+async def rename_config_version(
+    session: AsyncSession,
+    *,
+    identity: str,
+    version: int,
+    name: str,
+    parent_model: type,
+    version_model: type,
+    schema: type,
+    identity_attr: str,
+    label: str,
+) -> str:
+    parent = (await session.execute(
+        select(parent_model)
+        .where(getattr(parent_model, identity_attr) == identity)
+        .with_for_update()
+    )).scalar_one_or_none()
+    if parent is None:
+        raise ConfigVersionNotFoundError(f"{label} {identity} 不存在")
+    version_row = (await session.execute(
+        select(version_model).where(
+            getattr(version_model, identity_attr) == identity,
+            version_model.version == version,
+        ).with_for_update()
+    )).scalar_one_or_none()
+    if version_row is None:
+        latest = max(1, int(parent.latest_version or 1))
+        if version != latest:
+            raise ConfigVersionNotFoundError(f"{label} {identity} 的版本 V{version} 不存在")
+        version_row = version_model(
+            **{
+                identity_attr: identity,
+                "version": version,
+                "type_id": parent.type_id or "default",
+                "config": config_from_row(parent, schema, version),
+            }
+        )
+        session.add(version_row)
+    version_row.name = name
+    parent.updated_at = datetime.now()
+    await session.commit()
+    return name
+
+
+async def delete_config_version(
+    session: AsyncSession,
+    *,
+    identity: str,
+    version: int,
+    parent_model: type,
+    version_model: type,
+    identity_attr: str,
+    label: str,
+) -> None:
+    parent = (await session.execute(
+        select(parent_model)
+        .where(getattr(parent_model, identity_attr) == identity)
+        .with_for_update()
+    )).scalar_one_or_none()
+    if parent is None:
+        raise ConfigVersionNotFoundError(f"{label} {identity} 不存在")
+    latest = max(1, int(parent.latest_version or 1))
+    if version == latest or version == parent.default_version:
+        raise ConfigVersionConflictError(
+            f"不能删除{label} {identity} 的最新版本或固定默认版本 V{version}"
+        )
+    version_row = (await session.execute(
+        select(version_model).where(
+            getattr(version_model, identity_attr) == identity,
+            version_model.version == version,
+        ).with_for_update()
+    )).scalar_one_or_none()
+    if version_row is None:
+        raise ConfigVersionNotFoundError(f"{label} {identity} 的版本 V{version} 不存在")
+    await session.delete(version_row)
+    parent.updated_at = datetime.now()
+    await session.commit()
 
 
 async def backfill_config_versions(session: AsyncSession) -> None:
@@ -287,6 +430,7 @@ async def backfill_config_versions(session: AsyncSession) -> None:
                 field_id=row.field_id,
                 version=version,
                 type_id=row.type_id or "default",
+                name=None,
                 config=config_from_row(row, ExtractionFieldCreate, version),
             ))
 
@@ -302,6 +446,7 @@ async def backfill_config_versions(session: AsyncSession) -> None:
                 rule_id=row.rule_id,
                 version=version,
                 type_id=row.type_id or "default",
+                name=None,
                 config=config_from_row(row, AnalysisRuleCreate, version),
             ))
     await session.commit()

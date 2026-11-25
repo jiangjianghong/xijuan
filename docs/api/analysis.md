@@ -4,6 +4,8 @@
 
 管理逻辑分析规则（judge / calc / custom 三类）与调试。详细配置配方（表达式占位符 `<field_result>`、`web_search` 网络搜索、`depend_fields` 依赖、custom 的 `is_formatted` / `output_schema`）见 [analysis-config 指南](../guides/analysis-config.md)。
 
+规则的长期默认版本、版本名称、只读预览及历史版本接口，见 [配置版本指南](../guides/config-versions.md)。
+
 ## 列出分析规则
 
 按 `priority` 升序返回规则。`type_id` 为空返回全量，非空按精确匹配过滤。

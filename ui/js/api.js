@@ -117,19 +117,13 @@ const API = {
     /**
      * 上传文件 (流式)
      */
-    uploadFileStream(file, onEvent, typeId, params, configVersions = {}) {
+    uploadFileStream(file, onEvent, typeId, params) {
         return new Promise((resolve, reject) => {
             const formData = new FormData();
             formData.append('file', file);
             // 入参走 form 而非 query：值可能是长中文说明，且不必 URL 编码
             if (params && Object.keys(params).length > 0) {
                 formData.append('params', JSON.stringify(params));
-            }
-            if (configVersions.field_versions && Object.keys(configVersions.field_versions).length) {
-                formData.append('field_versions', JSON.stringify(configVersions.field_versions));
-            }
-            if (configVersions.rule_versions && Object.keys(configVersions.rule_versions).length) {
-                formData.append('rule_versions', JSON.stringify(configVersions.rule_versions));
             }
 
             const tid = encodeURIComponent(typeId || this.getCurrentTypeId());
@@ -184,7 +178,7 @@ const API = {
     /**
      * 上传文件 (异步)
      */
-    uploadFileAsync(file, typeId, onProgress, params, configVersions = {}) {
+    uploadFileAsync(file, typeId, onProgress, params) {
         return new Promise((resolve, reject) => {
             const formData = new FormData();
             formData.append('file', file);
@@ -192,13 +186,6 @@ const API = {
             if (params && Object.keys(params).length > 0) {
                 formData.append('params', JSON.stringify(params));
             }
-            if (configVersions.field_versions && Object.keys(configVersions.field_versions).length) {
-                formData.append('field_versions', JSON.stringify(configVersions.field_versions));
-            }
-            if (configVersions.rule_versions && Object.keys(configVersions.rule_versions).length) {
-                formData.append('rule_versions', JSON.stringify(configVersions.rule_versions));
-            }
-
             const tid = encodeURIComponent(typeId || this.getCurrentTypeId());
             const xhr = new XMLHttpRequest();
             xhr.open('POST', `${this.baseUrl}/file/parse?mode=async&type_id=${tid}`);
@@ -338,16 +325,10 @@ const API = {
     /**
      * 重试处理 (流式)
      */
-    retryFileStream(fileId, stage, onEvent, configVersions = {}) {
+    retryFileStream(fileId, stage, onEvent) {
         return new Promise((resolve, reject) => {
-            const hasVersions = Object.keys(configVersions.field_versions || {}).length
-                || Object.keys(configVersions.rule_versions || {}).length;
             fetch(`${this.baseUrl}/file/${fileId}/retry/${stage}?mode=stream`, {
                 method: 'POST',
-                ...(hasVersions ? {
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(configVersions),
-                } : {}),
             }).then(response => {
                 if (!response.ok) {
                     response.json().then(data => {
@@ -396,12 +377,9 @@ const API = {
     /**
      * 重试处理 (异步)
      */
-    async retryFileAsync(fileId, stage, configVersions = {}) {
-        const hasVersions = Object.keys(configVersions.field_versions || {}).length
-            || Object.keys(configVersions.rule_versions || {}).length;
+    async retryFileAsync(fileId, stage) {
         return this.request(`/file/${fileId}/retry/${stage}?mode=async`, {
             method: 'POST',
-            ...(hasVersions ? { body: JSON.stringify(configVersions) } : {}),
         });
     },
 
@@ -422,6 +400,27 @@ const API = {
             `/extraction/fields/${encodeURIComponent(fieldId)}/versions/${version}`,
         );
         return result.data;
+    },
+
+    async getExtractionFieldVersions(fieldId) {
+        const result = await this.request(`/extraction/fields/${encodeURIComponent(fieldId)}/versions`);
+        return result.data;
+    },
+
+    async setExtractionFieldDefaultVersion(fieldId, version) {
+        return this.request(`/extraction/fields/${encodeURIComponent(fieldId)}/default-version`, {
+            method: 'PUT', body: JSON.stringify({ version }),
+        });
+    },
+
+    async renameExtractionFieldVersion(fieldId, version, name) {
+        return this.request(`/extraction/fields/${encodeURIComponent(fieldId)}/versions/${version}/name`, {
+            method: 'PATCH', body: JSON.stringify({ name }),
+        });
+    },
+
+    async deleteExtractionFieldVersion(fieldId, version) {
+        return this.request(`/extraction/fields/${encodeURIComponent(fieldId)}/versions/${version}`, { method: 'DELETE' });
     },
 
     /**
@@ -509,6 +508,27 @@ const API = {
             `/analysis/rules/${encodeURIComponent(ruleId)}/versions/${version}`,
         );
         return result.data;
+    },
+
+    async getAnalysisRuleVersions(ruleId) {
+        const result = await this.request(`/analysis/rules/${encodeURIComponent(ruleId)}/versions`);
+        return result.data;
+    },
+
+    async setAnalysisRuleDefaultVersion(ruleId, version) {
+        return this.request(`/analysis/rules/${encodeURIComponent(ruleId)}/default-version`, {
+            method: 'PUT', body: JSON.stringify({ version }),
+        });
+    },
+
+    async renameAnalysisRuleVersion(ruleId, version, name) {
+        return this.request(`/analysis/rules/${encodeURIComponent(ruleId)}/versions/${version}/name`, {
+            method: 'PATCH', body: JSON.stringify({ name }),
+        });
+    },
+
+    async deleteAnalysisRuleVersion(ruleId, version) {
+        return this.request(`/analysis/rules/${encodeURIComponent(ruleId)}/versions/${version}`, { method: 'DELETE' });
     },
 
     /**

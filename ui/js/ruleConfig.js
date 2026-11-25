@@ -21,6 +21,7 @@ const RuleConfig = {
         debugUserScrolled: false,
         debugResultTargetId: null,
         hybridDebug: { strategy: null, items: new Map(), started: false },
+        versionHistory: null,
         // 当前字段表单是否为「进阶字段」（可引用普通字段的提取结果）
         formIsAdvanced: false,
     },
@@ -227,14 +228,16 @@ const RuleConfig = {
                     <td>${Utils.escapeHtml(f.field_name)} ${versionSummary}${dependCell}</td>
                     <td>${sourceTypeCell}</td>
                     <td>${f.priority}</td>
+                    <td>${this.buildDefaultVersionControl('field', f)}</td>
                     <td>
                         <label class="toggle-switch" onclick="event.stopPropagation()">
-                            <input type="checkbox" ${f.enabled ? 'checked' : ''} onchange="RuleConfig.toggleFieldEnabled('${f.field_id}', this.checked)">
+                            <input type="checkbox" ${f.enabled ? 'checked' : ''} title="启用状态对所有配置版本生效" onchange="RuleConfig.toggleFieldEnabled('${f.field_id}', this.checked)">
                             <span class="toggle-slider"></span>
                         </label>
                     </td>
                     <td>
                         <div class="action-btns">
+                            <button class="action-btn" data-history-kind="field" data-history-id="${f.field_id}" onclick="RuleConfig.openVersionHistory('field', '${f.field_id}')" title="查看版本历史" aria-label="查看 ${Utils.escapeHtml(f.field_name)} 的版本历史"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7v5l3 2"/></svg></button>
                             <button class="action-btn" onclick="RuleConfig.openFieldForm(${JSON.stringify(f).replace(/"/g, '&quot;')})" title="编辑">
                                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                                     <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/>
@@ -283,14 +286,16 @@ const RuleConfig = {
                     <td>${Utils.escapeHtml(r.rule_name)} ${versionSummary}</td>
                     <td>${ruleTypeText[r.rule_type] || r.rule_type}</td>
                     <td>${r.priority}</td>
+                    <td>${this.buildDefaultVersionControl('rule', r)}</td>
                     <td>
                         <label class="toggle-switch" onclick="event.stopPropagation()">
-                            <input type="checkbox" ${r.enabled ? 'checked' : ''} onchange="RuleConfig.toggleRuleEnabled('${r.rule_id}', this.checked)">
+                            <input type="checkbox" ${r.enabled ? 'checked' : ''} title="启用状态对所有配置版本生效" onchange="RuleConfig.toggleRuleEnabled('${r.rule_id}', this.checked)">
                             <span class="toggle-slider"></span>
                         </label>
                     </td>
                     <td>
                         <div class="action-btns">
+                            <button class="action-btn" data-history-kind="rule" data-history-id="${r.rule_id}" onclick="RuleConfig.openVersionHistory('rule', '${r.rule_id}')" title="查看版本历史" aria-label="查看 ${Utils.escapeHtml(r.rule_name)} 的版本历史"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7v5l3 2"/></svg></button>
                             <button class="action-btn" onclick="RuleConfig.openRuleForm(${JSON.stringify(r).replace(/"/g, '&quot;')})" title="编辑">
                                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                                     <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/>
@@ -309,6 +314,181 @@ const RuleConfig = {
             `;
         });
         this.els.ruleListBody.innerHTML = html;
+    },
+
+    // 默认使用版本与版本历史：默认值为空代表持续跟随最新版本。
+    configVersions(config) {
+        return [...new Set([...(config.available_versions || []), config.version || 1].map(Number))]
+            .filter(version => Number.isInteger(version) && version > 0).sort((a, b) => b - a);
+    },
+
+    versionLabel(config, version) {
+        const name = (config.version_names || {})[String(version)];
+        return name ? `V${version} · ${name}` : `V${version}`;
+    },
+
+    buildDefaultVersionControl(kind, config) {
+        const id = kind === 'field' ? config.field_id : config.rule_id;
+        const name = kind === 'field' ? config.field_name : config.rule_name;
+        const selected = config.default_version == null ? '' : String(config.default_version);
+        const latest = this.configVersions(config)[0];
+        return `<select class="form-select config-default-version" aria-label="${Utils.escapeHtml(name || id)} 默认使用版本"
+                    onchange="RuleConfig.setDefaultVersion('${kind}', '${id}', this.value, this)">
+                <option value="" ${selected === '' ? 'selected' : ''}>最新版本（当前 V${latest}）</option>
+                ${this.configVersions(config).map(version => `<option value="${version}" ${selected === String(version) ? 'selected' : ''}>${Utils.escapeHtml(this.versionLabel(config, version))}</option>`).join('')}
+            </select>`;
+    },
+
+    async setDefaultVersion(kind, id, value, select) {
+        const items = kind === 'field' ? this.state.fields : this.state.rules;
+        const idKey = kind === 'field' ? 'field_id' : 'rule_id';
+        const config = items.find(item => item[idKey] === id);
+        if (!config) return;
+        const previous = config.default_version == null ? '' : String(config.default_version);
+        const version = value === '' ? null : Number(value);
+        if (version !== null && !this.configVersions(config).includes(version)) return;
+        if (select) select.disabled = true;
+        try {
+            if (kind === 'field') await API.setExtractionFieldDefaultVersion(id, version);
+            else await API.setAnalysisRuleDefaultVersion(id, version);
+            config.default_version = version;
+            Toast.success(version === null ? '默认版本已设为最新版本，将随新版本更新' : `默认版本已固定为 ${this.versionLabel(config, version)}`);
+            if (this.watch.active) this.syncBaseline();
+        } catch (error) {
+            if (select) select.value = previous;
+            Toast.error(`设置默认版本失败: ${error.message}`);
+        } finally {
+            if (select) select.disabled = false;
+        }
+    },
+
+    async openVersionHistory(kind, id, selectedVersion) {
+        const items = kind === 'field' ? this.state.fields : this.state.rules;
+        const idKey = kind === 'field' ? 'field_id' : 'rule_id';
+        const config = items.find(item => item[idKey] === id);
+        if (!config) return;
+        try {
+            const result = kind === 'field' ? await API.getExtractionFieldVersions(id) : await API.getAnalysisRuleVersions(id);
+            const versions = (Array.isArray(result) ? result : result.versions || []).slice().sort((a, b) => b.version - a.version);
+            this.state.versionHistory = { kind, id, config, versions };
+            const overlay = document.getElementById('config-history-modal-overlay');
+            if (!overlay) return;
+            const title = document.getElementById('config-history-title');
+            title.textContent = `${kind === 'field' ? config.field_name : config.rule_name} · 版本历史`;
+            if (!overlay.classList.contains('active')) this._historyReturnFocus = document.activeElement;
+            if (!overlay._historyBackdropBound) {
+                overlay.addEventListener('click', event => { if (event.target === overlay) this.closeVersionHistory(); });
+                overlay._historyBackdropBound = true;
+            }
+            if (!this._historyKeydown) {
+                this._historyKeydown = event => {
+                    if (event.key === 'Escape') { event.preventDefault(); this.closeVersionHistory(); return; }
+                    if (event.key !== 'Tab') return;
+                    const focusable = [...overlay.querySelectorAll('button:not(:disabled), [tabindex="0"]')];
+                    const first = focusable[0], last = focusable[focusable.length - 1];
+                    if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
+                    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
+                };
+                document.addEventListener('keydown', this._historyKeydown);
+            }
+            overlay.classList.add('active');
+            this.renderVersionHistory(selectedVersion);
+            overlay.querySelector('.rule-modal-close')?.focus();
+        } catch (error) {
+            Toast.error(`加载版本历史失败: ${error.message}`);
+        }
+    },
+
+    renderVersionHistory(selectedVersion) {
+        const history = this.state.versionHistory;
+        if (!history) return;
+        const { config, versions } = history;
+        const latest = this.configVersions(config)[0];
+        const selected = versions.find(item => Number(item.version) === Number(selectedVersion)) || versions[0];
+        history.selectedVersion = selected ? Number(selected.version) : null;
+        const list = document.getElementById('config-history-list');
+        const preview = document.getElementById('config-history-preview');
+        if (!list || !preview) return;
+        list.innerHTML = versions.map(item => {
+            const version = Number(item.version);
+            const label = item.name ? `V${version} · ${item.name}` : `V${version}`;
+            return `<button type="button" class="config-history-item ${version === history.selectedVersion ? 'active' : ''}"
+                        onclick="RuleConfig.renderVersionHistory(${version})">
+                    <span>${Utils.escapeHtml(label)}</span><small>${version === latest ? '最新' : ''}${version === Number(config.default_version) ? ' · 默认' : ''}</small>
+                </button>`;
+        }).join('');
+        if (!selected) { preview.innerHTML = '<div class="rule-empty">暂无版本记录</div>'; return; }
+        const version = Number(selected.version);
+        const canDelete = version !== latest && version !== Number(config.default_version);
+        const deleteReason = version === latest ? '最新版本不能删除' : version === Number(config.default_version) ? '默认使用版本不能删除，请先修改默认版本' : '';
+        const label = selected.name ? `V${version} · ${selected.name}` : `V${version}`;
+        const time = value => Utils.escapeHtml(value || '—');
+        preview.innerHTML = `
+            <div class="config-history-heading"><div><h4>${Utils.escapeHtml(label)}</h4><p>配置只读预览</p></div>
+                <div class="config-history-actions"><button type="button" class="btn btn-secondary" onclick="RuleConfig.renameHistoryVersion(${version})">重命名</button>
+                <button type="button" class="btn btn-danger" ${canDelete ? '' : 'disabled'} title="${Utils.escapeHtml(deleteReason)}" onclick="RuleConfig.deleteHistoryVersion(${version})">删除此版本</button></div></div>
+            <dl class="config-history-meta"><div><dt>版本名称</dt><dd>${Utils.escapeHtml(selected.name || '未命名')}</dd></div>
+                <div><dt>创建时间</dt><dd>${time(selected.created_at)}</dd></div><div><dt>更新时间</dt><dd>${time(selected.updated_at)}</dd></div></dl>
+            ${deleteReason ? `<p class="form-hint">${Utils.escapeHtml(deleteReason)}</p>` : ''}
+            <pre class="config-history-json" tabindex="0" aria-label="完整配置，只读">${Utils.escapeHtml(JSON.stringify(selected.config || {}, null, 2))}</pre>`;
+    },
+
+    closeVersionHistory() {
+        const history = this.state.versionHistory;
+        document.getElementById('config-history-modal-overlay')?.classList.remove('active');
+        if (this._historyKeydown) document.removeEventListener('keydown', this._historyKeydown);
+        this._historyKeydown = null;
+        this.state.versionHistory = null;
+        if (this._historyReturnFocus?.isConnected) this._historyReturnFocus.focus();
+        else if (history) document.querySelector(`[data-history-kind="${history.kind}"][data-history-id="${history.id}"]`)?.focus();
+        this._historyReturnFocus = null;
+    },
+
+    async renameHistoryVersion(version) {
+        const history = this.state.versionHistory;
+        const item = history?.versions.find(entry => Number(entry.version) === Number(version));
+        if (!item) return;
+        const value = prompt(`为 V${version} 设置版本名称（留空则显示 V${version}）`, item.name || '');
+        if (value === null) return;
+        const name = value.trim();
+        if (name.length > 200) { Toast.error('版本名称最长 200 个字符'); return; }
+        try {
+            if (history.kind === 'field') await API.renameExtractionFieldVersion(history.id, version, name);
+            else await API.renameAnalysisRuleVersion(history.id, version, name);
+            item.name = name;
+            history.config.version_names = { ...(history.config.version_names || {}), [String(version)]: name };
+            this.renderVersionHistory(version);
+            if (history.kind === 'field') this.renderFieldList(); else this.renderRuleList();
+            document.querySelector('#config-history-preview .btn-secondary')?.focus();
+            if (this.watch.active) this.syncBaseline();
+            Toast.success('版本名称已更新');
+        } catch (error) { Toast.error(`重命名失败: ${error.message}`); }
+    },
+
+    async deleteHistoryVersion(version) {
+        const history = this.state.versionHistory;
+        const item = history?.versions.find(entry => Number(entry.version) === Number(version));
+        if (!item) return;
+        if (Number(version) === this.configVersions(history.config)[0] || Number(version) === Number(history.config.default_version)) {
+            Toast.error('最新版本或默认使用版本不能删除');
+            return;
+        }
+        const expected = item.name || `V${version}`;
+        const value = prompt(`删除版本「${expected}」（V${version}）后不可恢复，无法再查看或按此版本发起任务。已保存的任务快照不受影响。\n\n请输入版本名称「${expected}」确认删除：`);
+        if (value === null) return;
+        if (value !== expected) { Toast.error('版本名称不匹配，已取消删除'); return; }
+        try {
+            if (history.kind === 'field') await API.deleteExtractionFieldVersion(history.id, version);
+            else await API.deleteAnalysisRuleVersion(history.id, version);
+            history.versions = history.versions.filter(entry => Number(entry.version) !== Number(version));
+            history.config.available_versions = this.configVersions(history.config).filter(entry => entry !== Number(version));
+            if (history.config.version_names) delete history.config.version_names[String(version)];
+            this.renderVersionHistory();
+            if (history.kind === 'field') this.renderFieldList(); else this.renderRuleList();
+            document.querySelector('#config-history-list .active')?.focus();
+            if (this.watch.active) this.syncBaseline();
+            Toast.success('版本已删除');
+        } catch (error) { Toast.error(`删除版本失败: ${error.message}`); }
     },
 
     // ─────────────────────────────────────────────────────────
@@ -918,7 +1098,7 @@ const RuleConfig = {
         const options = [
             `<option value="new" ${targetVersion === 'new' ? 'selected' : ''}>新增版本 V${latest + 1}</option>`,
             ...versions.map(version =>
-                `<option value="${version}" ${String(targetVersion) === String(version) ? 'selected' : ''}>覆盖版本 V${version}${version === latest ? '（当前最新）' : ''}</option>`
+                `<option value="${version}" ${String(targetVersion) === String(version) ? 'selected' : ''}>覆盖版本 ${Utils.escapeHtml(this.versionLabel(latestConfig, version))}${version === latest ? '（当前最新）' : ''}</option>`
             ),
         ].join('');
         return `
@@ -931,6 +1111,14 @@ const RuleConfig = {
                 <div class="form-hint">新增版本会保留旧版本；覆盖历史版本不会保留本次覆盖前的内容。</div>
             </div>
         `;
+    },
+
+    buildVersionNameControl(kind, config) {
+        const target = kind === 'field' ? this.state.fieldVersionTarget : this.state.ruleVersionTarget;
+        const name = target === 'new' ? '' : config.version_name || (config.version_names || {})[String(config.version)] || '';
+        return `<div class="form-group"><label class="form-label" for="fm-${kind}-version-name">版本名称（可选）</label>
+            <input class="form-input" id="fm-${kind}-version-name" value="${Utils.escapeHtml(name)}" placeholder="例如：上线版本、口径调整" maxlength="200">
+            <div class="form-hint">未命名时显示版本号；可在版本历史中重命名。</div></div>`;
     },
 
     async onVersionTargetChange(kind, target) {
@@ -946,7 +1134,8 @@ const RuleConfig = {
                 const result = isField
                     ? await API.getExtractionFieldVersion(latest.field_id, version)
                     : await API.getAnalysisRuleVersion(latest.rule_id, version);
-                config = result.config;
+                // 启用状态属于全局开关，编辑旧版时沿用当前状态。
+                config = { ...result.config, enabled: latest.enabled, version_name: result.name || '' };
             } catch (error) {
                 Toast.error(`加载历史版本失败: ${error.message}`);
                 target = 'new';
@@ -997,7 +1186,7 @@ const RuleConfig = {
             ? this.buildVersionTargetControl('field', this.state.editingLatestField, this.state.fieldVersionTarget)
             : '';
 
-        return advancedBanner + versionControl + `
+        return advancedBanner + versionControl + this.buildVersionNameControl('field', field) + `
             <div class="form-row">
                 <div class="form-group">
                     <label class="form-label">字段 ID</label>
@@ -2216,7 +2405,7 @@ const RuleConfig = {
             ? this.buildVersionTargetControl('rule', this.state.editingLatestRule, this.state.ruleVersionTarget)
             : '';
 
-        return versionControl + `
+        return versionControl + this.buildVersionNameControl('rule', rule) + `
             <div class="form-row">
                 <div class="form-group">
                     <label class="form-label">规则 ID</label>
@@ -2440,6 +2629,7 @@ const RuleConfig = {
         };
         const data = {
             field_id: getVal('fm-field-id').trim(),
+            version_name: getVal('fm-field-version-name').trim(),
             field_name: getVal('fm-field-name').trim(),
             source_type: sourceType === 'hybrid' ? 'text' : sourceType,
             enabled: existingField ? existingField.enabled : 1,
@@ -2658,6 +2848,7 @@ const RuleConfig = {
 
         return {
             rule_id: document.getElementById('fm-rule-id').value.trim(),
+            version_name: document.getElementById('fm-rule-version-name')?.value.trim() || '',
             rule_name: document.getElementById('fm-rule-name').value.trim(),
             rule_type: ruleType,
             expression: expression,
@@ -2943,6 +3134,8 @@ const RuleConfig = {
         const data = Object.assign({}, field, { enabled: enabled ? 1 : 0 });
         delete data.version;
         delete data.available_versions;
+        delete data.default_version;
+        delete data.version_names;
         try {
             const result = await API.saveExtractionField(data);
             Toast.success(result.message || (enabled ? '字段已启用' : '字段已禁用'));
@@ -2960,6 +3153,8 @@ const RuleConfig = {
         const data = Object.assign({}, rule, { enabled: enabled ? 1 : 0 });
         delete data.version;
         delete data.available_versions;
+        delete data.default_version;
+        delete data.version_names;
         try {
             const result = await API.saveAnalysisRule(data);
             Toast.success(result.message || (enabled ? '规则已启用' : '规则已禁用'));

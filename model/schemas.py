@@ -26,6 +26,19 @@ ConfigVersionNumber = Annotated[StrictInt, Field(ge=1)]
 ConfigVersionMap = Dict[str, ConfigVersionNumber]
 
 
+class ConfigDefaultVersionRequest(BaseModel):
+    version: Optional[ConfigVersionNumber]
+
+
+class ConfigVersionNameRequest(BaseModel):
+    name: str = Field(..., max_length=200)
+
+    @field_validator("name")
+    @classmethod
+    def strip_name(cls, value: str) -> str:
+        return value.strip()
+
+
 # ── 文档类型 ────────────────────────────────────────────────
 
 class DocTypeCreate(BaseModel):
@@ -368,6 +381,7 @@ class ExtractionFieldCreate(BaseModel):
     version: Optional[ConfigVersionNumber] = Field(
         None, description="缺省时新增下一版本；指定时更新该版本"
     )
+    version_name: Optional[str] = Field(None, max_length=200, exclude=True)
     field_name: str = Field(..., max_length=200)
     source_type: SourceTypeEnum
     enabled: int = 1
@@ -399,6 +413,11 @@ class ExtractionFieldCreate(BaseModel):
     is_advanced: int = 0
     depend_fields: Optional[List[str]] = None
     extra_params: Optional[Dict[str, Any]] = None
+
+    @field_validator("version_name")
+    @classmethod
+    def strip_version_name(cls, value: Optional[str]) -> Optional[str]:
+        return value.strip() if value is not None else None
 
     @field_validator("extra_params", mode="before")
     @classmethod
@@ -686,6 +705,8 @@ class ExtractionFieldCreate(BaseModel):
 class ExtractionFieldResponse(ExtractionFieldCreate):
     version: int = 1
     available_versions: list[int] = Field(default_factory=list)
+    default_version: Optional[int] = None
+    version_names: Dict[str, Optional[str]] = Field(default_factory=dict)
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
 
@@ -704,6 +725,7 @@ class AnalysisRuleCreate(BaseModel):
     version: Optional[ConfigVersionNumber] = Field(
         None, description="缺省时新增下一版本；指定时更新该版本"
     )
+    version_name: Optional[str] = Field(None, max_length=200, exclude=True)
     rule_name: str = Field(..., max_length=200)
     rule_type: RuleTypeEnum
     expression: str
@@ -716,6 +738,11 @@ class AnalysisRuleCreate(BaseModel):
     output_schema: Optional[List[Dict[str, Any]]] = None
     enabled: int = 1
     priority: int = 0
+
+    @field_validator("version_name")
+    @classmethod
+    def strip_version_name(cls, value: Optional[str]) -> Optional[str]:
+        return value.strip() if value is not None else None
 
     @field_validator("extra_params", mode="before")
     @classmethod
@@ -761,6 +788,8 @@ class AnalysisRuleCreate(BaseModel):
 class AnalysisRuleResponse(AnalysisRuleCreate):
     version: int = 1
     available_versions: list[int] = Field(default_factory=list)
+    default_version: Optional[int] = None
+    version_names: Dict[str, Optional[str]] = Field(default_factory=dict)
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
 

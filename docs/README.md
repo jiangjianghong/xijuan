@@ -32,6 +32,7 @@
 ### 指南层 · 任务导向（`guides/`）
 - [extraction-config](guides/extraction-config.md) — 字段提取配置手册（table / text / vl）
 - [analysis-config](guides/analysis-config.md) — 逻辑分析配置手册（judge / calc / web_search）
+- [config-versions](guides/config-versions.md) — 字段与规则配置版本、长期默认、名称及历史管理
 - [source-refs](guides/source-refs.md) — `source_refs` 溯源结构 + 页码定位
 - [configuration](guides/configuration.md) — `config.yaml` 全量配置
 

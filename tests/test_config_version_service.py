@@ -2,22 +2,44 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
 import pytest
+from fastapi import FastAPI, HTTPException
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy import create_engine, insert, select
 from sqlalchemy.dialects.mysql import TINYINT
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import Session
 
-from fastapi import HTTPException
-
-from blue_print.analysis_router import get_rule_version, list_rule_versions, upsert_rule
+from blue_print.analysis_router import router as analysis_router
+from blue_print.analysis_router import (
+    delete_rule_version,
+    get_rule_version,
+    list_rule_versions,
+    list_rules,
+    rename_rule_version,
+    set_rule_default_version,
+    upsert_rule,
+)
 from blue_print.extraction_router import (
     delete_field,
+    delete_field_version,
     get_field_version,
     list_field_versions,
+    list_fields,
+    rename_field_version,
+    set_field_default_version,
     upsert_field,
 )
-from model.schemas import AnalysisRuleCreate, ExtractionFieldCreate
+from blue_print.extraction_router import router as extraction_router
+from model.database import get_db
+from model.schemas import (
+    AnalysisRuleCreate,
+    ConfigDefaultVersionRequest,
+    ConfigVersionNameRequest,
+    ExtractionFieldCreate,
+)
 from model.tables import (
     AnalysisRule,
     AnalysisRuleVersion,
@@ -26,6 +48,8 @@ from model.tables import (
 )
 from service.config_version_service import (
     ConfigVersionError,
+    get_field_config,
+    get_rule_config,
     resolve_field_configs,
     resolve_file_config_snapshot,
     resolve_rule_configs,
@@ -301,3 +325,300 @@ async def test_backfill_materializes_legacy_configs_idempotently(config_db):
     assert len(rule_versions) == 1
     assert rule_versions[0].version == 1
     assert rule_versions[0].config["rule_name"] == "旧规则"
+
+
+CONFIG_KINDS = [
+    pytest.param(
+        "versioned_metric", "field_name", _field_payload,
+        upsert_field, set_field_default_version, resolve_field_configs,
+        get_field_config, list_fields, list_field_versions, get_field_version,
+        rename_field_version, delete_field_version, ExtractionField,
+        id="field",
+    ),
+    pytest.param(
+        "versioned_rule", "rule_name", _rule_payload,
+        upsert_rule, set_rule_default_version, resolve_rule_configs,
+        get_rule_config, list_rules, list_rule_versions, get_rule_version,
+        rename_rule_version, delete_rule_version, AnalysisRule,
+        id="rule",
+    ),
+]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "identity,name_key,payload,upsert,set_default,resolve,get_config,list_configs,"
+    "list_versions,get_version,rename_version,delete_version,parent_model",
+    CONFIG_KINDS,
+)
+async def test_default_versions_follow_latest_until_pinned_and_explicit_maps_override(
+    config_db, identity, name_key, payload, upsert, set_default, resolve,
+    get_config, list_configs, list_versions, get_version, rename_version,
+    delete_version, parent_model,
+):
+    await upsert(payload("配置 V1"), config_db)
+    initial = await list_configs("version_test", config_db)
+    assert initial.data[0]["default_version"] is None
+
+    await upsert(payload("配置 V2"), config_db)
+    dynamic = await resolve(config_db, "version_test")
+    assert dynamic[0]["version"] == 2
+
+    pinned = await set_default(identity, ConfigDefaultVersionRequest(version=1), config_db)
+    assert pinned.data["default_version"] == 1
+    await upsert(payload("配置 V3"), config_db)
+    fixed = await resolve(config_db, "version_test")
+    assert fixed[0]["version"] == 1
+    assert fixed[0][name_key] == "配置 V1"
+    assert (await get_config(config_db, identity))["version"] == 1
+    assert (await get_config(config_db, identity, 3))["version"] == 3
+
+    explicit = await resolve(config_db, "version_test", {identity: 2})
+    assert explicit[0]["version"] == 2
+    assert (await list_configs("version_test", config_db)).data[0]["default_version"] == 1
+
+    await set_default(identity, ConfigDefaultVersionRequest(version=None), config_db)
+    assert (await resolve(config_db, "version_test"))[0]["version"] == 3
+
+    with pytest.raises(HTTPException) as exc_info:
+        await set_default(identity, ConfigDefaultVersionRequest(version=99), config_db)
+    assert exc_info.value.status_code == 404
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "identity,name_key,payload,upsert,set_default,resolve,get_config,list_configs,"
+    "list_versions,get_version,rename_version,delete_version,parent_model",
+    CONFIG_KINDS,
+)
+async def test_version_names_are_metadata_and_rename_updates_all_history_views(
+    config_db, identity, name_key, payload, upsert, set_default, resolve,
+    get_config, list_configs, list_versions, get_version, rename_version,
+    delete_version, parent_model,
+):
+    first = payload("配置 V1")
+    first = first.model_validate({**first.model_dump(), "version_name": "  初始发布  "})
+    await upsert(first, config_db)
+    assert (await get_version(identity, 1, config_db)).data["name"] == "初始发布"
+    await upsert(payload("配置 V2"), config_db)
+    await set_default(identity, ConfigDefaultVersionRequest(version=1), config_db)
+
+    parent = config_db.session.get(parent_model, identity)
+    parent.updated_at = datetime(2020, 1, 1)
+    await config_db.commit()
+    await rename_version(
+        identity, 1, ConfigVersionNameRequest(name="  历史复核  "), config_db
+    )
+    assert parent.updated_at > datetime(2020, 1, 1)
+
+    await upsert(payload("旧配置修订", version=1), config_db)
+    history = await get_version(identity, 1, config_db)
+    assert history.data["name"] == "历史复核"
+    assert history.data["config"][name_key] == "旧配置修订"
+    assert not {"name", "version_name", "default_version"} & history.data["config"].keys()
+    rows = (await list_versions(identity, config_db)).data["versions"]
+    assert [(row["version"], row["name"]) for row in rows] == [
+        (2, None), (1, "历史复核")
+    ]
+    main = (await list_configs("version_test", config_db)).data[0]
+    assert main["default_version"] == 1
+    assert main["version_names"] == {"1": "历史复核", "2": None}
+
+    with pytest.raises(HTTPException) as exc_info:
+        await rename_version(identity, 99, ConfigVersionNameRequest(name="不存在"), config_db)
+    assert exc_info.value.status_code == 404
+
+    cleared = await rename_version(
+        identity, 1, ConfigVersionNameRequest(name="   "), config_db
+    )
+    assert cleared.data["name"] == ""
+    assert (await get_version(identity, 1, config_db)).data["name"] == ""
+
+    latest = payload("配置 V2 覆盖", version=2)
+    latest = latest.model_validate({**latest.model_dump(), "version_name": "  新标签  "})
+    await upsert(latest, config_db)
+    assert (await get_version(identity, 2, config_db)).data["name"] == "新标签"
+    latest = latest.model_validate({**latest.model_dump(), "version_name": "  "})
+    await upsert(latest, config_db)
+    assert (await get_version(identity, 2, config_db)).data["name"] == ""
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "identity,name_key,payload,upsert,set_default,resolve,get_config,list_configs,"
+    "list_versions,get_version,rename_version,delete_version,parent_model",
+    CONFIG_KINDS,
+)
+async def test_delete_history_protects_latest_and_pinned_default_and_keeps_config(
+    config_db, identity, name_key, payload, upsert, set_default, resolve,
+    get_config, list_configs, list_versions, get_version, rename_version,
+    delete_version, parent_model,
+):
+    for version in range(1, 4):
+        await upsert(payload(f"配置 V{version}"), config_db)
+    await set_default(identity, ConfigDefaultVersionRequest(version=1), config_db)
+
+    for protected in (1, 3):
+        with pytest.raises(HTTPException) as exc_info:
+            await delete_version(identity, protected, config_db)
+        assert exc_info.value.status_code == 409
+
+    parent = config_db.session.get(parent_model, identity)
+    parent.updated_at = datetime(2020, 1, 1)
+    await config_db.commit()
+    await delete_version(identity, 2, config_db)
+    assert parent.updated_at > datetime(2020, 1, 1)
+    assert [row["version"] for row in (await list_versions(identity, config_db)).data["versions"]] == [3, 1]
+    assert parent.latest_version == 3
+    assert (await resolve(config_db, "version_test"))[0]["version"] == 1
+
+    with pytest.raises(HTTPException) as exc_info:
+        await get_version(identity, 2, config_db)
+    assert exc_info.value.status_code == 404
+    with pytest.raises(HTTPException) as exc_info:
+        await delete_version(identity, 2, config_db)
+    assert exc_info.value.status_code == 404
+    with pytest.raises(ConfigVersionError, match="V2 不存在"):
+        await resolve(config_db, "version_test", {identity: 2})
+    with pytest.raises(HTTPException) as exc_info:
+        await set_default(identity, ConfigDefaultVersionRequest(version=2), config_db)
+    assert exc_info.value.status_code == 404
+
+    await set_default(identity, ConfigDefaultVersionRequest(version=None), config_db)
+    await delete_version(identity, 1, config_db)
+    assert [row["version"] for row in (await list_versions(identity, config_db)).data["versions"]] == [3]
+    assert (await resolve(config_db, "version_test"))[0]["version"] == 3
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "path,identity,payload",
+    [
+        ("/extraction/fields", "versioned_metric", _field_payload),
+        ("/analysis/rules", "versioned_rule", _rule_payload),
+    ],
+)
+async def test_version_management_http_contract_and_strict_default_version(
+    config_db, path, identity, payload,
+):
+    app = FastAPI()
+    app.include_router(extraction_router)
+    app.include_router(analysis_router)
+
+    async def override_db():
+        yield config_db
+
+    app.dependency_overrides[get_db] = override_db
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        created = await client.post(path, json={
+            **payload("初版配置").model_dump(mode="json"), "version_name": "  初版  ",
+        })
+        assert created.status_code == 200
+        assert (await client.post(path, json=payload("新版配置").model_dump(mode="json"))).status_code == 200
+        target = f"{path}/{identity}"
+
+        invalid = await client.put(f"{target}/default-version", json={"version": True})
+        assert invalid.status_code == 422
+        pinned = await client.put(f"{target}/default-version", json={"version": 1})
+        assert pinned.json()["data"]["default_version"] == 1
+        main = (await client.get(path)).json()["data"][0]
+        assert main["version_names"] == {"1": "初版", "2": None}
+
+        renamed = await client.patch(f"{target}/versions/1/name", json={"name": "   "})
+        assert renamed.status_code == 200
+        assert renamed.json()["data"]["name"] == ""
+        assert (await client.get(f"{target}/versions/1")).json()["data"]["name"] == ""
+
+        assert (await client.delete(f"{target}/versions/1")).status_code == 409
+        assert (await client.delete(f"{target}/versions/2")).status_code == 409
+        assert (await client.delete(f"{target}/versions/99")).status_code == 404
+        assert (await client.put(f"{target}/default-version", json={"version": None})).status_code == 200
+        assert (await client.delete(f"{target}/versions/1")).status_code == 200
+        assert (await client.get(f"{target}/versions/1")).status_code == 404
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "identity,payload,upsert,set_default,resolve,get_config,get_version,snapshot_key",
+    [
+        ("versioned_metric", _field_payload, upsert_field, set_field_default_version,
+         resolve_field_configs, get_field_config, get_field_version, "fields"),
+        ("versioned_rule", _rule_payload, upsert_rule, set_rule_default_version,
+         resolve_rule_configs, get_rule_config, get_rule_version, "rules"),
+    ],
+)
+async def test_global_enabled_overrides_selected_history_and_keeps_existing_snapshots(
+    config_db, identity, payload, upsert, set_default, resolve, get_config,
+    get_version, snapshot_key,
+):
+    await upsert(payload("配置 V1"), config_db)
+    await set_default(identity, ConfigDefaultVersionRequest(version=1), config_db)
+    original = await resolve_file_config_snapshot(config_db, "version_test")
+
+    disabled = payload("关闭后的 V2")
+    disabled.enabled = 0
+    await upsert(disabled, config_db)
+    fixed = await resolve(config_db, "version_test")
+    assert fixed[0]["version"] == 1
+    assert fixed[0]["enabled"] == 0
+    assert (await resolve(config_db, "version_test", {identity: 1}))[0]["enabled"] == 0
+    assert (await get_config(config_db, identity))["enabled"] == 0
+    assert (await get_config(config_db, identity, 1))["enabled"] == 0
+    # 只读历史预览与已保存的文件快照仍展示当时状态，不受运行时覆盖影响。
+    assert (await get_version(identity, 1, config_db)).data["config"]["enabled"] == 1
+    assert original[snapshot_key][0]["enabled"] == 1
+    disabled_snapshot = await resolve_file_config_snapshot(config_db, "version_test")
+
+    await upsert(payload("重新开启的 V3"), config_db)
+    for selected in (1, 2):
+        explicit = await resolve(config_db, "version_test", {identity: selected})
+        assert explicit[0]["version"] == selected
+        assert explicit[0]["enabled"] == 1
+        assert (await get_config(config_db, identity, selected))["enabled"] == 1
+    assert (await resolve(config_db, "version_test"))[0]["enabled"] == 1
+    assert (await get_config(config_db, identity))["enabled"] == 1
+    assert (await get_version(identity, 2, config_db)).data["config"]["enabled"] == 0
+    assert disabled_snapshot[snapshot_key][0]["enabled"] == 0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "path,identity,payload,resolve,get_config",
+    [
+        ("/extraction/fields", "versioned_metric", _field_payload,
+         resolve_field_configs, get_field_config),
+        ("/analysis/rules", "versioned_rule", _rule_payload,
+         resolve_rule_configs, get_rule_config),
+    ],
+)
+async def test_http_overwriting_history_updates_global_enabled_without_changing_latest(
+    config_db, path, identity, payload, resolve, get_config,
+):
+    app = FastAPI()
+    app.include_router(extraction_router)
+    app.include_router(analysis_router)
+
+    async def override_db():
+        yield config_db
+
+    app.dependency_overrides[get_db] = override_db
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        for version in (1, 2):
+            assert (await client.post(path, json=payload(f"配置 V{version}").model_dump(mode="json"))).status_code == 200
+        target = f"{path}/{identity}"
+        assert (await client.put(f"{target}/default-version", json={"version": 1})).status_code == 200
+
+        for enabled in (0, 1):
+            changed = payload("修改历史配置", version=1)
+            changed.enabled = enabled
+            result = await client.post(path, json=changed.model_dump(mode="json"))
+            assert result.status_code == 200
+            assert result.json()["data"]["version"] == 1
+            assert result.json()["data"]["latest_version"] == 2
+            main = (await client.get(path)).json()["data"][0]
+            assert main["version"] == 2
+            assert main["enabled"] == enabled
+            assert (await resolve(config_db, "version_test"))[0]["enabled"] == enabled
+            assert (await resolve(config_db, "version_test", {identity: 2}))[0]["enabled"] == enabled
+            assert (await get_config(config_db, identity, 2))["enabled"] == enabled
+            assert (await client.get(f"{target}/versions/2")).json()["data"]["config"]["enabled"] == 1

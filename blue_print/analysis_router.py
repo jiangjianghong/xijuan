@@ -20,6 +20,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from model.database import get_db, get_session_factory
 from model.schemas import (
+    ConfigDefaultVersionRequest,
+    ConfigVersionNameRequest,
     AnalysisRunModeEnum,
     AnalysisRunRequest,
     AnalysisRunResponse,
@@ -32,11 +34,16 @@ from model.schemas import (
 )
 from model.tables import AnalysisRule, AnalysisRuleVersion, File
 from service.config_version_service import (
+    ConfigVersionConflictError,
+    ConfigVersionNotFoundError,
     apply_config_to_row,
     config_from_request,
     config_from_row,
+    delete_config_version,
     get_rule_config,
+    rename_config_version,
     resolve_rule_configs_by_types,
+    set_config_default_version,
 )
 from service.analysis_service import test_rule_analysis_stream
 from service.analysis_run_service import run_analysis_batch
@@ -61,13 +68,19 @@ async def list_rules(type_id: str = "", db: AsyncSession = Depends(get_db)):
     rules = result.scalars().all()
     rule_ids = [rule.rule_id for rule in rules]
     version_rows = (await db.execute(
-        select(AnalysisRuleVersion.rule_id, AnalysisRuleVersion.version)
+        select(
+            AnalysisRuleVersion.rule_id,
+            AnalysisRuleVersion.version,
+            AnalysisRuleVersion.name,
+        )
         .where(AnalysisRuleVersion.rule_id.in_(rule_ids))
         .order_by(AnalysisRuleVersion.version)
     )).all() if rule_ids else []
     versions_by_rule: Dict[str, list[int]] = {}
-    for rule_id, version in version_rows:
+    names_by_rule: Dict[str, Dict[str, str | None]] = {}
+    for rule_id, version, name in version_rows:
         versions_by_rule.setdefault(rule_id, []).append(version)
+        names_by_rule.setdefault(rule_id, {})[str(version)] = name
 
     return ResponseWrapper(
         data=[
@@ -87,6 +100,8 @@ async def list_rules(type_id: str = "", db: AsyncSession = Depends(get_db)):
                 created_at=r.created_at,
                 updated_at=r.updated_at,
                 version=max(1, int(r.latest_version or 1)),
+                default_version=r.default_version,
+                version_names=names_by_rule.get(r.rule_id, {}),
                 available_versions=versions_by_rule.get(
                     r.rule_id, [max(1, int(r.latest_version or 1))]
                 ),
@@ -127,7 +142,8 @@ async def upsert_rule(
         apply_config_to_row(existing, config, AnalysisRuleCreate)
         db.add(existing)
         db.add(AnalysisRuleVersion(
-            rule_id=rule.rule_id, version=version, type_id=target_type_id, config=config
+            rule_id=rule.rule_id, version=version, name=rule.version_name,
+            type_id=target_type_id, config=config
         ))
     else:
         latest = max(1, int(existing.latest_version or 1))
@@ -151,19 +167,25 @@ async def upsert_rule(
                 db.add(AnalysisRuleVersion(
                     rule_id=rule.rule_id,
                     version=latest,
+                    name=None,
                     type_id=target_type_id,
                     config=config_from_row(existing, AnalysisRuleCreate, latest),
                 ))
         if version_row is None:
             db.add(AnalysisRuleVersion(
-                rule_id=rule.rule_id, version=version, type_id=target_type_id, config=config
+                rule_id=rule.rule_id, version=version, name=rule.version_name,
+                type_id=target_type_id, config=config
             ))
         else:
             version_row.type_id = target_type_id
             version_row.config = config
+            if "version_name" in rule.model_fields_set:
+                version_row.name = rule.version_name
         if version == latest or rule.version is None:
             apply_config_to_row(existing, config, AnalysisRuleCreate)
             existing.latest_version = version
+        # 启用状态是全局开关，保存历史版本时也同步更新主配置。
+        existing.enabled = rule.enabled
         existing.updated_at = datetime.now()
 
     try:
@@ -192,12 +214,14 @@ async def list_rule_versions(rule_id: str, db: AsyncSession = Depends(get_db)):
         .order_by(AnalysisRuleVersion.version.desc())
     )).scalars().all()
     versions = [
-        {"version": row.version, "config": row.config, "created_at": row.created_at, "updated_at": row.updated_at}
+        {"version": row.version, "name": row.name, "config": row.config,
+         "created_at": row.created_at, "updated_at": row.updated_at}
         for row in rows
     ]
     if not versions:
         current = max(1, int(parent.latest_version or 1))
-        versions = [{"version": current, "config": config_from_row(parent, AnalysisRuleCreate, current),
+        versions = [{"version": current, "name": None,
+                     "config": config_from_row(parent, AnalysisRuleCreate, current),
                      "created_at": parent.created_at, "updated_at": parent.updated_at}]
     return ResponseWrapper(data={
         "rule_id": rule_id,
@@ -215,15 +239,87 @@ async def get_rule_version(rule_id: str, version: int, db: AsyncSession = Depend
         )
     )).scalar_one_or_none()
     if row is not None:
-        return ResponseWrapper(data={"rule_id": rule_id, "version": version, "config": row.config})
+        return ResponseWrapper(data={
+            "rule_id": rule_id,
+            "version": version,
+            "name": row.name,
+            "config": row.config,
+        })
     parent = (await db.execute(select(AnalysisRule).where(AnalysisRule.rule_id == rule_id))).scalar_one_or_none()
     if parent is None or version != max(1, int(parent.latest_version or 1)):
         raise HTTPException(404, f"规则 {rule_id} 的版本 V{version} 不存在")
     return ResponseWrapper(data={
         "rule_id": rule_id,
         "version": version,
+        "name": None,
         "config": config_from_row(parent, AnalysisRuleCreate, version),
     })
+
+
+@router.put("/rules/{rule_id}/default-version", response_model=ResponseWrapper)
+async def set_rule_default_version(
+    rule_id: str,
+    payload: ConfigDefaultVersionRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        version = await set_config_default_version(
+            db,
+            identity=rule_id,
+            version=payload.version,
+            parent_model=AnalysisRule,
+            version_model=AnalysisRuleVersion,
+            identity_attr="rule_id",
+            label="规则",
+        )
+    except ConfigVersionNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return ResponseWrapper(data={"rule_id": rule_id, "default_version": version})
+
+
+@router.patch("/rules/{rule_id}/versions/{version}/name", response_model=ResponseWrapper)
+async def rename_rule_version(
+    rule_id: str,
+    version: int,
+    payload: ConfigVersionNameRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        name = await rename_config_version(
+            db,
+            identity=rule_id,
+            version=version,
+            name=payload.name,
+            parent_model=AnalysisRule,
+            version_model=AnalysisRuleVersion,
+            schema=AnalysisRuleCreate,
+            identity_attr="rule_id",
+            label="规则",
+        )
+    except ConfigVersionNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return ResponseWrapper(data={"rule_id": rule_id, "version": version, "name": name})
+
+
+@router.delete("/rules/{rule_id}/versions/{version}", response_model=ResponseWrapper)
+async def delete_rule_version(
+    rule_id: str, version: int, db: AsyncSession = Depends(get_db)
+):
+    try:
+        await delete_config_version(
+            db,
+            identity=rule_id,
+            version=version,
+            parent_model=AnalysisRule,
+            version_model=AnalysisRuleVersion,
+            identity_attr="rule_id",
+            label="规则",
+        )
+    except ConfigVersionConflictError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except ConfigVersionNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return ResponseWrapper(message=f"规则 {rule_id} 版本 V{version} 已删除")
 
 
 @router.delete("/rules/{rule_id}", response_model=ResponseWrapper)

@@ -180,7 +180,7 @@ const StreamDemo = {
         // 与文件页一致：该类型定义了入参就先弹窗收集，否则后端会 400
         const _selection = (typeof TypeParams !== 'undefined')
             ? await TypeParams.promptForUpload()
-            : { params: {}, field_versions: {}, rule_versions: {} };
+            : { params: {} };
         if (_selection === null) return;   // 用户取消
 
         this.isProcessing = true;
@@ -216,12 +216,6 @@ const StreamDemo = {
         formData.append('file', this.selectedFile);
         if (_selection.params && Object.keys(_selection.params).length > 0) {
             formData.append('params', JSON.stringify(_selection.params));
-        }
-        if (Object.keys(_selection.field_versions || {}).length > 0) {
-            formData.append('field_versions', JSON.stringify(_selection.field_versions));
-        }
-        if (Object.keys(_selection.rule_versions || {}).length > 0) {
-            formData.append('rule_versions', JSON.stringify(_selection.rule_versions));
         }
 
         const tid = encodeURIComponent(_currentType);

@@ -23,7 +23,7 @@ const context = {
   Toast: { success() {}, error() {} },
   API: {
     getAnalysisRuleVersion: async (ruleId, version) => ({
-      config: { rule_id: ruleId, version, rule_name: `历史规则 V${version}` },
+      config: { rule_id: ruleId, version, rule_name: `历史规则 V${version}`, enabled: 1 },
     }),
     saveAnalysisRule: async data => {
       saved.push({ ...data });
@@ -40,7 +40,7 @@ vm.runInContext(
 (async () => {
   const ruleConfig = context.RuleConfig;
   ruleConfig.state.editingLatestRule = {
-    rule_id: 'amount_check', version: 3, available_versions: [1, 2, 3],
+    rule_id: 'amount_check', version: 3, available_versions: [1, 2, 3], enabled: 0,
   };
   let loaded;
   ruleConfig.openRuleForm = async (config, options) => { loaded = { config, options }; };
@@ -77,6 +77,8 @@ vm.runInContext(
             "rule_id": "amount_check",
             "version": 1,
             "rule_name": "历史规则 V1",
+            "enabled": 0,
+            "version_name": "",
         },
         "options": {"preserveLatest": True, "targetVersion": "1"},
     }
@@ -86,7 +88,7 @@ vm.runInContext(
     ]
 
 
-def test_file_reruns_prompt_for_and_pass_selected_config_versions():
+def test_file_reruns_do_not_prompt_or_pass_config_versions():
     script = r"""
 const fs = require('node:fs');
 const vm = require('node:vm');
@@ -98,13 +100,7 @@ const context = {
   Utils: { getStageProgress: stage => stage },
   Toast: { info() {}, error() {} },
   TypeParams: {
-    promptForVersions: async (typeId, options) => {
-      calls.push({ typeId, options });
-      return {
-        field_versions: options.includeFields ? { revenue: 1 } : {},
-        rule_versions: { valid: 2 },
-      };
-    },
+    promptForVersions: async () => { throw new Error('重试不应弹出版本选择'); },
   },
   API: {
     getFileDetail: async () => ({ type_id: 'contract' }),
@@ -144,14 +140,6 @@ vm.runInContext(
     calls = json.loads(result.stdout)
 
     assert calls == [
-        {"typeId": "contract", "options": {"includeFields": True}},
-        {"retry": [
-            "file1", "extracting",
-            {"field_versions": {"revenue": 1}, "rule_versions": {"valid": 2}},
-        ]},
-        {"typeId": "contract", "options": {"includeFields": False}},
-        {"retry": [
-            "file1", "analyzing",
-            {"field_versions": {}, "rule_versions": {"valid": 2}},
-        ]},
+        {"retry": ["file1", "extracting"]},
+        {"retry": ["file1", "analyzing"]},
     ]
