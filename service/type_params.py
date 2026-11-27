@@ -150,8 +150,8 @@ def render_field_params(
     字段不引用任何参数时原样返回本体、provenance 为空 dict——绝大多数字段都
     不引用参数，省掉无谓的深拷贝。
 
-    绝不改动传入对象：那是会话内的 ORM 实例，就地改会让 commit 把渲染结果写回
-    extraction_field 表。
+    绝不改动传入对象：会话内 ORM 实例就地改会让 commit 把渲染结果写回
+    extraction_field 表，版本快照也必须保留原始配置及版本信息。
     """
     if not collect_field_param_refs(field):
         return field, {}

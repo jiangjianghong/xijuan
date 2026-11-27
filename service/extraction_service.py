@@ -658,22 +658,30 @@ def _resolve_str_list(items: List[Any], resolve) -> List[Any]:
     return out
 
 
-def _clone_field_transient(field: "ExtractionField", **overrides: Any) -> "ExtractionField":
-    """基于已加载字段构造一个游离（未入会话）副本，仅覆盖指定属性。
+def _clone_field_transient(
+    field: ExtractionField | SimpleNamespace, **overrides: Any
+) -> ExtractionField | SimpleNamespace:
+    """复制 ORM 字段或版本快照，仅覆盖指定属性。
 
     避免直接改动会话内对象（否则 commit 时会把解析后的配置误写回 extraction_field）。
+    快照保留原载体及 version 等元数据，不交给 SQLAlchemy 检查或 ORM 构造器。
     """
+    if isinstance(field, SimpleNamespace):
+        data = copy.deepcopy(vars(field))
+        data.update(overrides)
+        return SimpleNamespace(**data)
+
     data = {c.key: getattr(field, c.key) for c in sa_inspect(field).mapper.column_attrs}
     data.update(overrides)
     return ExtractionField(**data)
 
 
 def resolve_advanced_field(
-    field: "ExtractionField",
+    field: ExtractionField | SimpleNamespace,
     field_values: Dict[str, str],
     field_source_pages: Dict[str, Optional[List[int]]],
     pages_from: Optional[Dict[str, str]] = None,
-) -> Tuple["ExtractionField", Dict[str, Any]]:
+) -> Tuple[ExtractionField | SimpleNamespace, Dict[str, Any]]:
     """把进阶字段解析为「等价普通字段」：占位符→值、page_source_field→page_range。
 
     Args:
@@ -852,8 +860,8 @@ async def load_basic_field_results(
 
 
 async def resolve_advanced_field_from_db(
-    file_id: str, field: ExtractionField, session: AsyncSession
-) -> Tuple[ExtractionField, Dict[str, Any]]:
+    file_id: str, field: ExtractionField | SimpleNamespace, session: AsyncSession
+) -> Tuple[ExtractionField | SimpleNamespace, Dict[str, Any]]:
     """调试场景下解析进阶字段：用该文件已落库的普通字段结果填充引用。
 
     正式抽取走 `run_extraction` 的内存映射，不用这个（那里普通字段刚跑完，结果更新）。

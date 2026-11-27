@@ -372,6 +372,7 @@ async def test_run_extraction_stream_key_mapping(monkeypatch):
     async def fake_iter(*args, **kwargs):
         yield {
             "field_id": "f1", "field_name": "字段1", "value": "V", "reason": "R",
+            "version": 3,
             "pages": [1], "source_pages": [1], "source_refs": {"l": []},
             "success": True, "index": 1, "total": 1,
         }
@@ -383,6 +384,7 @@ async def test_run_extraction_stream_key_mapping(monkeypatch):
     items = [item async for item in es.run_extraction_stream("file1", session)]
 
     assert items[0]["extracted_value"] == "V"
+    assert items[0]["version"] == 3
     assert items[0]["current"] == 1
     assert "value" not in items[0]
     assert "index" not in items[0]
