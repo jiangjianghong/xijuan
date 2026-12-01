@@ -107,3 +107,81 @@ async def test_duplicate_legacy_ids_stop_migration_without_ddl():
         )
 
     assert not any("CREATE UNIQUE INDEX" in statement for statement in conn.statements)
+
+
+@pytest.mark.anyio
+async def test_startup_continues_when_milvus_is_unavailable(monkeypatch):
+    from service import analysis_task_store, init_service, invocation_log_service, retention_service
+
+    class FakeSessionContext:
+        async def __aenter__(self):
+            return object()
+
+        async def __aexit__(self, *args):
+            return None
+
+    class FailedMilvusClient:
+        def connect(self):
+            raise RuntimeError("Milvus unavailable")
+
+        def ensure_collection(self):
+            raise AssertionError("must not check the collection after a failed connection")
+
+    async def noop(*args, **kwargs):
+        return None
+
+    cleanup_args = {}
+
+    async def capture_cleanup(session, *, milvus_client):
+        cleanup_args["milvus_client"] = milvus_client
+
+    monkeypatch.setattr(init_service, "init_database", noop)
+    monkeypatch.setattr(init_service, "MilvusClient", FailedMilvusClient)
+    monkeypatch.setattr(init_service, "get_session_factory", lambda: FakeSessionContext)
+    monkeypatch.setattr(init_service, "recover_abnormal_status", noop)
+    monkeypatch.setattr(init_service, "cleanup_garbage_data", capture_cleanup)
+    monkeypatch.setattr(init_service, "cleanup_orphan_pdfs", noop)
+    monkeypatch.setattr(analysis_task_store, "recover_interrupted_tasks", noop)
+    monkeypatch.setattr(invocation_log_service, "recover_interrupted_logs", noop)
+    monkeypatch.setattr(retention_service, "enforce_pdf_retention", noop)
+
+    await init_service.run_init()
+
+    assert cleanup_args["milvus_client"] is None
+
+
+@pytest.mark.anyio
+async def test_garbage_cleanup_keeps_sql_cleanup_when_milvus_is_unavailable():
+    from service.init_service import cleanup_garbage_data
+
+    class FakeResult:
+        def __init__(self, rows=()):
+            self.rows = list(rows)
+
+        def fetchall(self):
+            return self.rows
+
+    class FakeSession:
+        def __init__(self):
+            self.statements = []
+            self.select_count = 0
+            self.committed = False
+
+        async def execute(self, statement):
+            sql = str(statement)
+            self.statements.append(sql)
+            if sql.lstrip().upper().startswith("SELECT"):
+                self.select_count += 1
+                rows = [("failed-file",)] if self.select_count == 1 else []
+                return FakeResult(rows)
+            return FakeResult()
+
+        async def commit(self):
+            self.committed = True
+
+    session = FakeSession()
+
+    await cleanup_garbage_data(session, milvus_client=None)
+
+    assert sum(sql.lstrip().upper().startswith("DELETE") for sql in session.statements) == 3
+    assert session.committed

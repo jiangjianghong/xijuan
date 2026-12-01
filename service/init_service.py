@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Optional
+
 from loguru import logger
 from sqlalchemy import select, update, delete, text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
@@ -379,7 +381,10 @@ async def recover_abnormal_status(session: AsyncSession) -> None:
     logger.info("异常状态恢复完成")
 
 
-async def cleanup_garbage_data(session: AsyncSession) -> None:
+async def cleanup_garbage_data(
+    session: AsyncSession,
+    milvus_client: Optional[MilvusClient] = None,
+) -> None:
     """根据失败状态执行对应的垃圾数据清理。
 
     - parsing_failed → 清理 file_content, file_table, file_chunk, Milvus
@@ -389,8 +394,13 @@ async def cleanup_garbage_data(session: AsyncSession) -> None:
     - extracting_failed → 清理 extraction_result 中 file_id 对应记录
     - analyzing_failed → 清理 analysis_result 中 file_id 对应记录
     """
-    milvus_client = MilvusClient()
-    milvus_client.connect()
+    def delete_milvus_file(file_id: str) -> None:
+        if milvus_client is None:
+            return
+        try:
+            milvus_client.delete_by_file_id(file_id)
+        except Exception as e:
+            logger.warning("Milvus 删除 file_id={} 失败: {}", file_id, e)
 
     # parsing_failed: 清理 file_content, file_table, file_chunk, Milvus
     stmt = select(File.file_id).where(File.progress == "parsing_failed")
@@ -400,10 +410,7 @@ async def cleanup_garbage_data(session: AsyncSession) -> None:
         await session.execute(delete(FileContent).where(FileContent.file_id == file_id))
         await session.execute(delete(FileTable).where(FileTable.file_id == file_id))
         await session.execute(delete(FileChunk).where(FileChunk.file_id == file_id))
-        try:
-            milvus_client.delete_by_file_id(file_id)
-        except Exception as e:
-            logger.warning("Milvus 删除 file_id={} 失败: {}", file_id, e)
+        delete_milvus_file(file_id)
     if parsing_failed_ids:
         logger.info("清理 parsing_failed 数据: {} 个文件", len(parsing_failed_ids))
 
@@ -416,10 +423,7 @@ async def cleanup_garbage_data(session: AsyncSession) -> None:
         await session.execute(delete(FileChunk).where(FileChunk.file_id == file_id))
         await session.execute(delete(ExtractionResult).where(ExtractionResult.file_id == file_id))
         await session.execute(delete(AnalysisResult).where(AnalysisResult.file_id == file_id))
-        try:
-            milvus_client.delete_by_file_id(file_id)
-        except Exception as e:
-            logger.warning("Milvus 删除 file_id={} 失败: {}", file_id, e)
+        delete_milvus_file(file_id)
     if tableing_failed_ids:
         logger.info("清理 tableing_failed 数据: {} 个文件", len(tableing_failed_ids))
 
@@ -429,10 +433,7 @@ async def cleanup_garbage_data(session: AsyncSession) -> None:
     chunking_failed_ids = [row[0] for row in result.fetchall()]
     for file_id in chunking_failed_ids:
         await session.execute(delete(FileChunk).where(FileChunk.file_id == file_id))
-        try:
-            milvus_client.delete_by_file_id(file_id)
-        except Exception as e:
-            logger.warning("Milvus 删除 file_id={} 失败: {}", file_id, e)
+        delete_milvus_file(file_id)
     if chunking_failed_ids:
         logger.info("清理 chunking_failed 数据: {} 个文件", len(chunking_failed_ids))
 
@@ -441,10 +442,7 @@ async def cleanup_garbage_data(session: AsyncSession) -> None:
     result = await session.execute(stmt)
     embedding_failed_ids = [row[0] for row in result.fetchall()]
     for file_id in embedding_failed_ids:
-        try:
-            milvus_client.delete_by_file_id(file_id)
-        except Exception as e:
-            logger.warning("Milvus 删除 file_id={} 失败: {}", file_id, e)
+        delete_milvus_file(file_id)
     if embedding_failed_ids:
         logger.info("清理 embedding_failed 数据: {} 个文件", len(embedding_failed_ids))
 
@@ -500,13 +498,19 @@ async def run_init() -> None:
     await init_database()
 
     # 确保 Milvus Collection 存在
+    milvus_client: Optional[MilvusClient] = None
     try:
-        milvus_client = MilvusClient()
-        milvus_client.connect()
-        milvus_client.ensure_collection()
+        client = MilvusClient()
+        client.connect()
+        client.ensure_collection()
+        milvus_client = client
         logger.info("Milvus collection 检查完成")
     except Exception as e:
-        logger.error("Milvus 初始化失败: {}", e)
+        logger.warning(
+            "Milvus 初始化失败，服务将继续启动；向量化和语义检索暂不可用，"
+            "启动时 Milvus 向量清理将跳过: {}",
+            e,
+        )
 
     # 执行状态恢复和垃圾清理
     session_factory = get_session_factory()
@@ -516,7 +520,7 @@ async def run_init() -> None:
         await recover_interrupted_tasks(session)
         from service.invocation_log_service import recover_interrupted_logs
         await recover_interrupted_logs(session)
-        await cleanup_garbage_data(session)
+        await cleanup_garbage_data(session, milvus_client=milvus_client)
         await cleanup_orphan_pdfs(session)
         from service.retention_service import enforce_pdf_retention
         await enforce_pdf_retention(session)
