@@ -6,6 +6,7 @@ from datetime import datetime
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     DateTime,
     Enum,
     ForeignKey,
@@ -36,6 +37,25 @@ class AnalysisTask(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class AgentConversation(Base):
+    """文档研究智能体的持久化会话。"""
+
+    __tablename__ = "agent_conversation"
+
+    conversation_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    title_edited: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    title_generation_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    question_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    questions: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    messages: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    file_ids: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, default=func.now(), onupdate=func.now(), index=True
     )
 
 

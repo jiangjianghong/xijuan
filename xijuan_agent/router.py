@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse, StreamingResponse
-from pydantic import BaseModel, Field, model_validator
+from loguru import logger
+from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import func, or_, select
 
 from model.database import get_session_factory
 from model.tables import File as FileModel
 from utils.config import get_config
 from xijuan_agent.agent import stream_agent
+from service import agent_conversation_service as conversation_service
 
 
 router = APIRouter(prefix="/agent", tags=["智能体工作台"])
@@ -26,6 +30,7 @@ class AgentRunRequest(BaseModel):
     file_id: str | None = Field(default=None, max_length=64)
     question: str = Field(min_length=1, max_length=12000)
     history: list[dict[str, Any]] = Field(default_factory=list, max_length=240)
+    conversation_id: str | None = Field(default=None, min_length=1, max_length=36)
 
     @model_validator(mode="after")
     def normalize_references(self) -> "AgentRunRequest":
@@ -41,6 +46,38 @@ class AgentRunRequest(BaseModel):
         if not self.question:
             raise ValueError("question 不能为空")
         return self
+
+
+class AgentConversationMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    text: str = Field(max_length=200000)
+    outcome: str | None = Field(default=None, max_length=100)
+
+
+class AgentConversationUpdateRequest(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    messages: list[AgentConversationMessage] | None = Field(default=None, max_length=500)
+    file_ids: list[str] | None = Field(default=None, max_length=20)
+
+    @field_validator("title")
+    @classmethod
+    def validate_title(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("title 不能为空")
+        return value.strip() if value is not None else value
+
+
+def _parse_sse_event(chunk: str) -> dict[str, Any] | None:
+    data = "\n".join(
+        line[5:].strip() for line in chunk.splitlines() if line.startswith("data:")
+    )
+    if not data:
+        return None
+    try:
+        value = json.loads(data)
+    except json.JSONDecodeError:
+        return None
+    return value if isinstance(value, dict) else None
 
 
 @router.get("", include_in_schema=False)
@@ -88,6 +125,69 @@ async def list_agent_files(
     }
 
 
+@router.get("/conversations")
+async def list_agent_conversations(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=30, ge=1, le=100),
+):
+    """按最近更新时间分页读取智能体会话。"""
+    return await conversation_service.list_conversations(page, page_size)
+
+
+@router.get("/conversations/{conversation_id}")
+async def get_agent_conversation(conversation_id: str):
+    """读取会话标题、时间、问答记录及引用文件。"""
+    detail = await conversation_service.get_conversation(conversation_id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail="对话不存在")
+
+    file_ids = detail["file_ids"]
+    async with get_session_factory()() as session:
+        rows = (
+            await session.execute(
+                select(FileModel.file_id, FileModel.file_name, FileModel.progress)
+                .where(FileModel.file_id.in_(file_ids))
+            )
+        ).all() if file_ids else []
+    files_by_id = {row.file_id: row for row in rows}
+    detail["files"] = [
+        {
+            "file_id": file_id,
+            "file_name": files_by_id[file_id].file_name or file_id
+            if file_id in files_by_id else file_id,
+            "available": file_id in files_by_id and files_by_id[file_id].progress == "complete",
+        }
+        for file_id in file_ids
+    ]
+    return detail
+
+
+@router.patch("/conversations/{conversation_id}")
+async def update_agent_conversation(
+    conversation_id: str,
+    payload: AgentConversationUpdateRequest,
+):
+    """更新手动标题、问答记录或引用文件。"""
+    if "title" in payload.model_fields_set and payload.title is None:
+        raise HTTPException(status_code=422, detail="title 不能为空")
+    if "messages" in payload.model_fields_set and payload.messages is None:
+        raise HTTPException(status_code=422, detail="messages 不能为 null")
+    if "file_ids" in payload.model_fields_set and payload.file_ids is None:
+        raise HTTPException(status_code=422, detail="file_ids 不能为 null")
+    result = await conversation_service.update_conversation(
+        conversation_id,
+        title=payload.title,
+        title_was_provided="title" in payload.model_fields_set,
+        messages=[message.model_dump(exclude_none=True) for message in payload.messages or []],
+        messages_were_provided="messages" in payload.model_fields_set,
+        file_ids=payload.file_ids,
+        file_ids_were_provided="file_ids" in payload.model_fields_set,
+    )
+    if result is None:
+        raise HTTPException(status_code=404, detail="对话不存在")
+    return result
+
+
 @router.post(
     "/stream",
     response_class=StreamingResponse,
@@ -113,8 +213,69 @@ async def run_agent_stream(payload: AgentRunRequest):
         if incomplete:
             raise HTTPException(status_code=409, detail=f"文件尚未处理完成：{', '.join(incomplete)}")
 
+    try:
+        conversation = await conversation_service.begin_turn(
+            payload.conversation_id, question, file_ids
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail="对话不存在") from exc
+
+    async def event_stream():
+        title_task = None
+        if conversation["generate_title"]:
+            title_task = asyncio.create_task(
+                conversation_service.generate_title(
+                    conversation["conversation_id"],
+                    conversation["question_count"],
+                    conversation["title_questions"],
+                )
+            )
+        answer_parts: list[str] = []
+        terminal_event = None
+        answer_outcome: str | None = "研究中断"
+        assistant_saved = False
+
+        async def persist_answer() -> None:
+            nonlocal assistant_saved
+            try:
+                assistant_saved = await conversation_service.append_assistant_message(
+                    conversation["conversation_id"],
+                    "".join(answer_parts),
+                    outcome=answer_outcome,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "智能体回答持久化失败 conversation_id={} error={}",
+                    conversation["conversation_id"],
+                    exc,
+                )
+
+        yield f"data: {json.dumps({'type': 'conversation', 'conversation_id': conversation['conversation_id'], 'title': conversation['title'], 'title_generation_due': conversation['generate_title']}, ensure_ascii=False)}\n\n"
+
+        try:
+            async for chunk in stream_agent(file_ids, question, payload.history):
+                event = _parse_sse_event(chunk)
+                if event and event.get("type") == "token":
+                    answer_parts.append(str(event.get("text") or ""))
+                if event and event.get("type") in {"done", "error"}:
+                    terminal_event = chunk
+                    answer_outcome = "研究中断" if event["type"] == "error" else None
+                else:
+                    yield chunk
+
+            if title_task is not None and title_task.done():
+                title = title_task.result()
+                if title:
+                    yield f"data: {json.dumps({'type': 'conversation_title', 'conversation_id': conversation['conversation_id'], 'title': title}, ensure_ascii=False)}\n\n"
+            await persist_answer()
+            if terminal_event:
+                yield terminal_event
+        finally:
+            if not assistant_saved:
+                await persist_answer()
+
     return StreamingResponse(
-        stream_agent(file_ids, question, payload.history),
+        event_stream(),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
     )

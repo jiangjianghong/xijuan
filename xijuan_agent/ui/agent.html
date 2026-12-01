@@ -19,6 +19,11 @@
         </div>
         <button id="new-chat" class="new-chat" type="button"><i data-lucide="plus"></i>开启新研究</button>
         <div class="rail-content">
+            <section class="conversation-history" aria-labelledby="conversation-history-heading">
+                <div class="section-heading"><h2 id="conversation-history-heading">最近对话</h2><span id="conversation-total" class="reference-count"></span></div>
+                <div id="conversation-list" class="conversation-list" aria-live="polite" aria-busy="false"></div>
+                <button id="load-more-conversations" class="load-more-conversations hidden" type="button">加载更多</button>
+            </section>
             <section aria-labelledby="reference-heading">
                 <div class="section-heading"><h2 id="reference-heading">本次研究资料</h2><span id="reference-count" class="reference-count">0 / 20</span></div>
                 <div id="reference-summary" class="ref-summary"></div>
@@ -35,13 +40,20 @@
                 <div id="workspace-note" class="workspace-note">智能体按需检索章节、表格与原始页图，保留证据，连接上下文。</div>
             </section>
         </div>
-        <div class="rail-footer"><a href="/ui/" class="return-link"><i data-lucide="arrow-left"></i>返回文档工作台</a><p class="session-note">当前研究仅在此页面保留</p></div>
+        <div class="rail-footer"><a href="/ui/" class="return-link"><i data-lucide="arrow-left"></i>返回文档工作台</a><p class="session-note">对话记录自动保存</p></div>
     </aside>
     <button class="rail-backdrop" id="rail-backdrop" type="button" aria-label="关闭资料面板" tabindex="-1"></button>
     <main class="conversation" id="conversation" aria-label="文档研究对话">
         <header class="conversation-bar">
             <button id="toggle-rail" class="icon-button mobile-menu" type="button" aria-label="打开资料面板" aria-controls="reference-panel" aria-expanded="false"><i data-lucide="panel-left"></i></button>
-            <div class="conversation-heading"><h1>文档研究</h1><span id="conversation-status" class="conversation-status" role="status" data-state="idle">准备就绪</span></div>
+            <div class="conversation-heading">
+                <h1 id="conversation-title">文档研究</h1>
+                <button id="edit-title" class="icon-button title-edit" type="button" aria-label="编辑对话标题" title="编辑对话标题" disabled><i data-lucide="pencil"></i></button>
+                <input id="title-input" class="title-input hidden" type="text" maxlength="200" aria-label="对话标题">
+                <button id="save-title" class="icon-button title-edit hidden" type="button" aria-label="保存标题" title="保存标题"><i data-lucide="check"></i></button>
+                <button id="cancel-title" class="icon-button title-edit hidden" type="button" aria-label="取消编辑标题" title="取消编辑"><i data-lucide="x"></i></button>
+                <span id="conversation-status" class="conversation-status" role="status" data-state="idle">准备就绪</span>
+            </div>
             <div class="conversation-actions"><button id="export-chat" class="quiet-button" type="button" title="导出当前研究为 Markdown" aria-label="导出研究" disabled><i data-lucide="download"></i><span>导出研究</span></button></div>
         </header>
         <div class="scroll-region">

@@ -8,10 +8,13 @@
         ["list_tables", "表格目录", "table-2"], ["read_table", "表格精读", "table-properties"],
         ["web_search", "联网搜索", "globe-2"], ["pdf_reader", "PDF 视觉阅读", "scan-eye"],
     ];
-    const ids = ["tool-catalog", "reference-summary", "reference-count", "source-caption", "workspace-note", "context-usage", "context-meter", "context-fill", "conversation", "conversation-status", "chat-scroll", "chat-inner", "welcome", "composer", "composer-files", "composer-guidance", "question", "attach-files", "send-button", "stop-button", "new-chat", "file-picker", "close-picker", "cancel-picker", "add-picker", "file-search", "file-list", "picker-count", "picker-total", "rail-add-files", "welcome-add-files", "toggle-rail", "close-rail", "rail-backdrop", "reference-panel", "jump-latest", "export-chat", "new-chat-dialog", "cancel-new-chat", "confirm-new-chat", "toast"];
+    const ids = ["tool-catalog", "reference-summary", "reference-count", "source-caption", "workspace-note", "context-usage", "context-meter", "context-fill", "conversation", "conversation-status", "conversation-title", "edit-title", "title-input", "save-title", "cancel-title", "conversation-list", "conversation-total", "load-more-conversations", "chat-scroll", "chat-inner", "welcome", "composer", "composer-files", "composer-guidance", "question", "attach-files", "send-button", "stop-button", "new-chat", "file-picker", "close-picker", "cancel-picker", "add-picker", "file-search", "file-list", "picker-count", "picker-total", "rail-add-files", "welcome-add-files", "toggle-rail", "close-rail", "rail-backdrop", "reference-panel", "jump-latest", "export-chat", "new-chat-dialog", "cancel-new-chat", "confirm-new-chat", "toast"];
     const els = Object.fromEntries(ids.map(id => [id, document.getElementById(id)]));
     const state = {
-        history: [], conversationFiles: [], transcript: [],
+        history: [], conversationFiles: [], transcript: [], conversationId: null, conversationTitle: "文档研究",
+        conversations: [], conversationPage: 0, conversationTotal: 0, conversationVersion: 0,
+        conversationController: null, conversationLoadVersion: 0, conversationLoading: false,
+        conversationDetailLoading: false, titleEditing: false,
         pickerFiles: new Map(), pickerSelection: new Set(), pickerPage: 1, pickerTotal: 0,
         pickerLoading: false, pickerVersion: 0, pickerController: null,
         controller: null, currentRun: null, searchTimer: null, toastTimer: null,
@@ -36,23 +39,46 @@
         els["conversation-status"].dataset.state = stateName;
         els["workspace-note"].dataset.state = stateName;
     }
+    function setConversationTitle(title) {
+        state.conversationTitle = String(title || "文档研究").trim() || "文档研究";
+        els["conversation-title"].textContent = state.conversationTitle;
+        if (!state.titleEditing) els["title-input"].value = state.conversationTitle;
+        els["edit-title"].disabled = !state.conversationId || !!state.controller;
+    }
+    function setTitleEditor(open) {
+        state.titleEditing = open;
+        els["conversation-title"].classList.toggle("hidden", open);
+        els["edit-title"].classList.toggle("hidden", open);
+        els["title-input"].classList.toggle("hidden", !open);
+        els["save-title"].classList.toggle("hidden", !open);
+        els["cancel-title"].classList.toggle("hidden", !open);
+        if (open) {
+            els["title-input"].value = state.conversationTitle;
+            els["title-input"].focus();
+            els["title-input"].select();
+        }
+    }
     function syncComposer() {
         const running = !!state.controller;
+        const loadingConversation = state.conversationDetailLoading;
         const hasQuestion = !!els.question.value.trim();
-        els["send-button"].disabled = running || !hasQuestion;
+        els["send-button"].disabled = running || loadingConversation || !hasQuestion;
         els["send-button"].classList.toggle("hidden", running);
         els["stop-button"].classList.toggle("hidden", !running);
         for (const id of ["attach-files", "rail-add-files", "welcome-add-files"]) els[id].disabled = running;
         els["export-chat"].disabled = running || !state.transcript.length;
-        els["composer-guidance"].textContent = running ? "正在查阅资料；你可以随时停止研究" : state.conversationFiles.length ? `已引用 ${state.conversationFiles.length} 份文档，可继续追问` : "添加文档后，即可开始有据可循的研究";
+        els["composer-guidance"].textContent = running ? "正在查阅资料；你可以随时停止研究" : loadingConversation ? "正在载入历史对话" : state.conversationFiles.length ? `已引用 ${state.conversationFiles.length} 份文档，可继续追问` : "添加文档后，即可开始有据可循的研究";
         els["send-button"].title = !hasQuestion ? "请输入研究问题" : !state.conversationFiles.length ? "先选择研究文档" : "发送问题（Ctrl / ⌘ + Enter）";
+        els["edit-title"].disabled = running || loadingConversation || !state.conversationId;
+        els["conversation-list"].querySelectorAll(".conversation-item").forEach(button => { button.disabled = running; });
     }
     function resizeQuestion() {
         els.question.style.height = "auto";
         els.question.style.height = `${Math.min(160, Math.max(64, els.question.scrollHeight))}px`;
     }
     function removeFile(id) {
-        if (state.controller || state.hasStarted) return;
+        if (state.controller) return;
+        if (state.hasStarted && state.conversationFiles.find(file => file.file_id === id)?.available !== false) return;
         state.conversationFiles = state.conversationFiles.filter(file => file.file_id !== id);
         renderReferences();
     }
@@ -75,7 +101,7 @@
             const item = document.createElement("div"); item.className = "ref-item"; item.title = file.file_name || file.file_id;
             const copy = document.createElement("div");
             const name = document.createElement("strong"); name.textContent = file.file_name || file.file_id;
-            const detail = document.createElement("span"); detail.textContent = "PDF · 已处理完成";
+            const detail = document.createElement("span"); detail.textContent = file.available === false ? "PDF · 文件不可用" : "PDF · 已处理完成";
             copy.append(name, detail); item.append(icon("file-text"), copy);
             if (!state.hasStarted) item.append(removeButton(file));
             else { const check = icon("check"); check.setAttribute("title", "持续引用"); item.append(check); }
@@ -319,6 +345,16 @@
         // 已放弃的请求不能覆盖新对话的状态，也不能写入新对话的 history。
         if (run.discarded || run.terminal) return;
         switch (event.type) {
+            case "conversation":
+                state.conversationId = event.conversation_id;
+                run.titleGenerationDue = !!event.title_generation_due;
+                setConversationTitle(event.title);
+                renderConversationList(); loadConversations();
+                break;
+            case "conversation_title":
+                if (event.conversation_id === state.conversationId) setConversationTitle(event.title);
+                loadConversations();
+                break;
             case "status": setStatus("正在研究", "running"); setRunPhase(run, event.message || "正在理解问题"); break;
             case "context_ready": appendEvidenceNote(run, `已载入 ${event.files?.length || 0} 份文档的检索上下文`); setRunPhase(run, "正在查阅研究资料"); break;
             case "context_window": {
@@ -379,7 +415,7 @@
     async function submit(event) {
         event.preventDefault();
         const question = els.question.value.trim();
-        if (!question || state.controller) return;
+        if (!question || state.controller || state.conversationDetailLoading) return;
         if (!state.conversationFiles.length) { toast("先选择研究文档，问题会为你保留"); openPicker(); return; }
         const fileIds = state.conversationFiles.map(file => file.file_id);
         state.followOutput = true; state.hasStarted = true; createMessage("user", question);
@@ -393,7 +429,7 @@
         try {
             const response = await fetch("/agent/stream", {
                 method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json", "X-Requested-With": "XMLHttpRequest" },
-                body: JSON.stringify({ file_ids: fileIds, question, history: state.history }), signal: controller.signal,
+                body: JSON.stringify({ file_ids: fileIds, question, history: state.history, ...(state.conversationId ? { conversation_id: state.conversationId } : {}) }), signal: controller.signal,
             });
             if (run.discarded) return;
             if (!response.ok) {
@@ -412,20 +448,29 @@
             clearPendingCompaction(run); finishAnswer(run);
             view.elapsed.textContent = `${Math.max(1, Math.round((Date.now() - run.startedAt) / 1000))} 秒`;
             state.transcript.push({ role: "assistant", text: run.answerText || "", outcome: run.failed ? "研究中断" : run.stopped ? "研究已停止" : "" });
-            if (state.currentRun === run) { state.controller = null; state.currentRun = null; syncComposer(); }
+            try { await persistConversation(); }
+            catch (error) { toast(error.message || "对话暂未保存"); }
+            if (run.titleGenerationDue && state.conversationId) {
+                const conversationId = state.conversationId;
+                window.setTimeout(() => refreshConversationTitle(conversationId), 10000);
+            }
+            if (state.currentRun === run) { state.controller = null; state.currentRun = null; syncComposer(); renderConversationList(); }
         }
     }
     function clearConversation() {
+        state.conversationLoadVersion += 1;
+        state.conversationDetailLoading = false;
         if (state.currentRun) state.currentRun.discarded = true;
         state.controller?.abort(); state.controller = null; state.currentRun = null;
         state.history = []; state.transcript = []; state.conversationFiles = []; state.hasStarted = false; state.followOutput = true;
+        state.conversationId = null; setConversationTitle("文档研究"); setTitleEditor(false);
         els["chat-inner"].replaceChildren(els.welcome); els.welcome.classList.remove("hidden");
         els.question.value = ""; resizeQuestion();
         els["tool-catalog"].querySelectorAll(".used").forEach(row => row.classList.remove("used"));
         els["context-usage"].textContent = "尚未开始"; els["context-fill"].style.transform = "scaleX(0)";
         els["context-meter"].setAttribute("aria-valuenow", "0"); els["context-meter"].removeAttribute("aria-valuetext");
         els["workspace-note"].textContent = "智能体按需检索章节、表格与原始页图，保留证据，连接上下文。";
-        els["jump-latest"].classList.add("hidden"); renderReferences(); setStatus("准备就绪"); toggleRail(false); els.question.focus();
+        els["jump-latest"].classList.add("hidden"); renderReferences(); renderConversationList(); setStatus("准备就绪"); toggleRail(false); els.question.focus();
     }
     function selectedCount() {
         const count = state.pickerSelection.size;
@@ -436,6 +481,164 @@
     function formatDate(value) {
         if (!value) return "";
         const date = new Date(value); return Number.isNaN(date.getTime()) ? "" : date.toLocaleDateString("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit" });
+    }
+    function formatConversationTime(value) {
+        if (!value) return "";
+        const date = new Date(value);
+        return Number.isNaN(date.getTime()) ? "" : date.toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+    }
+    function renderConversationList() {
+        els["conversation-list"].replaceChildren();
+        if (!state.conversations.length) {
+            const empty = document.createElement("div"); empty.className = "conversation-list-empty";
+            empty.textContent = state.conversationTotal ? "正在载入对话…" : "暂无历史对话";
+            els["conversation-list"].append(empty);
+        }
+        for (const conversation of state.conversations) {
+            const button = document.createElement("button"); button.type = "button"; button.className = "conversation-item";
+            button.dataset.conversationId = conversation.conversation_id;
+            button.setAttribute("aria-current", String(conversation.conversation_id === state.conversationId));
+            button.disabled = !!state.controller;
+            const title = document.createElement("span"); title.className = "conversation-item-title";
+            title.textContent = conversation.title || "新研究";
+            const time = document.createElement("time"); time.dateTime = conversation.updated_at || conversation.created_at || "";
+            time.textContent = formatConversationTime(conversation.updated_at || conversation.created_at);
+            button.append(title, time);
+            button.addEventListener("click", () => loadConversation(conversation.conversation_id));
+            els["conversation-list"].append(button);
+        }
+        els["conversation-total"].textContent = state.conversationTotal ? String(state.conversationTotal) : "";
+        const hasMore = state.conversationPage * 30 < state.conversationTotal;
+        els["load-more-conversations"].classList.toggle("hidden", !hasMore);
+        els["load-more-conversations"].disabled = state.conversationLoading;
+        refreshIcons();
+    }
+    async function loadConversations(append = false) {
+        if (state.conversationLoading && append) return;
+        state.conversationController?.abort();
+        state.conversationController = new AbortController();
+        const controller = state.conversationController;
+        const version = ++state.conversationVersion;
+        const page = append ? state.conversationPage + 1 : 1;
+        state.conversationLoading = true;
+        els["conversation-list"].setAttribute("aria-busy", "true");
+        els["load-more-conversations"].disabled = true;
+        try {
+            const response = await fetch(`/agent/conversations?page=${page}&page_size=30`, {
+                credentials: "same-origin", signal: controller.signal,
+            });
+            if (!response.ok) throw new Error(`对话加载失败（${response.status}）`);
+            const body = await response.json();
+            if (version !== state.conversationVersion) return;
+            state.conversationPage = page;
+            state.conversationTotal = Number(body.total) || 0;
+            state.conversations = append ? [...state.conversations, ...(body.items || [])] : (body.items || []);
+            renderConversationList();
+        } catch (error) {
+            if (version !== state.conversationVersion || error.name === "AbortError") return;
+            if (!state.conversations.length) {
+                const empty = document.createElement("div"); empty.className = "conversation-list-empty";
+                empty.textContent = "暂时无法载入对话"; els["conversation-list"].replaceChildren(empty);
+            }
+        } finally {
+            if (version === state.conversationVersion) {
+                state.conversationLoading = false;
+                els["conversation-list"].setAttribute("aria-busy", "false");
+                renderConversationList();
+            }
+        }
+    }
+    async function loadConversation(conversationId) {
+        if (state.controller) return;
+        const version = ++state.conversationLoadVersion;
+        state.conversationDetailLoading = true;
+        syncComposer();
+        try {
+            const response = await fetch(`/agent/conversations/${encodeURIComponent(conversationId)}`, { credentials: "same-origin" });
+            if (!response.ok) throw new Error(response.status === 404 ? "对话不存在或已删除" : `对话载入失败（${response.status}）`);
+            const data = await response.json();
+            if (version !== state.conversationLoadVersion) return;
+
+            state.conversationId = data.conversation_id;
+            state.conversationFiles = Array.isArray(data.files) ? data.files : (data.file_ids || []).map(file_id => ({ file_id, file_name: file_id, available: false }));
+            state.transcript = Array.isArray(data.messages) ? data.messages.map(item => ({
+                role: item.role, text: String(item.text || ""), ...(item.outcome ? { outcome: item.outcome } : {}),
+            })) : [];
+            state.history = state.transcript
+                .filter(item => (item.role === "user" || item.role === "assistant") && item.text.trim())
+                .map(item => ({ role: item.role, content: item.text }));
+            state.hasStarted = state.transcript.some(item => item.role === "user");
+            state.followOutput = true;
+            setConversationTitle(data.title);
+            setTitleEditor(false);
+            els["chat-inner"].replaceChildren(els.welcome);
+            els.welcome.classList.toggle("hidden", state.transcript.length > 0);
+            for (const message of state.transcript) {
+                const { bubble } = createMessage(message.role, message.text);
+                if (message.role === "assistant") {
+                    bubble.classList.add("answer-text", "rendered");
+                    bubble.innerHTML = renderAnswer(message.text);
+                    if (message.outcome) {
+                        const outcome = document.createElement("div"); outcome.className = "saved-outcome";
+                        outcome.textContent = message.outcome; bubble.append(outcome);
+                    }
+                }
+            }
+            els["context-usage"].textContent = "历史问答";
+            els["context-fill"].style.transform = "scaleX(0)";
+            els["context-meter"].setAttribute("aria-valuenow", "0");
+            els["workspace-note"].textContent = "已载入历史问答，可继续围绕引用文档提问。";
+            renderReferences(); setStatus("历史对话已载入");
+            syncComposer(); renderConversationList(); toggleRail(false); scrollToBottom(true);
+        } catch (error) {
+            if (version === state.conversationLoadVersion) toast(error.message || "对话载入失败");
+        } finally {
+            if (version === state.conversationLoadVersion) {
+                state.conversationDetailLoading = false;
+                syncComposer();
+            }
+        }
+    }
+    async function persistConversation() {
+        const conversationId = state.conversationId;
+        if (!conversationId) return;
+        const response = await fetch(`/agent/conversations/${encodeURIComponent(conversationId)}`, {
+            method: "PATCH", credentials: "same-origin",
+            headers: { "Content-Type": "application/json", "X-Requested-With": "XMLHttpRequest" },
+            body: JSON.stringify({ messages: state.transcript, file_ids: state.conversationFiles.map(file => file.file_id) }),
+        });
+        if (!response.ok) throw new Error(`对话保存失败（${response.status}）`);
+        const detail = await response.json();
+        if (state.conversationId === conversationId) setConversationTitle(detail.title);
+        await loadConversations();
+    }
+    async function refreshConversationTitle(conversationId) {
+        try {
+            const response = await fetch(`/agent/conversations/${encodeURIComponent(conversationId)}`, { credentials: "same-origin" });
+            if (!response.ok) return;
+            const detail = await response.json();
+            if (state.conversationId === conversationId) setConversationTitle(detail.title);
+            await loadConversations();
+        } catch {}
+    }
+    async function saveConversationTitle() {
+        const title = els["title-input"].value.trim();
+        if (!title) { toast("标题不能为空"); els["title-input"].focus(); return; }
+        const conversationId = state.conversationId;
+        if (!conversationId) return;
+        els["save-title"].disabled = true;
+        try {
+            const response = await fetch(`/agent/conversations/${encodeURIComponent(conversationId)}`, {
+                method: "PATCH", credentials: "same-origin",
+                headers: { "Content-Type": "application/json", "X-Requested-With": "XMLHttpRequest" },
+                body: JSON.stringify({ title }),
+            });
+            if (!response.ok) throw new Error(`标题保存失败（${response.status}）`);
+            const detail = await response.json();
+            if (state.conversationId === conversationId) setConversationTitle(detail.title);
+            setTitleEditor(false); await loadConversations(); toast("标题已保存");
+        } catch (error) { toast(error.message || "标题保存失败"); }
+        finally { els["save-title"].disabled = false; }
     }
     function renderFileList(items, { append = false } = {}) {
         if (append) els["file-list"].querySelector(".load-more")?.remove(); else els["file-list"].replaceChildren();
@@ -545,6 +748,14 @@
     for (const id of ["attach-files", "rail-add-files", "welcome-add-files"]) els[id].addEventListener("click", openPicker);
     for (const id of ["close-picker", "cancel-picker"]) els[id].addEventListener("click", () => closeDialog(els["file-picker"]));
     els["add-picker"].addEventListener("click", addSelectedFiles);
+    els["load-more-conversations"].addEventListener("click", () => loadConversations(true));
+    els["edit-title"].addEventListener("click", () => { if (state.conversationId && !state.controller) setTitleEditor(true); });
+    els["save-title"].addEventListener("click", saveConversationTitle);
+    els["cancel-title"].addEventListener("click", () => setTitleEditor(false));
+    els["title-input"].addEventListener("keydown", event => {
+        if (event.key === "Enter") { event.preventDefault(); saveConversationTitle(); }
+        if (event.key === "Escape") { event.preventDefault(); setTitleEditor(false); }
+    });
     els["file-search"].addEventListener("input", () => {
         clearTimeout(state.searchTimer); state.pickerController?.abort(); ++state.pickerVersion;
         state.searchTimer = setTimeout(() => loadFiles(), 220);
@@ -588,4 +799,5 @@
     }));
     els["export-chat"].addEventListener("click", exportConversation);
     renderCatalog(); renderReferences(); toggleRail(false); refreshIcons();
+    if (typeof window.fetch === "function") loadConversations();
 })();

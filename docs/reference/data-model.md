@@ -27,6 +27,7 @@
    - [4.2 analysis_result - 分析结果表](#42-analysis_result---分析结果表)
 5. [向量数据库](#5-向量数据库-milvus)
 6. [建表 SQL](#6-建表-sql)
+7. [文档智能体会话](#7-文档智能体会话-agent_conversation)
 
 ---
 
@@ -72,6 +73,7 @@
 | 8 | `extraction_result` | 字段提取结果 | `file_id` + `field_id` |
 | 9 | `analysis_result` | 逻辑分析结果 | `file_id` + `rule_id` |
 | 10 | `type_param` | 文档类型入参定义（`<param>` 占位符的取值来源） | `type_id` + `param_key` |
+| 11 | `agent_conversation` | 文档智能体会话标题、可见问答和引用文件 | `conversation_id` |
 
 > **权威来源**：所有表结构以 `model/tables.py` ORM 定义为准，启动时 `service/init_service.py:run_init` 自动建库建表并对旧库做增量 ALTER 迁移。本文档为同步说明。
 
@@ -1156,9 +1158,43 @@ CREATE TABLE IF NOT EXISTS analysis_result (
   PRIMARY KEY (file_id, rule_id),
   INDEX ix_analysis_result_file_id (file_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 10. agent_conversation 表
+CREATE TABLE IF NOT EXISTS agent_conversation (
+  conversation_id VARCHAR(36) PRIMARY KEY,
+  title VARCHAR(200) NOT NULL,
+  title_edited BOOLEAN NOT NULL DEFAULT FALSE,
+  title_generation_count INT NOT NULL DEFAULT 0,
+  question_count INT NOT NULL DEFAULT 0,
+  questions JSON NOT NULL,
+  messages JSON NOT NULL,
+  file_ids JSON NOT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX ix_agent_conversation_updated_at (updated_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 ```
 
 ---
+
+## 7. 文档智能体会话 `agent_conversation`
+
+独立保存智能体会话标题、可见问答和引用文件，不依赖文件删除级联；`file_ids` 中的文件可能后来被删除。`questions` 仅保存前 5 个用户问题供自动标题生成使用；`question_count` 记录会话总问题数。第 1、3、5 个问题会触发标题总结，标题被手动编辑后不再生成。
+
+| 字段名 | 类型 | 约束 | 默认值 | 说明 |
+|--------|------|------|--------|------|
+| `conversation_id` | VARCHAR(36) | PK, NOT NULL | - | UUID 会话标识 |
+| `title` | VARCHAR(200) | NOT NULL | - | 规则初始标题、AI 标题或用户编辑标题 |
+| `title_edited` | BOOLEAN | NOT NULL | FALSE | 用户是否手动编辑；为 true 时跳过自动标题 |
+| `title_generation_count` | INT | NOT NULL | 0 | 当前有效标题任务所对应的问题序号，用于丢弃过期结果 |
+| `question_count` | INT | NOT NULL | 0 | 已提交用户问题总数 |
+| `questions` | JSON | NOT NULL | `[]` | 前 5 个用户问题；标题生成输入只取这些用户问题 |
+| `messages` | JSON | NOT NULL | `[]` | 工作台可见的问答文本及可选 outcome 状态 |
+| `file_ids` | JSON | NOT NULL | `[]` | 当前会话引用文件 ID 列表，不建文件外键 |
+| `created_at` | DATETIME | NOT NULL | CURRENT_TIMESTAMP | 会话创建时间 |
+| `updated_at` | DATETIME | NOT NULL | CURRENT_TIMESTAMP | 最近问答或标题更新时间；列表按此倒序 |
+
+工作台重载时用 `messages` 恢复可见问答，并以问答文本继续后续请求；之前轮次的工具结果和 PDF 页图不会写入本表。
 
 ## 附录：字段类型速查
 

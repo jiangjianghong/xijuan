@@ -57,6 +57,16 @@ button svg, a svg { pointer-events: none; }
 .section-heading { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin: 0 0 12px; }
 .section-heading h2 { margin: 0; font-size: 13px; font-weight: 600; color: var(--muted); }
 .reference-count { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.conversation-history { margin: 0 0 24px; padding-bottom: 18px; border-bottom: 1px solid var(--line); }
+.conversation-list { display: grid; gap: 3px; max-height: 220px; overflow-y: auto; }
+.conversation-list-empty { padding: 7px 2px; color: var(--muted); font-size: 12px; }
+.conversation-item { width: 100%; min-width: 0; display: grid; gap: 2px; padding: 8px 9px; border: 0; border-radius: 6px; background: transparent; text-align: left; }
+.conversation-item:hover { background: var(--surface); }
+.conversation-item[aria-current="true"] { background: var(--active); }
+.conversation-item-title { overflow: hidden; color: var(--ink); font-size: 12px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.conversation-item time { color: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; }
+.load-more-conversations { width: 100%; margin-top: 6px; padding: 6px; border: 0; border-radius: 5px; background: transparent; color: var(--muted); font-size: 11px; }
+.load-more-conversations:hover:not(:disabled) { background: var(--surface); color: var(--ink); }
 .ref-summary { display: grid; gap: 8px; }
 .ref-empty { color: var(--muted); font-size: 13px; line-height: 1.8; padding: 0 0 14px; }
 .ref-empty p { margin: 0; }
@@ -97,8 +107,12 @@ summary::-webkit-details-marker { display: none; }
 .session-note { margin: 10px 0 0; color: var(--muted); font-size: 11px; }
 .conversation { position: relative; display: grid; grid-template-rows: 72px minmax(0, 1fr) auto; min-width: 0; min-height: 0; border: 1px solid var(--line); border-radius: 18px; background: var(--paper); overflow: hidden; }
 .conversation-bar { display: flex; align-items: center; gap: 12px; padding: 0 32px; }
-.conversation-heading { display: flex; align-items: center; gap: 14px; min-width: 0; }
-.conversation-heading h1 { margin: 0; font-size: 15px; font-weight: 600; white-space: nowrap; }
+.conversation-heading { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.conversation-heading h1 { overflow: hidden; max-width: min(38vw, 460px); margin: 0; font-size: 15px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.title-edit { width: 30px; height: 30px; }
+.title-edit svg { width: 14px; height: 14px; }
+.title-input { width: min(38vw, 460px); min-width: 90px; height: 34px; padding: 4px 8px; border: 1px solid var(--control); border-radius: 5px; color: var(--ink); background: var(--paper); font-size: 14px; }
+.title-input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .conversation-status { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); font-size: 11px; }
 .conversation-status::before { content: ""; flex: none; width: 5px; height: 5px; border-radius: 50%; background: #95a18e; }
 .conversation-status[data-state="running"]::before { background: var(--accent); }
@@ -317,7 +331,8 @@ dialog::backdrop { background: rgba(31,48,35,.24); }
   .rail-close { display: inline-grid; }
   .rail-backdrop { display: block; position: fixed; z-index: 19; inset: 0; background: rgba(31,48,35,.24); opacity: 0; visibility: hidden; border: 0; transition: opacity 300ms, visibility 300ms; cursor: default; }
   .rail-open .rail-backdrop { opacity: 1; visibility: visible; }
-  .conversation-heading { gap: 10px; }
+  .conversation-heading { gap: 6px; }
+  .conversation-heading h1, .title-input { max-width: 34vw; width: 34vw; }
   .conversation-bar { padding: 0 20px; }
   .chat-scroll, .composer-wrap { padding-left: 26px; padding-right: 26px; }
   .welcome { padding-top: 10px; }
@@ -326,8 +341,9 @@ dialog::backdrop { background: rgba(31,48,35,.24); }
   .app-frame { padding: 0; }
   .conversation { border: 0; border-radius: 0; grid-template-rows: 58px minmax(0, 1fr) auto; }
   .conversation-bar { padding: 0 12px; gap: 7px; }
-  .conversation-heading { gap: 9px; }
-  .conversation-heading h1 { font-size: 13px; }
+  .conversation-heading { gap: 3px; }
+  .conversation-heading h1, .title-input { max-width: 31vw; width: 31vw; font-size: 13px; }
+  .conversation-heading .title-edit { width: 26px; height: 30px; }
   .conversation-status { font-size: 11px; max-width: 105px; overflow: hidden; white-space: nowrap; }
   .conversation-actions .quiet-button { width: 40px; height: 44px; padding: 0; }
   .conversation-actions .quiet-button span { display: none; }

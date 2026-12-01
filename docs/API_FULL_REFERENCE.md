@@ -233,7 +233,10 @@ PDF 上传
   - [15.8 MinerU 解析集成](#15-8-mineru-解析集成)
 - [16. 文档智能体接口 /agent](#16-文档智能体接口-/agent)
   - [16.1 GET /agent/files 搜索可引用文件](#16-1-get-/agent/files-搜索可引用文件)
-  - [16.2 POST /agent/stream 流式问答](#16-2-post-/agent/stream-流式问答)
+  - [16.2 GET /agent/conversations 会话列表](#16-2-get-/agent/conversations-会话列表)
+  - [16.3 GET /agent/conversations/{conversation_id} 会话详情](#16-3-get-/agent/conversationsconversation_id-会话详情)
+  - [16.4 PATCH /agent/conversations/{conversation_id} 更新会话](#16-4-patch-/agent/conversationsconversation_id-更新会话)
+  - [16.5 POST /agent/stream 流式问答](#16-5-post-/agent/stream-流式问答)
 - [17. 健康检查、手册读取与服务页面](#17-健康检查-手册读取与服务页面)
   - [17.1 GET /health 存活检查](#17-1-get-/health-存活检查)
   - [17.2 GET /api-reference 读取总手册](#17-2-get-/api-reference-读取总手册)
@@ -544,7 +547,10 @@ curl -X POST 'http://localhost:5019/file/FILE_ID/retry/analyzing?mode=sync' \
 | GET | `/invocations/{log_id}` | [10.2 GET /invocations/{log_id} 查询调用详情](#10-2-get-/invocations/logid-查询调用详情) | 是 |
 | GET | `/agent` | [16.1 GET /agent/files 搜索可引用文件](#16-1-get-/agent/files-搜索可引用文件) | 否 |
 | GET | `/agent/files` | [16.1 GET /agent/files 搜索可引用文件](#16-1-get-/agent/files-搜索可引用文件) | 是 |
-| POST | `/agent/stream` | [16.2 POST /agent/stream 流式问答](#16-2-post-/agent/stream-流式问答) | 是 |
+| GET | `/agent/conversations` | [16.2 GET /agent/conversations 会话列表](#16-2-get-/agent/conversations-会话列表) | 是 |
+| GET | `/agent/conversations/{conversation_id}` | [16.3 GET /agent/conversations/{conversation_id} 会话详情](#16-3-get-/agent/conversationsconversation_id-会话详情) | 是 |
+| PATCH | `/agent/conversations/{conversation_id}` | [16.4 PATCH /agent/conversations/{conversation_id} 更新会话](#16-4-patch-/agent/conversationsconversation_id-更新会话) | 是 |
+| POST | `/agent/stream` | [16.5 POST /agent/stream 流式问答](#16-5-post-/agent/stream-流式问答) | 是 |
 | GET | `/health` | [17.1 GET /health 存活检查](#17-1-get-/health-存活检查) | 否 |
 
 ## 3. 文件处理接口 `/file`
@@ -5460,7 +5466,7 @@ callback_mode=simple 对 stream 不生效：独立分析流仍会发送 rule_don
 | 15.3 | config.yaml 全部分组、内置默认值和约束 |
 | 15.4 | table/text/vl 字段提取配置与示例 |
 | 15.5 | source_refs、模型页码、可用页码与定位 |
-| 15.6 | 当前 15 张 MySQL 表、JSON 字段、Milvus 与 SQL |
+| 15.6 | 当前 16 张 MySQL 表、JSON 字段、Milvus 与 SQL |
 | 15.7 | 枚举和处理状态机 |
 | 15.8 | MinerU 请求协议、解析结果和页码映射 |
 
@@ -6907,7 +6913,7 @@ def pages_of_rule(refs: Any) -> list[int]:
 
 > 对应服务版本 0.3.0
 
-当前共有 15 张关系表；下方 ORM 逐列表与 SQL 为当前定义。ORM= 是 SQLAlchemy 插入默认，DB= 是数据库服务端默认；两者不同。
+当前共有 16 张关系表；下方 ORM 逐列表与 SQL 为当前定义。ORM= 是 SQLAlchemy 插入默认，DB= 是数据库服务端默认；两者不同。
 
 数据库表结构、JSON 子结构（`page_mapping` / `search_config` / `vl_config` / `source_refs` / `web_search`）、Milvus 集合与建表 SQL 的**完整说明**。本文接口章节中的响应字段与 `source_refs` 结构均已在本节展开。
 
@@ -6935,6 +6941,7 @@ project ── doc_type ─┬─ type_param
 
 analysis_task：保存独立分析 async 任务状态与批次结果
 invocation_log：按 log_id 保存三类正式调用，file_id/task_id 为可空关联标识
+agent_conversation：保存文档智能体会话标题、可见问答与引用文件，不建文件外键
 ```
 
 ##### 1.2 表清单
@@ -6956,6 +6963,7 @@ invocation_log：按 log_id 保存三类正式调用，file_id/task_id 为可空
 | 13 | `type_param` | 类型入参定义 | `type_id` + `param_key` |
 | 14 | `extraction_field_version` | 字段各版本完整配置 | `field_id` + `version` |
 | 15 | `analysis_rule_version` | 规则各版本完整配置 | `rule_id` + `version` |
+| 16 | `agent_conversation` | 文档智能体会话标题、问答和引用文件 | `conversation_id` |
 
 > 表结构来自 `model/tables.py` ORM 定义；启动时 `service/init_service.py:run_init` 会自动建库建表并对旧库做增量 ALTER 迁移。本文已内联当前表结构说明。
 
@@ -7867,6 +7875,21 @@ JSON 对象。普通文本按占位符 label 分组，表格使用 _tables，视
 | `finished_at` | `DATETIME` | 是 | — | 执行结束时间 |
 | `updated_at` | `DATETIME` | 否 | DB=now() | 更新时间（自动更新） |
 
+##### `agent_conversation`
+
+| 字段名 | MySQL 类型 | 可空 | 约束 / 默认 | 说明 |
+|---|---|:--:|---|---|
+| `conversation_id` | `VARCHAR(36)` | 否 | PK | 智能体会话 UUID |
+| `title` | `VARCHAR(200)` | 否 | — | 规则初始标题、AI 标题或用户编辑标题 |
+| `title_edited` | `BOOLEAN` | 否 | ORM=false | 用户手动编辑后永久跳过自动标题 |
+| `title_generation_count` | `INTEGER` | 否 | ORM=0 | 当前有效标题生成问题序号，防止旧请求覆盖新标题 |
+| `question_count` | `INTEGER` | 否 | ORM=0 | 会话已提交的用户问题总数 |
+| `questions` | `JSON` | 否 | ORM=[] | 前 5 个用户问题，仅用于第 1/3/5 轮 AI 标题总结 |
+| `messages` | `JSON` | 否 | ORM=[] | 工作台可见问答文本与可选 outcome 状态 |
+| `file_ids` | `JSON` | 否 | ORM=[] | 当前引用文件 ID 列表，不建外键 |
+| `created_at` | `DATETIME` | 否 | ORM=now() | 创建时间 |
+| `updated_at` | `DATETIME` | 否 | ORM=now() | 最近问答或标题修改时间；列表按此倒序 |
+
 ##### `project`
 
 | 字段名 | MySQL 类型 | 可空 | 约束 / 默认 | 说明 |
@@ -8129,6 +8152,21 @@ CREATE INDEX ix_invocation_log_kind ON invocation_log (kind);
 CREATE INDEX ix_invocation_log_status ON invocation_log (status);
 CREATE INDEX ix_invocation_log_task_id ON invocation_log (task_id);
 CREATE INDEX ix_invocation_log_type_id ON invocation_log (type_id);
+
+CREATE TABLE agent_conversation (
+	conversation_id VARCHAR(36) NOT NULL,
+	title VARCHAR(200) NOT NULL,
+	title_edited BOOLEAN NOT NULL,
+	title_generation_count INTEGER NOT NULL,
+	question_count INTEGER NOT NULL,
+	questions JSON NOT NULL,
+	messages JSON NOT NULL,
+	file_ids JSON NOT NULL,
+	created_at DATETIME NOT NULL DEFAULT now(),
+	updated_at DATETIME NOT NULL DEFAULT now(),
+	PRIMARY KEY (conversation_id)
+);
+CREATE INDEX ix_agent_conversation_updated_at ON agent_conversation (updated_at);
 
 CREATE TABLE project (
 	project_id VARCHAR(64) NOT NULL,
@@ -8475,7 +8513,7 @@ lookup_page_num 依据区间两端之前最近的锚返回页码字符串，如 
 
 ## 16. 文档智能体接口 `/agent`
 
-智能体基于已处理完成的文件检索、读取证据并回答问题，使用独立的 `agent` 模型组。工作台页面 `GET /agent` 返回 HTML（需统一鉴权，不出现在 OpenAPI）；业务接口如下。它没有 sync/async 模式参数或后台任务查询，`POST /agent/stream` 只提供 SSE。
+智能体基于已处理完成的文件检索、读取证据并回答问题，使用独立的 `agent` 模型组。工作台页面 `GET /agent` 返回 HTML（需统一鉴权，不出现在 OpenAPI）；业务接口如下。会话元数据、可见问答及引用文件保存在 `agent_conversation` 表；模型工具调用历史仍由当前页面内存维护，重新载入时用已保存的文本问答恢复上下文。
 
 ### 16.1 `GET /agent/files` 搜索可引用文件
 
@@ -8502,9 +8540,44 @@ curl 'http://localhost:5019/agent/files?page=1&page_size=20' -H 'Authorization: 
 | `items[].create_time` | datetime string/null | ISO 格式创建时间 |
 | `total/page/page_size` | integer | 匹配总数、页码、页大小 |
 
-### 16.2 `POST /agent/stream` 流式问答
+### 16.2 `GET /agent/conversations` 会话列表
 
-请求为 JSON，需要统一鉴权。每条消息最多引用 20 个已处理完成的文件。客户端负责保存并在下一轮带回 `history_state.messages`，接口没有服务器会话 ID。
+按最近更新时间倒序分页；响应为裸 JSON，不包统一信封。仅返回列表所需的会话 ID、标题及创建/更新时间，不返回问答 JSON。
+
+| 参数 | 位置 | 类型 | 必填 | 默认 / 约束 | 说明 |
+|---|---|---|:--:|---|---|
+| `page` | query | integer | 否 | 1，≥1 | 页码 |
+| `page_size` | query | integer | 否 | 30，1–100 | 页大小 |
+
+```json
+{"items":[{"conversation_id":"<CONVERSATION_ID>","title":"付款期限核对","created_at":"2026-11-25T16:00:00","updated_at":"2026-11-25T16:04:00"}],"total":1,"page":1,"page_size":30}
+```
+
+### 16.3 `GET /agent/conversations/{conversation_id}` 会话详情
+
+读取单条会话；不存在时返回 404。详情含可见问答、当前引用文件和标题是否由用户手动编辑。文件可能已删除或不再处于 `complete` 状态，此时 `files[].available=false`。
+
+```json
+{"conversation_id":"<CONVERSATION_ID>","title":"付款期限核对","title_edited":false,"created_at":"2026-11-25T16:00:00","updated_at":"2026-11-25T16:04:00","messages":[{"role":"user","text":"合同的付款期限是多少？"},{"role":"assistant","text":"付款期限为 30 天。"}],"file_ids":["<FILE_ID>"],"files":[{"file_id":"<FILE_ID>","file_name":"contract.pdf","available":true}]}
+```
+
+`messages[]` 的 `role` 为 `user/assistant`，`text` 为可见纯文本，`outcome` 可选，用于显示中断或停止状态。恢复后会由这些文本消息重建 Agent 输入历史，不含此前轮次的工具调用结果或 PDF 页图。
+
+### 16.4 `PATCH /agent/conversations/{conversation_id}` 更新会话
+
+三个字段均可选；请求可只改标题，也可由工作台保存当前可见问答和引用文件。请求体：
+
+| 字段 | 类型 | 约束 | 说明 |
+|---|---|---|---|
+| `title` | string | 1–200 字符，去首尾空白后不能为空 | 设置标题并标记为用户手动编辑；此后不再触发 AI 改名 |
+| `messages` | object[] | 最多 500 项；`role` 为 `user/assistant`，`text` 最长 200000 字符，`outcome` 可选且最长 100 字符 | 替换可见问答记录 |
+| `file_ids` | string[] | 最多 20 项 | 替换该会话引用文件范围 |
+
+记录新问题时服务端会先持久化用户问题与引用文件；回答增量在服务端流正常结束或中断时写入，工作台随后仍通过 PATCH 同步完整可见问答。手动标题一旦保存，自动标题任务会检查该标记，不会覆盖用户输入。
+
+### 16.5 `POST /agent/stream` 流式问答
+
+请求为 JSON，需要统一鉴权。每条消息最多引用 20 个已处理完成的文件。新会话可省略 `conversation_id`；服务端创建并持久化会话后，在 SSE 首事件返回 ID 与规则标题。后续问题提交同一 ID。工作台仍在页面内存中传递 `history_state.messages` 以保留完整工具调用上下文。
 
 | 参数 | 位置 | 类型 | 必填 | 默认 / 约束 | 说明 |
 |---|---|---|:--:|---|---|
@@ -8512,6 +8585,7 @@ curl 'http://localhost:5019/agent/files?page=1&page_size=20' -H 'Authorization: 
 | `file_id` | body | string/null | 条件必填 | `null`，最长 64 | 单文件旧客户端兼容键；非空时插入 file_ids 之首 |
 | `question` | body | string | 是 | 长度 1–12000 | 去首尾空白后不得为空 |
 | `history` | body | object[] | 否 | `[]`，最多 240 项 | 上轮返回的模型消息；接受 user/assistant/tool/system，过滤其它 role；system 仅保留 content 以 `[xijuan_agent_memory]` 开头的内容，其它 system 消息不使用 |
+| `conversation_id` | body | string/null | 否 | `null`，最长 36 | 省略或 null 时创建新会话；否则追加到已存在会话 |
 
 `history` 的常用消息字段如下；服务会清理历史并移除持久历史中的原始 PDF 图片（保留文字占位），建议直接回传上轮 `history_state.messages`，避免破坏工具调用与工具回复配对。模型连接、上下文和并发由服务器设置决定；请求级 `model_config/mode` 无处理逻辑，当前 Pydantic 模型会忽略未定义键。
 
@@ -8533,6 +8607,8 @@ curl -N 'http://localhost:5019/agent/stream' \
 **SSE 使用 `data: {"type":...}`，不带命名 `event:` 行**。每个 data 是一个 JSON 对象，由其 `type` 区分事件；不是六阶段管线事件。
 
 ```text
+data: {"type":"conversation","conversation_id":"<CONVERSATION_ID>","title":"请梳理合同的付款期限","title_generation_due":true}
+
 data: {"type":"status","message":"正在读取文档检索上下文"}
 
 data: {"type":"context_ready","files":[{"file_id":"<FILE_ID>","file_name":"report.pdf","chunk_count":12,"table_count":3,"section_count":5}]}
@@ -8545,6 +8621,8 @@ data: {"type":"token","round":1,"text":"根据报告，营业收入为……"}
 
 data: {"type":"history_state","messages":[{"role":"user","content":"当前对话引用文件：……"},{"role":"assistant","content":"根据报告，营业收入为……"}]}
 
+data: {"type":"conversation_title","conversation_id":"<CONVERSATION_ID>","title":"合同付款期限核对"}
+
 data: {"type":"done","rounds":0,"usage":{"prompt_tokens":7000,"completion_tokens":100,"total_tokens":7100}}
 ```
 
@@ -8552,6 +8630,8 @@ data: {"type":"done","rounds":0,"usage":{"prompt_tokens":7000,"completion_tokens
 
 | `type` | 输出字段（除 type 外） | 类型 / 说明 |
 |---|---|---|
+| `conversation` | `conversation_id,title,title_generation_due` | string/string/bool；会话创建或追加后首先发送。标题生成前使用首问前缀作为临时标题 |
+| `conversation_title` | `conversation_id,title` | string/string；第 1、3、5 个用户问题的 AI 标题生成完成后发送；手动编辑后不再生成 |
 | `status` | `message` | string，处理状态 |
 | `context_ready` | `files[]` | 各文件 file_id/file_name:string，chunk_count/table_count/section_count:integer |
 | `context_window` | `estimated_tokens,estimated_request_tokens,max_tokens` | integer，当前历史估算、含工具定义/输出预算的请求估算、上下文上限 |

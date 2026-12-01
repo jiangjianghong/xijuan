@@ -14,7 +14,7 @@ function setup() {
   w.matchMedia = () => ({ matches: false, addEventListener() {} });
   w.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
   w.HTMLDialogElement.prototype.close = function () { this.open = false; this.dispatchEvent(new w.Event('close')); };
-  w.eval(script.replace(/\}\)\(\);\s*$/, 'window.agentTest = { state, els, handleEvent, createAssistantMessage, renderReferences, renderAnswer, submit, clearConversation, consumeStream, loadFiles, addSelectedFiles, syncComposer, removeFile }; })();'));
+  w.eval(script.replace(/\}\)\(\);\s*$/, 'window.agentTest = { state, els, handleEvent, createAssistantMessage, renderReferences, renderAnswer, submit, clearConversation, consumeStream, loadFiles, loadConversations, loadConversation, saveConversationTitle, addSelectedFiles, syncComposer, removeFile }; })();'));
   return { dom, w, ...w.agentTest };
 }
 const file = (id, name = `研究文档${id}.pdf`) => ({ file_id: id, file_name: name, create_time: '2026-11-17T10:00:00' });
@@ -77,6 +77,93 @@ test('SSE 分块解析保留中文、工具结果、历史和最终 Markdown', a
     x.els.question.value = '继续核对';
     await x.submit({ preventDefault() {} });
     assert.deepEqual(JSON.parse(requests[1].body).history, history);
+  } finally { x.dom.window.close(); }
+});
+
+test('新会话 SSE 返回 ID 和标题，完成后保存问答并更新最近对话', async () => {
+  const x = setup();
+  try {
+    x.state.conversationFiles = [file('a')]; x.els.question.value = '核对付款期限';
+    let saved;
+    x.w.fetch = async (url, options = {}) => {
+      if (url === '/agent/stream') return stream([
+        { type: 'conversation', conversation_id: 'conversation-1', title: '核对付款期限', title_generation_due: true },
+        { type: 'conversation_title', conversation_id: 'conversation-1', title: '付款期限核对' },
+        { type: 'token', text: '期限为 30 天。' },
+        { type: 'history_state', messages: [{ role: 'user', content: '核对付款期限' }, { role: 'assistant', content: '期限为 30 天。' }] },
+        { type: 'done' },
+      ]);
+      if (options.method === 'PATCH') {
+        saved = JSON.parse(options.body);
+        return Response.json({ conversation_id: 'conversation-1', title: '付款期限核对' });
+      }
+      return Response.json({ items: [{ conversation_id: 'conversation-1', title: '付款期限核对', updated_at: '2026-11-17T10:00:00' }], total: 1, page: 1, page_size: 30 });
+    };
+
+    await x.submit({ preventDefault() {} });
+    assert.equal(x.state.conversationId, 'conversation-1');
+    assert.equal(x.els['conversation-title'].textContent, '付款期限核对');
+    assert.equal(saved.messages.length, 2);
+    assert.equal(saved.messages[1].text, '期限为 30 天。');
+    assert.deepEqual(saved.file_ids, ['a']);
+  } finally { x.dom.window.close(); }
+});
+
+test('历史对话可恢复问答和引用，并通过标题编辑接口固定手动标题', async () => {
+  const x = setup();
+  try {
+    const messages = [
+      { role: 'user', text: '提取付款期限' },
+      { role: 'assistant', text: '付款期限为 30 天。' },
+    ];
+    x.w.fetch = async (url, options = {}) => {
+      if (url.startsWith('/agent/conversations/conversation-2') && options.method === 'PATCH') {
+        assert.equal(JSON.parse(options.body).title, '供应商付款期限');
+        return Response.json({ conversation_id: 'conversation-2', title: '供应商付款期限', title_edited: true });
+      }
+      if (url.startsWith('/agent/conversations/conversation-2')) return Response.json({
+        conversation_id: 'conversation-2', title: '提取付款期限', title_edited: false,
+        messages, file_ids: ['a'], files: [file('a')],
+      });
+      return Response.json({ items: [{ conversation_id: 'conversation-2', title: '供应商付款期限', updated_at: '2026-11-17T10:00:00' }], total: 1, page: 1, page_size: 30 });
+    };
+
+    await x.loadConversation('conversation-2');
+    assert.equal(x.state.history.length, 2);
+    assert.equal(x.state.conversationFiles[0].file_id, 'a');
+    assert.equal(x.els['chat-inner'].querySelectorAll('.message').length, 2);
+    x.els['edit-title'].click();
+    assert.equal(x.els['title-input'].classList.contains('hidden'), false);
+    x.els['title-input'].value = '供应商付款期限';
+    await x.saveConversationTitle();
+    assert.equal(x.els['conversation-title'].textContent, '供应商付款期限');
+    assert.equal(x.els['edit-title'].disabled, false);
+  } finally { x.dom.window.close(); }
+});
+
+test('开启新研究会丢弃尚未返回的历史详情', async () => {
+  const x = setup();
+  try {
+    const pending = deferred();
+    x.w.fetch = async () => pending.promise;
+    const loading = x.loadConversation('conversation-old');
+    assert.equal(x.state.conversationDetailLoading, true);
+    x.els.question.value = '新问题';
+    x.state.conversationFiles = [file('a')];
+    x.syncComposer();
+    assert.equal(x.els['send-button'].disabled, true);
+
+    x.clearConversation();
+    pending.resolve(Response.json({
+      conversation_id: 'conversation-old', title: '旧对话',
+      messages: [{ role: 'user', text: '旧问题' }], file_ids: [], files: [],
+    }));
+    await loading;
+
+    assert.equal(x.state.conversationId, null);
+    assert.equal(x.state.conversationDetailLoading, false);
+    assert.equal(x.els['conversation-title'].textContent, '文档研究');
+    assert.equal(x.els['chat-inner'].querySelectorAll('.message').length, 0);
   } finally { x.dom.window.close(); }
 });
 

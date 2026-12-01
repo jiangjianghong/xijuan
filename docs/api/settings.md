@@ -113,7 +113,6 @@ curl -b /tmp/settings_cookie.txt http://localhost:5019/settings/config
 | version | string | 是 | 配置指纹，PATCH 时作为 base_version 回传 |
 | config | object | 是 | 可编辑分组及当前值（密钥呈现为 configured 布尔） |
 | readonly | object | 是 | 各分组的只读字段清单 |
-| options | object | 是 | 动态选择项；`options.tokenizer.encoding` 列出本机可用的编码 |
 <!-- /AUTOGEN:response -->
 
 ```jsonc

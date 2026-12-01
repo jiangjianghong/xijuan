@@ -987,13 +987,39 @@ ENRICHMENTS: Dict[str, Dict[str, Dict[str, Any]]] = {
             ),
         },
     },
+    "/agent/conversations": {
+        "get": {
+            "summary": "分页查询智能体会话",
+            "description": (
+                "按最近更新时间倒序返回会话 ID、标题和创建/更新时间，不读取问答 JSON。"
+                "响应为裸 JSON 对象，支持 page/page_size 分页。"
+            ),
+        },
+    },
+    "/agent/conversations/{conversation_id}": {
+        "get": {
+            "summary": "查询智能体会话详情",
+            "description": (
+                "返回标题、标题编辑状态、可见问答记录、引用文件 ID 与文件可用状态。"
+                "会话不存在时返回 HTTP 404；历史工具结果不在详情中。"
+            ),
+        },
+        "patch": {
+            "summary": "更新智能体会话",
+            "description": (
+                "可更新标题、可见问答和引用文件。提交 title 会标记为手动编辑，"
+                "此后第 1/3/5 轮自动标题任务不会覆盖该值。"
+            ),
+        },
+    },
     "/agent/stream": {
         "post": {
             "summary": "流式运行析卷智能体",
             "description": (
                 "为当前消息加载一个或多个已处理文件，使用配置中的 Agent 模型自主迭代调用检索工具，"
-                "并通过 SSE 推送 token、工具调用、工具结果、PDF 页图和浏览器内存上下文状态。"
-                "`file_ids` 只作用于当前消息；`history` 由浏览器保存的多轮模型消息组成，刷新页面后丢失。"
+                "并通过 SSE 推送 token、工具调用、工具结果、PDF 页图和上下文状态。省略 conversation_id 会先创建并持久化新会话，"
+                "流首事件返回会话 ID 和规则标题；标题在第 1/3/5 个用户问题后由 Agent 模型只根据用户问题总结。"
+                "对话问答与引用文件保存在 agent_conversation；完整工具调用 history 仍由浏览器内存维护，刷新后以可见问答继续。"
             ),
         },
     },

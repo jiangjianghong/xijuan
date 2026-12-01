@@ -50,7 +50,11 @@
 <!-- AUTOGEN:endpoint-index -->
 | 方法 | 路径 | 分组 | 摘要 | 文档 |
 |---|---|---|---|---|
-| POST | `/agent/stream` | 其他 | Run Agent Stream | [api/overview.md](api/overview.md) |
+| GET | `/agent/conversations` | 其他 | 分页查询智能体会话 | [api/overview.md](api/overview.md) |
+| GET | `/agent/conversations/{conversation_id}` | 其他 | 查询智能体会话详情 | [api/overview.md](api/overview.md) |
+| PATCH | `/agent/conversations/{conversation_id}` | 其他 | 更新智能体会话 | [api/overview.md](api/overview.md) |
+| GET | `/agent/files` | 其他 | 搜索可引用的已处理文件 | [api/overview.md](api/overview.md) |
+| POST | `/agent/stream` | 其他 | 流式运行析卷智能体 | [api/overview.md](api/overview.md) |
 | GET | `/analysis/rules` | 逻辑分析 | 列出分析规则 | [api/analysis.md](api/analysis.md) |
 | POST | `/analysis/rules` | 逻辑分析 | 新增/更新分析规则（upsert） | [api/analysis.md](api/analysis.md) |
 | DELETE | `/analysis/rules/{rule_id}` | 逻辑分析 | 删除分析规则 | [api/analysis.md](api/analysis.md) |
