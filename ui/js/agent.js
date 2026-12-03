@@ -14,7 +14,7 @@
         history: [], conversationFiles: [], transcript: [], conversationId: null, conversationTitle: "文档研究",
         conversations: [], conversationPage: 0, conversationTotal: 0, conversationVersion: 0,
         conversationController: null, conversationLoadVersion: 0, conversationLoading: false,
-        conversationDetailLoading: false, titleEditing: false,
+        conversationDetailLoading: false, conversationLoadTarget: null, renderedRun: null, titleEditing: false,
         pickerFiles: new Map(), pickerSelection: new Set(), pickerPage: 1, pickerTotal: 0,
         pickerLoading: false, pickerVersion: 0, pickerController: null,
         controller: null, currentRun: null, backgroundRuns: new Map(), titleWatchers: new Map(), searchTimer: null, toastTimer: null,
@@ -48,6 +48,9 @@
     function backgroundRunFor(conversationId = state.conversationId) {
         return conversationId ? state.backgroundRuns.get(conversationId) || null : null;
     }
+    function isRunVisible(run) {
+        return !!run && !run.detached && state.currentRun === run;
+    }
     function isCurrentConversationBusy() {
         return !!state.controller || !!backgroundRunFor();
     }
@@ -55,10 +58,29 @@
         const run = state.currentRun;
         if (!run) return;
         run.detached = true;
+        state.renderedRun = run;
+        run.followOutput = state.followOutput;
+        run.scrollTop = els["chat-scroll"].scrollTop;
+        run.transcript = state.transcript.map(item => ({ ...item }));
+        run.history = state.history.slice();
+        run.conversationFiles = state.conversationFiles.map(file => ({ ...file }));
+        run.hasStarted = state.hasStarted;
+        run.title = state.conversationTitle;
         if (run.conversationId) state.backgroundRuns.set(run.conversationId, run);
         state.currentRun = null;
         state.controller = null;
         syncComposer();
+        return run;
+    }
+    function cacheRenderedRun() {
+        const run = state.renderedRun;
+        state.renderedRun = null;
+        if (!run || run.chatFragment || run.discarded) return;
+        if (run.view.article?.parentNode !== els["chat-inner"]) return;
+        run.followOutput = state.followOutput;
+        run.scrollTop = els["chat-scroll"].scrollTop;
+        run.chatFragment = document.createDocumentFragment();
+        while (els["chat-inner"].firstChild) run.chatFragment.append(els["chat-inner"].firstChild);
     }
     function setTitleEditor(open) {
         state.titleEditing = open;
@@ -147,6 +169,12 @@
     function markTool(name) {
         [...els["tool-catalog"].children].find(row => row.dataset.tool === name)?.classList.add("used");
     }
+    function markRunTool(run, name) {
+        if (!name) return;
+        run.toolNames ||= new Set();
+        run.toolNames.add(name);
+        if (isRunVisible(run)) markTool(name);
+    }
     function createMessage(role, text) {
         els.welcome.classList.add("hidden");
         const article = document.createElement("article"); article.className = `message ${role}`;
@@ -189,7 +217,7 @@
         const round = event.round ?? 0;
         let segment = view.thinkingRounds.get(round);
         if (!segment) { segment = document.createElement("div"); segment.className = "thinking-round"; view.thinkingRounds.set(round, segment); view.thinkingBody.append(segment); }
-        segment.textContent += event.text || ""; scrollToBottom();
+        segment.textContent += event.text || ""; scrollToBottom(false, run);
     }
     function createToolCard(run, event) {
         const slot = `slot:${event.round ?? 0}:${event.index ?? 0}`;
@@ -212,7 +240,7 @@
         card = { details, glyph, label, status, argsPre, body, name: event.name || "" };
         run.toolCards.set(key, card); if (event.index != null || !callId) run.toolCards.set(slot, card);
         run.view.evidenceCount.textContent = `${run.view.evidence.querySelectorAll(".tool-card").length} 次工具调用`;
-        markTool(event.name); refreshIcons(); scrollToBottom(); return card;
+        markRunTool(run, event.name); refreshIcons(); scrollToBottom(false, run); return card;
     }
     function parseResult(raw) { try { return JSON.parse(raw); } catch { return raw; } }
     function showToolResult(run, event) {
@@ -235,11 +263,11 @@
             }
             card.body.append(grid);
         }
-        refreshIcons(); scrollToBottom();
+        refreshIcons(); scrollToBottom(false, run);
     }
     function appendEvidenceNote(run, text) {
         const note = document.createElement("div"); note.className = "evidence-note";
-        note.append(icon("check"), document.createTextNode(text)); run.view.evidence.append(note); refreshIcons(); scrollToBottom();
+        note.append(icon("check"), document.createTextNode(text)); run.view.evidence.append(note); refreshIcons(); scrollToBottom(false, run);
     }
     function updateCompaction(run, event) {
         if (event.task_id && event.task_id < (run.compactionTaskId || 0)) return;
@@ -255,7 +283,7 @@
         }
         run.compactionNote.dataset.state = status;
         run.compactionNote.replaceChildren(icon("notebook-pen"), document.createTextNode(labels[status]));
-        refreshIcons(); scrollToBottom();
+        refreshIcons(); scrollToBottom(false, run);
     }
     function clearPendingCompaction(run) {
         if (run.compactionNote && run.compactionNote.dataset.state !== "completed") { run.compactionNote.remove(); run.compactionNote = null; }
@@ -268,10 +296,11 @@
             retry.addEventListener("click", () => { if (state.controller) return; els.question.value = run.question; resizeQuestion(); syncComposer(); els.composer.requestSubmit(); });
             note.append(retry);
         }
-        run.view.evidence.append(note); refreshIcons(); scrollToBottom();
+        run.view.evidence.append(note); refreshIcons(); scrollToBottom(false, run);
     }
     // 阅读旧消息时保留当前位置；只在用户跟随输出时滚动，合并同一帧的 token 更新。
-    function scrollToBottom(force = false) {
+    function scrollToBottom(force = false, run = null) {
+        if (run && !isRunVisible(run)) return;
         if (force) state.followOutput = true;
         if (!state.followOutput || state.scrollFrame) return;
         state.scrollFrame = requestAnimationFrame(() => {
@@ -355,57 +384,55 @@
         for (const card of new Set(run.toolCards.values())) {
             if (card.details.dataset.running === "true") { card.details.dataset.running = "false"; card.status.textContent = "未完成"; }
         }
-        refreshIcons(); scrollToBottom();
+        refreshIcons(); scrollToBottom(false, run);
     }
     function handleEvent(run, event) {
         // 已放弃的请求不能覆盖新对话的状态，也不能写入新对话的 history。
         if (run.discarded || run.terminal) return;
-        if (run.detached) {
-            if (event.type === "conversation") {
-                run.conversationId = event.conversation_id;
-                run.titleGenerationDue = !!event.title_generation_due;
-                state.backgroundRuns.set(run.conversationId, run);
-                renderConversationList();
-                if (run.titleGenerationDue) watchConversationTitle(run, event.title);
-            } else if (event.type === "conversation_title") {
-                run.titleUpdated = true;
-                cancelTitleWatch(event.conversation_id);
-                loadConversations();
-            } else if (event.type === "done" || event.type === "error") {
-                run.terminal = true;
-                run.completed = event.type === "done";
-            }
-            return;
-        }
+        const visible = isRunVisible(run);
         switch (event.type) {
             case "conversation":
                 run.conversationId = event.conversation_id;
-                state.conversationId = event.conversation_id;
+                run.title = event.title || run.title;
                 run.titleGenerationDue = !!event.title_generation_due;
-                setConversationTitle(event.title);
+                if (visible) {
+                    state.conversationId = event.conversation_id;
+                    state.conversationLoadTarget = event.conversation_id;
+                    setConversationTitle(event.title);
+                } else {
+                    state.backgroundRuns.set(run.conversationId, run);
+                }
                 renderConversationList(); loadConversations();
                 if (run.titleGenerationDue) watchConversationTitle(run, event.title);
                 break;
             case "conversation_title":
                 run.titleUpdated = true;
+                run.title = event.title || run.title;
                 cancelTitleWatch(event.conversation_id);
-                if (event.conversation_id === state.conversationId) setConversationTitle(event.title);
+                if (visible && event.conversation_id === state.conversationId) setConversationTitle(event.title);
                 loadConversations();
                 break;
-            case "status": setStatus("正在研究", "running"); setRunPhase(run, event.message || "正在理解问题"); break;
+            case "status":
+                run.status = event.message || "正在理解问题";
+                if (visible) setStatus("正在研究", "running");
+                setRunPhase(run, run.status);
+                break;
             case "context_ready": appendEvidenceNote(run, `已载入 ${event.files?.length || 0} 份文档的检索上下文`); setRunPhase(run, "正在查阅研究资料"); break;
             case "context_window": {
                 const used = Number(event.estimated_request_tokens ?? event.estimated_tokens) || 0;
                 const max = Number(event.max_tokens) || 0;
                 if (max > 0) {
-                    updateContextMeter(used, max, "当前请求");
-                    els["workspace-note"].textContent = "根据本次发送的完整消息用本地 tokenizer 计数，并计入工具定义和输出预留；与模型服务端统计可能略有差异。";
+                    run.contextUsage = { ...event };
+                    if (visible) {
+                        updateContextMeter(used, max, "当前请求");
+                        els["workspace-note"].textContent = "根据本次发送的完整消息用本地 tokenizer 计数，并计入工具定义和输出预留；与模型服务端统计可能略有差异。";
+                    }
                 }
                 break;
             }
             case "context_compact": updateCompaction(run, event); break;
             case "thinking": appendThinking(run, event); setRunPhase(run, "正在分析文档与证据"); break;
-            case "token": run.answerText = (run.answerText || "") + (event.text || ""); run.view.answerNode.appendData(event.text || ""); setRunPhase(run, "正在整理回答"); scrollToBottom(); break;
+            case "token": run.answerText = (run.answerText || "") + (event.text || ""); run.view.answerNode.appendData(event.text || ""); setRunPhase(run, "正在整理回答"); scrollToBottom(false, run); break;
             case "tool_call_delta": {
                 const card = createToolCard(run, { ...event, name: event.name_delta || "" });
                 if (event.name_delta) { card.name = (card.deltaName || "") + event.name_delta; card.deltaName = card.name; card.label.textContent = toolLabel(card.name); }
@@ -415,13 +442,25 @@
                 const card = createToolCard(run, event); if (event.tool_call_id) run.toolCards.set(event.tool_call_id, card);
                 card.label.textContent = toolLabel(event.name); card.glyph.replaceChildren(icon(toolIcon(event.name)));
                 card.details.title = event.name || ""; card.argsPre.textContent = JSON.stringify(event.arguments || {}, null, 2);
-                markTool(event.name); setRunPhase(run, `正在${toolLabel(event.name)}`); refreshIcons(); break;
+                markRunTool(run, event.name); setRunPhase(run, `正在${toolLabel(event.name)}`); refreshIcons(); break;
             }
             case "tool_result": showToolResult(run, event); break;
             case "retry": appendEvidenceNote(run, event.message || "正在重新连接模型"); break;
-            case "history_state": state.history = Array.isArray(event.messages) ? event.messages : state.history; break;
-            case "done": appendTokenUsage(run, event.token_usage); run.terminal = true; run.completed = true; clearPendingCompaction(run); setStatus("研究完成", "done"); setRunPhase(run, "研究完成 · 证据可展开查看"); run.view.answer.dataset.complete = "true"; finishAnswer(run); break;
-            case "error": appendTokenUsage(run, event.token_usage); run.terminal = true; clearPendingCompaction(run); setStatus("研究中断", "error"); setRunPhase(run, "研究暂时中断"); showError(run, event.message); finishAnswer(run); break;
+            case "history_state":
+                run.history = Array.isArray(event.messages) ? event.messages : run.history;
+                if (visible) state.history = run.history;
+                break;
+            case "done":
+                appendTokenUsage(run, event.token_usage); run.terminal = true; run.completed = true;
+                clearPendingCompaction(run);
+                if (visible) setStatus("研究完成", "done");
+                setRunPhase(run, "研究完成 · 证据可展开查看"); run.view.answer.dataset.complete = "true"; finishAnswer(run);
+                break;
+            case "error":
+                appendTokenUsage(run, event.token_usage); run.terminal = true; clearPendingCompaction(run);
+                if (visible) setStatus("研究中断", "error");
+                setRunPhase(run, "研究暂时中断"); showError(run, event.message); finishAnswer(run);
+                break;
         }
     }
     async function consumeStream(run, response) {
@@ -453,11 +492,16 @@
         const fileIds = state.conversationFiles.map(file => file.file_id);
         state.followOutput = true; state.hasStarted = true; createMessage("user", question);
         const view = createAssistantMessage();
-        const run = { view, question, toolCards: new Map(), startedAt: Date.now(), answerText: "" };
-        state.currentRun = run; state.controller = new AbortController();
+        state.transcript.push({ role: "user", text: question });
+        const run = {
+            view, question, toolCards: new Map(), toolNames: new Set(), startedAt: Date.now(), answerText: "",
+            conversationId: state.conversationId, title: state.conversationTitle,
+            transcript: state.transcript.map(item => ({ ...item })), history: state.history.slice(),
+            conversationFiles: state.conversationFiles.map(file => ({ ...file })), hasStarted: true,
+        };
+        state.currentRun = run; state.renderedRun = run; state.controller = new AbortController();
         const controller = state.controller;
         run.controller = controller;
-        state.transcript.push({ role: "user", text: question });
         els.question.value = ""; resizeQuestion(); renderReferences(); setStatus("正在研究", "running");
         const timer = setInterval(() => { view.elapsed.textContent = `${Math.floor((Date.now() - run.startedAt) / 1000)} 秒`; }, 1000);
         try {
@@ -473,24 +517,49 @@
             }
             await consumeStream(run, response);
         } catch (error) {
-            if (run.discarded || run.detached) return;
-            if (error.name === "AbortError") { run.stopped = true; appendEvidenceNote(run, "本次研究已停止，已生成的内容保留在下方"); setStatus("已停止", "idle"); setRunPhase(run, "研究已停止"); }
-            else { showError(run, error.message); setStatus("研究中断", "error"); setRunPhase(run, "研究暂时中断"); }
+            if (run.discarded) return;
+            if (error.name === "AbortError") {
+                run.stopped = true;
+                appendEvidenceNote(run, "本次研究已停止，已生成的内容保留在下方");
+                if (isRunVisible(run)) setStatus("已停止", "idle");
+                setRunPhase(run, "研究已停止");
+            } else {
+                showError(run, error.message);
+                if (isRunVisible(run)) setStatus("研究中断", "error");
+                setRunPhase(run, "研究暂时中断");
+            }
         } finally {
             clearInterval(timer);
             if (run.discarded) return;
             if (run.detached) {
+                clearPendingCompaction(run);
+                run.terminal = true;
+                finishAnswer(run);
+                view.elapsed.textContent = `${Math.max(1, Math.round((Date.now() - run.startedAt) / 1000))} 秒`;
+                if (!run.transcriptRecorded) {
+                    run.transcript ||= [];
+                    run.transcript.push({ role: "assistant", text: run.answerText || "", outcome: run.failed ? "研究中断" : run.stopped ? "研究已停止" : "" });
+                    run.transcriptRecorded = true;
+                }
                 const conversationId = run.conversationId;
                 run.finishedInBackground = true;
                 if (conversationId && state.backgroundRuns.get(conversationId) === run) state.backgroundRuns.delete(conversationId);
                 if (conversationId) await loadConversations();
-                if (conversationId && state.conversationId === conversationId) loadConversation(conversationId, true);
+                if (conversationId && state.conversationLoadTarget === conversationId && !state.conversationDetailLoading) {
+                    await loadConversation(conversationId, true);
+                }
                 return;
             }
             clearPendingCompaction(run); finishAnswer(run);
             view.elapsed.textContent = `${Math.max(1, Math.round((Date.now() - run.startedAt) / 1000))} 秒`;
-            state.transcript.push({ role: "assistant", text: run.answerText || "", outcome: run.failed ? "研究中断" : run.stopped ? "研究已停止" : "" });
+            if (!run.transcriptRecorded) {
+                const assistantMessage = { role: "assistant", text: run.answerText || "", outcome: run.failed ? "研究中断" : run.stopped ? "研究已停止" : "" };
+                state.transcript.push(assistantMessage);
+                run.transcript = state.transcript.map(item => ({ ...item }));
+                run.transcriptRecorded = true;
+            }
             if (state.currentRun === run) { state.controller = null; state.currentRun = null; }
+            if (state.renderedRun === run) state.renderedRun = null;
             syncComposer(); renderConversationList();
             if (run.conversationId) await loadConversations();
         }
@@ -498,8 +567,11 @@
     function clearConversation() {
         state.conversationLoadVersion += 1;
         state.conversationDetailLoading = false;
+        state.conversationLoadTarget = null;
         if (state.currentRun) state.currentRun.discarded = true;
+        cacheRenderedRun();
         state.controller?.abort(); state.controller = null; state.currentRun = null;
+        state.renderedRun = null;
         state.history = []; state.transcript = []; state.conversationFiles = []; state.hasStarted = false; state.followOutput = true;
         state.conversationId = null; setConversationTitle("文档研究"); setTitleEditor(false);
         els["chat-inner"].replaceChildren(els.welcome); els.welcome.classList.remove("hidden");
@@ -585,11 +657,72 @@
             }
         }
     }
+    function restoreBackgroundRun(run, conversationId) {
+        if (!run || run.discarded) return false;
+        const isInCurrentDom = run.view.article?.parentNode === els["chat-inner"];
+        if (!run.chatFragment && !isInCurrentDom) return false;
+        run.detached = false;
+        state.backgroundRuns.delete(conversationId);
+        state.conversationDetailLoading = false;
+        state.conversationLoadTarget = conversationId;
+        state.conversationId = conversationId;
+        state.conversationTitle = run.title || "文档研究";
+        state.conversationFiles = (run.conversationFiles || []).map(file => ({ ...file }));
+        state.transcript = (run.transcript || []).map(item => ({ ...item }));
+        state.history = (run.history || []).slice();
+        state.hasStarted = !!run.hasStarted;
+        state.currentRun = run.finishedInBackground ? null : run;
+        state.controller = run.finishedInBackground ? null : run.controller;
+        state.renderedRun = run.finishedInBackground ? null : run;
+        state.followOutput = run.followOutput ?? true;
+        setTitleEditor(false);
+        setConversationTitle(run.title);
+        if (run.chatFragment) {
+            els["chat-inner"].replaceChildren(run.chatFragment);
+            run.chatFragment = null;
+        }
+        els.welcome.classList.toggle("hidden", state.transcript.length > 0);
+        els["tool-catalog"].querySelectorAll(".used").forEach(row => row.classList.remove("used"));
+        for (const name of run.toolNames || []) markTool(name);
+        if (run.contextUsage && Number(run.contextUsage.max_tokens) > 0) {
+            updateContextMeter(
+                run.contextUsage.estimated_request_tokens ?? run.contextUsage.estimated_tokens,
+                run.contextUsage.max_tokens,
+                "当前请求",
+            );
+            els["workspace-note"].textContent = "根据本次发送的完整消息用本地 tokenizer 计数，并计入工具定义和输出预留；与模型服务端统计可能略有差异。";
+        } else {
+            els["context-usage"].textContent = "正在计算";
+            els["context-meter"].hidden = true;
+            els["context-meter"].removeAttribute("aria-valuenow");
+            els["context-meter"].removeAttribute("aria-valuetext");
+            els["context-fill"].style.transform = "scaleX(0)";
+            els["workspace-note"].textContent = "正在生成回答；本轮上下文用量将在请求开始后显示。";
+        }
+        renderReferences();
+        if (run.finishedInBackground) setStatus(run.failed ? "研究中断" : run.stopped ? "已停止" : "研究完成", run.failed ? "error" : run.stopped ? "idle" : "done");
+        else setStatus("正在研究", "running");
+        syncComposer(); renderConversationList(); toggleRail(false);
+        if (state.followOutput) scrollToBottom(true);
+        else els["chat-scroll"].scrollTop = run.scrollTop || 0;
+        return true;
+    }
     async function loadConversation(conversationId, force = false) {
         if (!force && conversationId === state.conversationId && !state.conversationDetailLoading) return;
-        detachCurrentRun();
+        state.conversationLoadTarget = conversationId;
         const version = ++state.conversationLoadVersion;
+        detachCurrentRun();
         const backgroundRun = backgroundRunFor(conversationId);
+        if (backgroundRun) {
+            if (state.renderedRun !== backgroundRun) cacheRenderedRun();
+            if (restoreBackgroundRun(backgroundRun, conversationId)) return;
+        }
+        if (!force && conversationId === state.conversationId) {
+            state.conversationLoadTarget = conversationId;
+            state.conversationDetailLoading = false;
+            syncComposer();
+            return;
+        }
         state.conversationDetailLoading = true;
         syncComposer();
         try {
@@ -599,7 +732,9 @@
             if (version !== state.conversationLoadVersion) return;
             if (backgroundRun?.finishedInBackground) return await loadConversation(conversationId, true);
 
+            cacheRenderedRun();
             state.conversationId = data.conversation_id;
+            state.conversationLoadTarget = data.conversation_id;
             state.conversationFiles = Array.isArray(data.files) ? data.files : (data.file_ids || []).map(file_id => ({ file_id, file_name: file_id, available: false }));
             state.transcript = Array.isArray(data.messages) ? data.messages.map(item => ({
                 role: item.role, text: String(item.text || ""), ...(item.outcome ? { outcome: item.outcome } : {}),
@@ -642,7 +777,11 @@
             renderReferences(); setStatus("历史对话已载入");
             syncComposer(); renderConversationList(); toggleRail(false); scrollToBottom(true);
         } catch (error) {
-            if (version === state.conversationLoadVersion) toast(error.message || "对话载入失败");
+            if (version === state.conversationLoadVersion) {
+                if (backgroundRun && restoreBackgroundRun(backgroundRun, conversationId)) return;
+                state.conversationLoadTarget = state.conversationId;
+                toast(error.message || "对话载入失败");
+            }
         } finally {
             if (version === state.conversationLoadVersion) {
                 state.conversationDetailLoading = false;
@@ -697,6 +836,7 @@
                         const detail = await response.json();
                         if (watcher.cancelled) return;
                         if (detail.title_edited || (detail.title && detail.title !== previousTitle)) {
+                            run.title = detail.title || run.title;
                             if (state.conversationId === conversationId) setConversationTitle(detail.title);
                             await loadConversations();
                             cancelTitleWatch(conversationId);

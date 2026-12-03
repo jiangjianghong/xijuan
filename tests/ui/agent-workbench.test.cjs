@@ -146,24 +146,46 @@ test('历史对话可恢复问答和引用，并通过标题编辑接口固定�
   } finally { x.dom.window.close(); }
 });
 
-test('AI 运行期间历史列表仍可点击，旧流不会覆盖已载入的会话', async () => {
+test('切回尚未完成的对话时恢复流式回答并继续接收 token', async () => {
   const x = setup();
   try {
-    const pendingStream = deferred();
+    const streamStarted = deferred();
+    let streamController;
+    const liveResponse = new Response(new ReadableStream({ start(controller) {
+      streamController = controller;
+      streamStarted.resolve();
+    } }), { headers: { 'Content-Type': 'text/event-stream' } });
+    const emit = event => streamController.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`));
     x.state.conversations = [{ conversation_id: 'history-1', title: '历史对话', updated_at: '2026-11-17T10:00:00' }];
     x.renderConversationList();
     x.state.conversationFiles = [file('a')]; x.els.question.value = '正在研究的问题';
+    let runningConversationDetailRequests = 0;
     x.w.fetch = async url => {
-      if (url === '/agent/stream') return pendingStream.promise;
+      if (url === '/agent/stream') return liveResponse;
       if (url === '/agent/conversations/history-1') return Response.json({
         conversation_id: 'history-1', title: '历史对话', messages: [{ role: 'user', text: '历史问题' }],
         file_ids: [], files: [], context_usage: null,
       });
+      if (url === '/agent/conversations/running-1') {
+        runningConversationDetailRequests++;
+        return Response.json({
+          conversation_id: 'running-1', title: '正在研究的问题',
+          messages: [{ role: 'user', text: '正在研究的问题' }], file_ids: ['a'], files: [file('a')],
+        });
+      }
+      if (url.startsWith('/agent/conversations?')) return Response.json({ items: [
+        { conversation_id: 'running-1', title: '正在研究的问题', updated_at: '2026-11-17T10:01:00' },
+        { conversation_id: 'history-1', title: '历史对话', updated_at: '2026-11-17T10:00:00' },
+      ], total: 2, page: 1, page_size: 30 });
       return Response.json({ items: [], total: 0, page: 1, page_size: 30 });
     };
 
     const request = x.submit({ preventDefault() {} });
     const run = x.state.currentRun;
+    await streamStarted.promise;
+    emit({ type: 'conversation', conversation_id: 'running-1', title: '正在研究的问题', title_generation_due: false });
+    emit({ type: 'token', text: '第一段回答。' });
+    await new Promise(resolve => setImmediate(resolve));
     const historyButton = x.els['conversation-list'].querySelector('[data-conversation-id="history-1"]');
     assert.equal(historyButton.disabled, false);
     historyButton.click();
@@ -174,16 +196,77 @@ test('AI 运行期间历史列表仍可点击，旧流不会覆盖已载入的�
     assert.equal(x.els['context-usage'].textContent, '暂无记录');
     assert.equal(x.els['context-meter'].hidden, true);
 
-    pendingStream.resolve(stream([
-      { type: 'conversation', conversation_id: 'running-1', title: '正在研究的问题', title_generation_due: false },
-      { type: 'token', text: '不应出现在历史对话中' },
-      { type: 'done' },
-    ]));
+    emit({ type: 'token', text: '后台继续生成。' });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(run.view.answer.textContent, '第一段回答。后台继续生成。');
+    assert.doesNotMatch(x.els['chat-inner'].textContent, /后台继续生成/);
+
+    x.els['conversation-list'].querySelector('[data-conversation-id="running-1"]').click();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(x.state.conversationId, 'running-1');
+    assert.equal(run.detached, false);
+    assert.equal(x.els['chat-inner'].querySelector('.answer-text').textContent, '第一段回答。后台继续生成。');
+    assert.equal(runningConversationDetailRequests, 0);
+
+    emit({ type: 'token', text: '切回后仍在流式输出。' });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(x.els['chat-inner'].querySelector('.answer-text').textContent, '第一段回答。后台继续生成。切回后仍在流式输出。');
+    emit({ type: 'done' });
+    streamController.close();
     await request;
-    assert.equal(x.state.conversationId, 'history-1');
-    assert.deepEqual(x.state.transcript.map(item => item.text), ['历史问题']);
-    assert.doesNotMatch(x.els['chat-inner'].textContent, /不应出现在历史对话中/);
+    assert.deepEqual(Array.from(x.state.transcript, item => item.text), ['正在研究的问题', '第一段回答。后台继续生成。切回后仍在流式输出。']);
     assert.equal(x.state.backgroundRuns.has('running-1'), false);
+  } finally { x.dom.window.close(); }
+});
+
+test('后台回答在历史详情加载期间结束时不抢回当前对话', async () => {
+  const x = setup();
+  try {
+    const streamStarted = deferred();
+    const historyDetail = deferred();
+    let streamController;
+    const liveResponse = new Response(new ReadableStream({ start(controller) {
+      streamController = controller;
+      streamStarted.resolve();
+    } }), { headers: { 'Content-Type': 'text/event-stream' } });
+    const emit = event => streamController.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`));
+    x.state.conversations = [{ conversation_id: 'history-1', title: '历史对话', updated_at: '2026-11-17T10:00:00' }];
+    x.renderConversationList();
+    x.state.conversationFiles = [file('a')]; x.els.question.value = '后台问题';
+    x.w.fetch = async url => {
+      if (url === '/agent/stream') return liveResponse;
+      if (url === '/agent/conversations/history-1') return historyDetail.promise;
+      if (url.startsWith('/agent/conversations?')) return Response.json({ items: [
+        { conversation_id: 'running-1', title: '后台问题', updated_at: '2026-11-17T10:01:00' },
+        { conversation_id: 'history-1', title: '历史对话', updated_at: '2026-11-17T10:00:00' },
+      ], total: 2, page: 1, page_size: 30 });
+      return Response.json({ items: [], total: 0, page: 1, page_size: 30 });
+    };
+
+    const request = x.submit({ preventDefault() {} });
+    await streamStarted.promise;
+    emit({ type: 'conversation', conversation_id: 'running-1', title: '后台问题' });
+    emit({ type: 'token', text: '部分答案' });
+    await new Promise(resolve => setImmediate(resolve));
+    const loading = x.loadConversation('history-1');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(x.state.conversationLoadTarget, 'history-1');
+    assert.equal(x.state.conversationDetailLoading, true);
+
+    emit({ type: 'done' });
+    streamController.close();
+    await request;
+    assert.equal(x.state.conversationLoadTarget, 'history-1');
+    assert.equal(x.state.conversationId, 'running-1');
+    assert.equal(x.state.conversationDetailLoading, true);
+
+    historyDetail.resolve(Response.json({
+      conversation_id: 'history-1', title: '历史对话',
+      messages: [{ role: 'user', text: '历史问题' }], file_ids: [], files: [],
+    }));
+    await loading;
+    assert.equal(x.state.conversationId, 'history-1');
+    assert.equal(x.els['conversation-title'].textContent, '历史对话');
   } finally { x.dom.window.close(); }
 });
 
