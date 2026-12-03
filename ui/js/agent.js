@@ -17,7 +17,7 @@
         conversationDetailLoading: false, titleEditing: false,
         pickerFiles: new Map(), pickerSelection: new Set(), pickerPage: 1, pickerTotal: 0,
         pickerLoading: false, pickerVersion: 0, pickerController: null,
-        controller: null, currentRun: null, searchTimer: null, toastTimer: null,
+        controller: null, currentRun: null, backgroundRuns: new Map(), titleWatchers: new Map(), searchTimer: null, toastTimer: null,
         followOutput: true, scrollFrame: null, hasStarted: false,
     };
     const icon = name => { const node = document.createElement("i"); node.setAttribute("data-lucide", name); return node; };
@@ -43,7 +43,22 @@
         state.conversationTitle = String(title || "文档研究").trim() || "文档研究";
         els["conversation-title"].textContent = state.conversationTitle;
         if (!state.titleEditing) els["title-input"].value = state.conversationTitle;
-        els["edit-title"].disabled = !state.conversationId || !!state.controller;
+        els["edit-title"].disabled = !state.conversationId || isCurrentConversationBusy();
+    }
+    function backgroundRunFor(conversationId = state.conversationId) {
+        return conversationId ? state.backgroundRuns.get(conversationId) || null : null;
+    }
+    function isCurrentConversationBusy() {
+        return !!state.controller || !!backgroundRunFor();
+    }
+    function detachCurrentRun() {
+        const run = state.currentRun;
+        if (!run) return;
+        run.detached = true;
+        if (run.conversationId) state.backgroundRuns.set(run.conversationId, run);
+        state.currentRun = null;
+        state.controller = null;
+        syncComposer();
     }
     function setTitleEditor(open) {
         state.titleEditing = open;
@@ -60,17 +75,18 @@
     }
     function syncComposer() {
         const running = !!state.controller;
+        const backgroundRun = backgroundRunFor();
+        const busy = running || !!backgroundRun;
         const loadingConversation = state.conversationDetailLoading;
         const hasQuestion = !!els.question.value.trim();
-        els["send-button"].disabled = running || loadingConversation || !hasQuestion;
+        els["send-button"].disabled = busy || loadingConversation || !hasQuestion;
         els["send-button"].classList.toggle("hidden", running);
         els["stop-button"].classList.toggle("hidden", !running);
-        for (const id of ["attach-files", "rail-add-files", "welcome-add-files"]) els[id].disabled = running;
+        for (const id of ["attach-files", "rail-add-files", "welcome-add-files"]) els[id].disabled = busy;
         els["export-chat"].disabled = running || !state.transcript.length;
-        els["composer-guidance"].textContent = running ? "正在查阅资料；你可以随时停止研究" : loadingConversation ? "正在载入历史对话" : state.conversationFiles.length ? `已引用 ${state.conversationFiles.length} 份文档，可继续追问` : "添加文档后，即可开始有据可循的研究";
+        els["composer-guidance"].textContent = running ? "正在查阅资料；你可以随时停止研究" : backgroundRun ? "该对话仍在后台研究；完成后会自动载入回答" : loadingConversation ? "正在载入历史对话" : state.conversationFiles.length ? `已引用 ${state.conversationFiles.length} 份文档，可继续追问` : "添加文档后，即可开始有据可循的研究";
         els["send-button"].title = !hasQuestion ? "请输入研究问题" : !state.conversationFiles.length ? "先选择研究文档" : "发送问题（Ctrl / ⌘ + Enter）";
-        els["edit-title"].disabled = running || loadingConversation || !state.conversationId;
-        els["conversation-list"].querySelectorAll(".conversation-item").forEach(button => { button.disabled = running; });
+        els["edit-title"].disabled = busy || loadingConversation || !state.conversationId;
     }
     function resizeQuestion() {
         els.question.style.height = "auto";
@@ -344,14 +360,35 @@
     function handleEvent(run, event) {
         // 已放弃的请求不能覆盖新对话的状态，也不能写入新对话的 history。
         if (run.discarded || run.terminal) return;
+        if (run.detached) {
+            if (event.type === "conversation") {
+                run.conversationId = event.conversation_id;
+                run.titleGenerationDue = !!event.title_generation_due;
+                state.backgroundRuns.set(run.conversationId, run);
+                renderConversationList();
+                if (run.titleGenerationDue) watchConversationTitle(run, event.title);
+            } else if (event.type === "conversation_title") {
+                run.titleUpdated = true;
+                cancelTitleWatch(event.conversation_id);
+                loadConversations();
+            } else if (event.type === "done" || event.type === "error") {
+                run.terminal = true;
+                run.completed = event.type === "done";
+            }
+            return;
+        }
         switch (event.type) {
             case "conversation":
+                run.conversationId = event.conversation_id;
                 state.conversationId = event.conversation_id;
                 run.titleGenerationDue = !!event.title_generation_due;
                 setConversationTitle(event.title);
                 renderConversationList(); loadConversations();
+                if (run.titleGenerationDue) watchConversationTitle(run, event.title);
                 break;
             case "conversation_title":
+                run.titleUpdated = true;
+                cancelTitleWatch(event.conversation_id);
                 if (event.conversation_id === state.conversationId) setConversationTitle(event.title);
                 loadConversations();
                 break;
@@ -361,12 +398,8 @@
                 const used = Number(event.estimated_request_tokens ?? event.estimated_tokens) || 0;
                 const max = Number(event.max_tokens) || 0;
                 if (max > 0) {
-                    const percent = Math.max(0, Math.min(100, used / max * 100));
-                    els["context-usage"].textContent = `约 ${Math.round(percent)}%`;
-                    els["context-meter"].setAttribute("aria-valuenow", String(Math.round(percent)));
-                    els["context-meter"].setAttribute("aria-valuetext", `估算 ${used.toLocaleString()} / ${max.toLocaleString()} tokens`);
-                    els["context-fill"].style.transform = `scaleX(${percent / 100})`;
-                    els["workspace-note"].textContent = "较早的工具证据会按需整理为记忆，为后续追问保留空间。";
+                    updateContextMeter(used, max, "当前请求");
+                    els["workspace-note"].textContent = "根据本次发送的完整消息用本地 tokenizer 计数，并计入工具定义和输出预留；与模型服务端统计可能略有差异。";
                 }
                 break;
             }
@@ -423,6 +456,7 @@
         const run = { view, question, toolCards: new Map(), startedAt: Date.now(), answerText: "" };
         state.currentRun = run; state.controller = new AbortController();
         const controller = state.controller;
+        run.controller = controller;
         state.transcript.push({ role: "user", text: question });
         els.question.value = ""; resizeQuestion(); renderReferences(); setStatus("正在研究", "running");
         const timer = setInterval(() => { view.elapsed.textContent = `${Math.floor((Date.now() - run.startedAt) / 1000)} 秒`; }, 1000);
@@ -439,22 +473,26 @@
             }
             await consumeStream(run, response);
         } catch (error) {
-            if (run.discarded) return;
+            if (run.discarded || run.detached) return;
             if (error.name === "AbortError") { run.stopped = true; appendEvidenceNote(run, "本次研究已停止，已生成的内容保留在下方"); setStatus("已停止", "idle"); setRunPhase(run, "研究已停止"); }
             else { showError(run, error.message); setStatus("研究中断", "error"); setRunPhase(run, "研究暂时中断"); }
         } finally {
             clearInterval(timer);
             if (run.discarded) return;
+            if (run.detached) {
+                const conversationId = run.conversationId;
+                run.finishedInBackground = true;
+                if (conversationId && state.backgroundRuns.get(conversationId) === run) state.backgroundRuns.delete(conversationId);
+                if (conversationId) await loadConversations();
+                if (conversationId && state.conversationId === conversationId) loadConversation(conversationId, true);
+                return;
+            }
             clearPendingCompaction(run); finishAnswer(run);
             view.elapsed.textContent = `${Math.max(1, Math.round((Date.now() - run.startedAt) / 1000))} 秒`;
             state.transcript.push({ role: "assistant", text: run.answerText || "", outcome: run.failed ? "研究中断" : run.stopped ? "研究已停止" : "" });
-            try { await persistConversation(); }
-            catch (error) { toast(error.message || "对话暂未保存"); }
-            if (run.titleGenerationDue && state.conversationId) {
-                const conversationId = state.conversationId;
-                window.setTimeout(() => refreshConversationTitle(conversationId), 10000);
-            }
-            if (state.currentRun === run) { state.controller = null; state.currentRun = null; syncComposer(); renderConversationList(); }
+            if (state.currentRun === run) { state.controller = null; state.currentRun = null; }
+            syncComposer(); renderConversationList();
+            if (run.conversationId) await loadConversations();
         }
     }
     function clearConversation() {
@@ -468,7 +506,7 @@
         els.question.value = ""; resizeQuestion();
         els["tool-catalog"].querySelectorAll(".used").forEach(row => row.classList.remove("used"));
         els["context-usage"].textContent = "尚未开始"; els["context-fill"].style.transform = "scaleX(0)";
-        els["context-meter"].setAttribute("aria-valuenow", "0"); els["context-meter"].removeAttribute("aria-valuetext");
+        els["context-meter"].hidden = false; els["context-meter"].setAttribute("aria-valuenow", "0"); els["context-meter"].removeAttribute("aria-valuetext");
         els["workspace-note"].textContent = "智能体按需检索章节、表格与原始页图，保留证据，连接上下文。";
         els["jump-latest"].classList.add("hidden"); renderReferences(); renderConversationList(); setStatus("准备就绪"); toggleRail(false); els.question.focus();
     }
@@ -498,7 +536,6 @@
             const button = document.createElement("button"); button.type = "button"; button.className = "conversation-item";
             button.dataset.conversationId = conversation.conversation_id;
             button.setAttribute("aria-current", String(conversation.conversation_id === state.conversationId));
-            button.disabled = !!state.controller;
             const title = document.createElement("span"); title.className = "conversation-item-title";
             title.textContent = conversation.title || "新研究";
             const time = document.createElement("time"); time.dateTime = conversation.updated_at || conversation.created_at || "";
@@ -548,9 +585,11 @@
             }
         }
     }
-    async function loadConversation(conversationId) {
-        if (state.controller) return;
+    async function loadConversation(conversationId, force = false) {
+        if (!force && conversationId === state.conversationId && !state.conversationDetailLoading) return;
+        detachCurrentRun();
         const version = ++state.conversationLoadVersion;
+        const backgroundRun = backgroundRunFor(conversationId);
         state.conversationDetailLoading = true;
         syncComposer();
         try {
@@ -558,6 +597,7 @@
             if (!response.ok) throw new Error(response.status === 404 ? "对话不存在或已删除" : `对话载入失败（${response.status}）`);
             const data = await response.json();
             if (version !== state.conversationLoadVersion) return;
+            if (backgroundRun?.finishedInBackground) return await loadConversation(conversationId, true);
 
             state.conversationId = data.conversation_id;
             state.conversationFiles = Array.isArray(data.files) ? data.files : (data.file_ids || []).map(file_id => ({ file_id, file_name: file_id, available: false }));
@@ -584,10 +624,21 @@
                     }
                 }
             }
-            els["context-usage"].textContent = "历史问答";
-            els["context-fill"].style.transform = "scaleX(0)";
-            els["context-meter"].setAttribute("aria-valuenow", "0");
-            els["workspace-note"].textContent = "已载入历史问答，可继续围绕引用文档提问。";
+            const usage = data.context_usage;
+            if (usage && Number(usage.max_tokens) > 0) {
+                updateContextMeter(usage.estimated_request_tokens ?? usage.estimated_tokens, usage.max_tokens, "最近请求");
+                els["workspace-note"].textContent = "显示最近一次模型请求的本地计数快照，包含系统提示、工具定义、检索结果和输出预留。";
+            } else {
+                els["context-usage"].textContent = "暂无记录";
+                els["context-meter"].hidden = true;
+                els["context-meter"].removeAttribute("aria-valuenow");
+                els["context-meter"].removeAttribute("aria-valuetext");
+                els["context-fill"].style.transform = "scaleX(0)";
+                els["workspace-note"].textContent = "该会话尚无运行时上下文记录，下一次运行后会保存实际请求上下文计数。";
+            }
+            if (backgroundRunFor(data.conversation_id)) {
+                els["workspace-note"].textContent = "该对话仍在后台研究，完成后会自动载入回答。";
+            }
             renderReferences(); setStatus("历史对话已载入");
             syncComposer(); renderConversationList(); toggleRail(false); scrollToBottom(true);
         } catch (error) {
@@ -599,33 +650,56 @@
             }
         }
     }
-    async function persistConversation() {
-        const conversationId = state.conversationId;
-        if (!conversationId) return;
-        const response = await fetch(`/agent/conversations/${encodeURIComponent(conversationId)}`, {
-            method: "PATCH", credentials: "same-origin",
-            headers: { "Content-Type": "application/json", "X-Requested-With": "XMLHttpRequest" },
-            body: JSON.stringify({ messages: state.transcript, file_ids: state.conversationFiles.map(file => file.file_id) }),
-        });
-        if (!response.ok) throw new Error(`对话保存失败（${response.status}）`);
-        const detail = await response.json();
-        if (state.conversationId === conversationId) setConversationTitle(detail.title);
-        await loadConversations();
+    function updateContextMeter(usedValue, maxValue, label = "") {
+        const used = Math.max(0, Number(usedValue) || 0);
+        const max = Math.max(0, Number(maxValue) || 0);
+        if (!max) return;
+        const percent = Math.max(0, Math.min(100, used / max * 100));
+        els["context-meter"].hidden = false;
+        els["context-usage"].textContent = `${label ? `${label} · ` : ""}约 ${Math.round(percent)}%`;
+        els["context-meter"].setAttribute("aria-valuenow", String(Math.round(percent)));
+        els["context-meter"].setAttribute("aria-valuetext", `本地 tokenizer 计算 ${used.toLocaleString()} / ${max.toLocaleString()} tokens`);
+        els["context-fill"].style.transform = `scaleX(${percent / 100})`;
     }
-    async function refreshConversationTitle(conversationId) {
-        try {
-            const response = await fetch(`/agent/conversations/${encodeURIComponent(conversationId)}`, { credentials: "same-origin" });
-            if (!response.ok) return;
-            const detail = await response.json();
-            if (state.conversationId === conversationId) setConversationTitle(detail.title);
-            await loadConversations();
-        } catch {}
+    function cancelTitleWatch(conversationId) {
+        const watcher = state.titleWatchers.get(conversationId);
+        if (watcher) watcher.cancelled = true;
+        state.titleWatchers.delete(conversationId);
+    }
+    function watchConversationTitle(run, previousTitle) {
+        const conversationId = run.conversationId;
+        if (!conversationId || run.titleUpdated) return;
+        cancelTitleWatch(conversationId);
+        const watcher = { cancelled: false };
+        state.titleWatchers.set(conversationId, watcher);
+        const deadline = Date.now() + 30000;
+        return (async () => {
+            while (!watcher.cancelled && Date.now() < deadline) {
+                try {
+                    const response = await fetch(`/agent/conversations/${encodeURIComponent(conversationId)}`, { credentials: "same-origin" });
+                    if (response.ok) {
+                        const detail = await response.json();
+                        if (watcher.cancelled) return;
+                        if (detail.title_edited || (detail.title && detail.title !== previousTitle)) {
+                            if (state.conversationId === conversationId) setConversationTitle(detail.title);
+                            await loadConversations();
+                            cancelTitleWatch(conversationId);
+                            return;
+                        }
+                    }
+                } catch {}
+                await new Promise(resolve => window.setTimeout(resolve, 1000));
+            }
+            if (!watcher.cancelled) await loadConversations();
+            if (state.titleWatchers.get(conversationId) === watcher) state.titleWatchers.delete(conversationId);
+        })();
     }
     async function saveConversationTitle() {
         const title = els["title-input"].value.trim();
         if (!title) { toast("标题不能为空"); els["title-input"].focus(); return; }
         const conversationId = state.conversationId;
         if (!conversationId) return;
+        cancelTitleWatch(conversationId);
         els["save-title"].disabled = true;
         try {
             const response = await fetch(`/agent/conversations/${encodeURIComponent(conversationId)}`, {

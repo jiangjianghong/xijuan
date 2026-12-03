@@ -257,6 +257,17 @@ async def run_agent_stream(payload: AgentRunRequest):
                 event = _parse_sse_event(chunk)
                 if event and event.get("type") == "token":
                     answer_parts.append(str(event.get("text") or ""))
+                if event and event.get("type") == "context_window":
+                    try:
+                        await conversation_service.save_context_usage(
+                            conversation["conversation_id"], event
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "智能体上下文用量持久化失败 conversation_id={} error={}",
+                            conversation["conversation_id"],
+                            exc,
+                        )
                 if event and event.get("type") in {"done", "error"}:
                     terminal_event = chunk
                     answer_outcome = "研究中断" if event["type"] == "error" else None

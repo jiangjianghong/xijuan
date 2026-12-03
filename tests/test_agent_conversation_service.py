@@ -160,6 +160,16 @@ async def test_conversation_list_detail_and_patch_endpoints(conversation_db):
         assert detail.status_code == 200
         assert detail.json()["messages"] == [{"role": "user", "text": "提取付款期限"}]
         assert detail.json()["file_ids"] == []
+        assert detail.json()["context_usage"] is None
+
+        usage = {
+            "estimated_tokens": 220,
+            "estimated_request_tokens": 250,
+            "max_tokens": 1000,
+        }
+        assert await store.save_context_usage(created["conversation_id"], usage) is True
+        detail = await client.get(f"/agent/conversations/{created['conversation_id']}")
+        assert detail.json()["context_usage"] == usage
 
         updated = await client.patch(
             f"/agent/conversations/{created['conversation_id']}",
@@ -220,6 +230,7 @@ async def test_agent_stream_persists_answer_before_sending_terminal_event(conver
         return "合同期限核对"
 
     async def fake_stream_agent(*_args):
+        yield 'data: {"type":"context_window","estimated_tokens":180,"estimated_request_tokens":220,"max_tokens":1000}\n\n'
         yield 'data: {"type":"token","text":"付款期限为 30 天。"}\n\n'
         yield 'data: {"type":"done"}\n\n'
 
@@ -235,6 +246,11 @@ async def test_agent_stream_persists_answer_before_sending_terminal_event(conver
 
     assert [message["role"] for message in conversation["messages"]] == ["user", "assistant"]
     assert conversation["messages"][-1]["text"] == "付款期限为 30 天。"
+    assert conversation["context_usage"] == {
+        "estimated_tokens": 180,
+        "estimated_request_tokens": 220,
+        "max_tokens": 1000,
+    }
     assert '"type":"done"' in chunks[-1]
 
 

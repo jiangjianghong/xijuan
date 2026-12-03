@@ -40,6 +40,7 @@ def _conversation_payload(row: AgentConversation) -> dict[str, Any]:
         "updated_at": row.updated_at.isoformat() if row.updated_at else None,
         "messages": row.messages or [],
         "file_ids": row.file_ids or [],
+        "context_usage": row.context_usage,
     }
 
 
@@ -129,6 +130,39 @@ async def append_assistant_message(
         messages.append(message)
         row.messages = messages
         row.updated_at = datetime.now()
+        await session.commit()
+    return True
+
+
+async def save_context_usage(conversation_id: str, usage: dict[str, Any]) -> bool:
+    """保存智能体按本轮完整请求上下文计算出的用量快照。"""
+    try:
+        estimated_tokens = int(usage.get("estimated_tokens") or 0)
+        estimated_request_tokens = int(
+            usage.get("estimated_request_tokens", estimated_tokens) or 0
+        )
+        max_tokens = int(usage.get("max_tokens") or 0)
+    except (AttributeError, TypeError, ValueError):
+        return False
+    if estimated_tokens < 0 or estimated_request_tokens < 0 or max_tokens <= 0:
+        return False
+
+    snapshot = {
+        "estimated_tokens": estimated_tokens,
+        "estimated_request_tokens": estimated_request_tokens,
+        "max_tokens": max_tokens,
+    }
+    async with get_session_factory()() as session:
+        row = (
+            await session.execute(
+                select(AgentConversation)
+                .where(AgentConversation.conversation_id == conversation_id)
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            return False
+        row.context_usage = snapshot
         await session.commit()
     return True
 
@@ -223,7 +257,10 @@ async def _request_title(questions: list[str]) -> str | None:
         "messages": [
             {
                 "role": "system",
-                "content": "请根据用户提出的问题概括一个简洁、具体的中文对话标题。仅输出标题，不加引号、不解释。",
+                "content": (
+                    "请只根据用户提出的问题概括一个简洁、具体的中文对话标题，优先提炼主题，"
+                    "不要照抄完整问题。仅输出标题，不加引号、不解释。"
+                ),
             },
             {
                 "role": "user",

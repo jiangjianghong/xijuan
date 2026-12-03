@@ -148,6 +148,7 @@ async def init_database() -> None:
 
         # 自动补充新列（仅当列不存在时添加）
         migrations = [
+            ("agent_conversation", "context_usage", "JSON NULL"),
             ("extraction_field", "table_match_keywords", "JSON"),
             ("extraction_field", "table_match_max_results", "INT"),
             ("files", "type_id", "VARCHAR(64) NOT NULL DEFAULT 'default'"),

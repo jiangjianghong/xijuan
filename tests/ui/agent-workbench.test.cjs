@@ -14,7 +14,7 @@ function setup() {
   w.matchMedia = () => ({ matches: false, addEventListener() {} });
   w.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
   w.HTMLDialogElement.prototype.close = function () { this.open = false; this.dispatchEvent(new w.Event('close')); };
-  w.eval(script.replace(/\}\)\(\);\s*$/, 'window.agentTest = { state, els, handleEvent, createAssistantMessage, renderReferences, renderAnswer, submit, clearConversation, consumeStream, loadFiles, loadConversations, loadConversation, saveConversationTitle, addSelectedFiles, syncComposer, removeFile }; })();'));
+  w.eval(script.replace(/\}\)\(\);\s*$/, 'window.agentTest = { state, els, handleEvent, createAssistantMessage, renderReferences, renderAnswer, submit, clearConversation, consumeStream, loadFiles, loadConversations, loadConversation, saveConversationTitle, watchConversationTitle, renderConversationList, addSelectedFiles, syncComposer, removeFile }; })();'));
   return { dom, w, ...w.agentTest };
 }
 const file = (id, name = `研究文档${id}.pdf`) => ({ file_id: id, file_name: name, create_time: '2026-11-17T10:00:00' });
@@ -70,7 +70,7 @@ test('SSE 分块解析保留中文、工具结果、历史和最终 Markdown', a
     assert.equal(x.els['chat-inner'].querySelector('.tool-state').textContent, '已完成');
     assert.equal(x.els['chat-inner'].querySelector('.tool-name').textContent, '表格精读');
     assert.equal(x.els['chat-inner'].querySelectorAll('.answer-text table td').length, 2);
-    assert.equal(x.els['context-usage'].textContent, '约 50%');
+    assert.equal(x.els['context-usage'].textContent, '当前请求 · 约 50%');
     assert.equal(x.state.history.length, 2);
     assert.equal(x.state.controller, null);
     assert.equal(x.els['export-chat'].disabled, false);
@@ -80,11 +80,10 @@ test('SSE 分块解析保留中文、工具结果、历史和最终 Markdown', a
   } finally { x.dom.window.close(); }
 });
 
-test('新会话 SSE 返回 ID 和标题，完成后保存问答并更新最近对话', async () => {
+test('新会话 SSE 返回 ID 和标题，服务端完成持久化后更新最近对话', async () => {
   const x = setup();
   try {
     x.state.conversationFiles = [file('a')]; x.els.question.value = '核对付款期限';
-    let saved;
     x.w.fetch = async (url, options = {}) => {
       if (url === '/agent/stream') return stream([
         { type: 'conversation', conversation_id: 'conversation-1', title: '核对付款期限', title_generation_due: true },
@@ -93,19 +92,15 @@ test('新会话 SSE 返回 ID 和标题，完成后保存问答并更新最近�
         { type: 'history_state', messages: [{ role: 'user', content: '核对付款期限' }, { role: 'assistant', content: '期限为 30 天。' }] },
         { type: 'done' },
       ]);
-      if (options.method === 'PATCH') {
-        saved = JSON.parse(options.body);
-        return Response.json({ conversation_id: 'conversation-1', title: '付款期限核对' });
-      }
+      if (url === '/agent/conversations/conversation-1') return Response.json({ title: '付款期限核对', title_edited: false });
       return Response.json({ items: [{ conversation_id: 'conversation-1', title: '付款期限核对', updated_at: '2026-11-17T10:00:00' }], total: 1, page: 1, page_size: 30 });
     };
 
     await x.submit({ preventDefault() {} });
     assert.equal(x.state.conversationId, 'conversation-1');
     assert.equal(x.els['conversation-title'].textContent, '付款期限核对');
-    assert.equal(saved.messages.length, 2);
-    assert.equal(saved.messages[1].text, '期限为 30 天。');
-    assert.deepEqual(saved.file_ids, ['a']);
+    assert.equal(x.state.transcript.length, 2);
+    assert.equal(x.state.transcript[1].text, '期限为 30 天。');
   } finally { x.dom.window.close(); }
 });
 
@@ -124,6 +119,7 @@ test('历史对话可恢复问答和引用，并通过标题编辑接口固定�
       if (url.startsWith('/agent/conversations/conversation-2')) return Response.json({
         conversation_id: 'conversation-2', title: '提取付款期限', title_edited: false,
         messages, file_ids: ['a'], files: [file('a')],
+        context_usage: { estimated_tokens: 220, estimated_request_tokens: 250, max_tokens: 1000 },
       });
       return Response.json({ items: [{ conversation_id: 'conversation-2', title: '供应商付款期限', updated_at: '2026-11-17T10:00:00' }], total: 1, page: 1, page_size: 30 });
     };
@@ -132,12 +128,76 @@ test('历史对话可恢复问答和引用，并通过标题编辑接口固定�
     assert.equal(x.state.history.length, 2);
     assert.equal(x.state.conversationFiles[0].file_id, 'a');
     assert.equal(x.els['chat-inner'].querySelectorAll('.message').length, 2);
+    assert.equal(x.els['context-meter'].getAttribute('aria-valuenow'), '25');
+    assert.equal(x.els['context-meter'].hidden, false);
+    assert.match(x.els['context-usage'].textContent, /最近请求/);
     x.els['edit-title'].click();
     assert.equal(x.els['title-input'].classList.contains('hidden'), false);
     x.els['title-input'].value = '供应商付款期限';
     await x.saveConversationTitle();
     assert.equal(x.els['conversation-title'].textContent, '供应商付款期限');
     assert.equal(x.els['edit-title'].disabled, false);
+  } finally { x.dom.window.close(); }
+});
+
+test('AI 运行期间历史列表仍可点击，旧流不会覆盖已载入的会话', async () => {
+  const x = setup();
+  try {
+    const pendingStream = deferred();
+    x.state.conversations = [{ conversation_id: 'history-1', title: '历史对话', updated_at: '2026-11-17T10:00:00' }];
+    x.renderConversationList();
+    x.state.conversationFiles = [file('a')]; x.els.question.value = '正在研究的问题';
+    x.w.fetch = async url => {
+      if (url === '/agent/stream') return pendingStream.promise;
+      if (url === '/agent/conversations/history-1') return Response.json({
+        conversation_id: 'history-1', title: '历史对话', messages: [{ role: 'user', text: '历史问题' }],
+        file_ids: [], files: [], context_usage: null,
+      });
+      return Response.json({ items: [], total: 0, page: 1, page_size: 30 });
+    };
+
+    const request = x.submit({ preventDefault() {} });
+    const run = x.state.currentRun;
+    const historyButton = x.els['conversation-list'].querySelector('[data-conversation-id="history-1"]');
+    assert.equal(historyButton.disabled, false);
+    historyButton.click();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(run.detached, true);
+    assert.equal(x.state.conversationId, 'history-1');
+    assert.equal(x.els['conversation-title'].textContent, '历史对话');
+    assert.equal(x.els['context-usage'].textContent, '暂无记录');
+    assert.equal(x.els['context-meter'].hidden, true);
+
+    pendingStream.resolve(stream([
+      { type: 'conversation', conversation_id: 'running-1', title: '正在研究的问题', title_generation_due: false },
+      { type: 'token', text: '不应出现在历史对话中' },
+      { type: 'done' },
+    ]));
+    await request;
+    assert.equal(x.state.conversationId, 'history-1');
+    assert.deepEqual(x.state.transcript.map(item => item.text), ['历史问题']);
+    assert.doesNotMatch(x.els['chat-inner'].textContent, /不应出现在历史对话中/);
+    assert.equal(x.state.backgroundRuns.has('running-1'), false);
+  } finally { x.dom.window.close(); }
+});
+
+test('标题异步生成晚于回答时会轮询详情并更新当前标题', async () => {
+  const x = setup();
+  try {
+    let detailCalls = 0;
+    x.state.conversationId = 'conversation-title';
+    x.w.setTimeout = callback => { queueMicrotask(callback); return 1; };
+    x.w.fetch = async url => {
+      if (url === '/agent/conversations/conversation-title') {
+        detailCalls++;
+        return Response.json({ title: detailCalls < 2 ? '首问生成的规则标题' : '付款期限核对', title_edited: false });
+      }
+      return Response.json({ items: [{ conversation_id: 'conversation-title', title: '付款期限核对' }], total: 1, page: 1, page_size: 30 });
+    };
+
+    await x.watchConversationTitle({ conversationId: 'conversation-title' }, '首问生成的规则标题');
+    assert.equal(detailCalls, 2);
+    assert.equal(x.els['conversation-title'].textContent, '付款期限核对');
   } finally { x.dom.window.close(); }
 });
 

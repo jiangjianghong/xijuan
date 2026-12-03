@@ -53,6 +53,7 @@ class AgentConversation(Base):
     questions: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
     messages: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
     file_ids: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    context_usage: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, default=func.now(), onupdate=func.now(), index=True
