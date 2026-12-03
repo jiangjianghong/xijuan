@@ -153,6 +153,7 @@ PDF 上传
   - [4.7 POST /extraction/test/stream 字段提取流式调试](#4-7-post-/extraction/test/stream-字段提取流式调试)
   - [4.8 GET /extraction/fields/{field_id}/versions 查询字段全部版本](#4-8-get-/extraction/fields/fieldid/versions-查询字段全部版本)
   - [4.9 GET /extraction/fields/{field_id}/versions/{version} 查询指定版本](#4-9-get-/extraction/fields/fieldid/versions/version-查询指定版本)
+  - [4.10 PATCH /extraction/fields/{field_id}/versions/{version}/name 修改字段版本名称](#4-10-patch-/extraction/fields/fieldid/versions/version/name-修改字段版本名称)
 - [5. 逻辑分析接口 /analysis](#5-逻辑分析接口-/analysis)
   - [5.1 GET /analysis/rules 查询分析规则](#5-1-get-/analysis/rules-查询分析规则)
   - [5.2 POST /analysis/rules 新增/更新分析规则](#5-2-post-/analysis/rules-新增/更新分析规则)
@@ -164,6 +165,7 @@ PDF 上传
   - [5.8 GET /analysis/tasks/{task_id} 查询独立分析任务](#5-8-get-/analysis/tasks/taskid-查询独立分析任务)
   - [5.9 GET /analysis/rules/{rule_id}/versions 查询规则版本列表](#5-9-get-/analysis/rules/ruleid/versions-查询规则版本列表)
   - [5.10 GET /analysis/rules/{rule_id}/versions/{version} 查询规则版本详情](#5-10-get-/analysis/rules/ruleid/versions/version-查询规则版本详情)
+  - [5.11 PATCH /analysis/rules/{rule_id}/versions/{version}/name 修改规则版本名称](#5-11-patch-/analysis/rules/ruleid/versions/version/name-修改规则版本名称)
 - [6. 文档类型接口 /doctype](#6-文档类型接口-/doctype)
   - [6.1 GET /doctype/list 查询文档类型列表](#6-1-get-/doctype/list-查询文档类型列表)
   - [6.2 POST /doctype 新增/更新文档类型](#6-2-post-/doctype-新增/更新文档类型)
@@ -490,6 +492,7 @@ curl -X POST 'http://localhost:5019/file/FILE_ID/retry/analyzing?mode=sync' \
 | POST | `/extraction/fields` | [4.3 POST /extraction/fields 新增字段 / 新版本 / 修改指定版本](#4-3-post-/extraction/fields-新增字段-/-新版本-/-修改指定版本) | 是 |
 | GET | `/extraction/fields/{field_id}/versions` | [4.8 GET /extraction/fields/{field_id}/versions 查询字段全部版本](#4-8-get-/extraction/fields/fieldid/versions-查询字段全部版本) | 是 |
 | GET | `/extraction/fields/{field_id}/versions/{version}` | [4.9 GET /extraction/fields/{field_id}/versions/{version} 查询指定版本](#4-9-get-/extraction/fields/fieldid/versions/version-查询指定版本) | 是 |
+| PATCH | `/extraction/fields/{field_id}/versions/{version}/name` | [4.10 PATCH /extraction/fields/{field_id}/versions/{version}/name 修改字段版本名称](#4-10-patch-/extraction/fields/fieldid/versions/version/name-修改字段版本名称) | 是 |
 | DELETE | `/extraction/fields/{field_id}` | [4.4 DELETE /extraction/fields/{field_id} 删除字段配置](#4-4-delete-/extraction/fields/fieldid-删除字段配置) | 是 |
 | GET | `/extraction/fields/{field_id}/check` | [4.5 GET /extraction/fields/{field_id}/check 检查字段 ID 是否存在](#4-5-get-/extraction/fields/fieldid/check-检查字段-id-是否存在) | 是 |
 | POST | `/extraction/test` | [4.6 POST /extraction/test 字段提取同步调试](#4-6-post-/extraction/test-字段提取同步调试) | 是 |
@@ -498,6 +501,7 @@ curl -X POST 'http://localhost:5019/file/FILE_ID/retry/analyzing?mode=sync' \
 | POST | `/analysis/rules` | [5.2 POST /analysis/rules 新增/更新分析规则](#5-2-post-/analysis/rules-新增/更新分析规则) | 是 |
 | GET | `/analysis/rules/{rule_id}/versions` | [5.9 GET /analysis/rules/{rule_id}/versions 查询规则版本列表](#5-9-get-/analysis/rules/ruleid/versions-查询规则版本列表) | 是 |
 | GET | `/analysis/rules/{rule_id}/versions/{version}` | [5.10 GET /analysis/rules/{rule_id}/versions/{version} 查询规则版本详情](#5-10-get-/analysis/rules/ruleid/versions/version-查询规则版本详情) | 是 |
+| PATCH | `/analysis/rules/{rule_id}/versions/{version}/name` | [5.11 PATCH /analysis/rules/{rule_id}/versions/{version}/name 修改规则版本名称](#5-11-patch-/analysis/rules/ruleid/versions/version/name-修改规则版本名称) | 是 |
 | DELETE | `/analysis/rules/{rule_id}` | [5.3 DELETE /analysis/rules/{rule_id} 删除分析规则](#5-3-delete-/analysis/rules/ruleid-删除分析规则) | 是 |
 | GET | `/analysis/rules/{rule_id}/check` | [5.4 GET /analysis/rules/{rule_id}/check 检查规则 ID 是否存在](#5-4-get-/analysis/rules/ruleid/check-检查规则-id-是否存在) | 是 |
 | POST | `/analysis/test` | [5.5 POST /analysis/test 逻辑分析同步调试](#5-5-post-/analysis/test-逻辑分析同步调试) | 是 |
@@ -2146,6 +2150,8 @@ curl 'http://localhost:5019/extraction/fields?type_id=financial_report' \
 |---|---|---|
 | `version` | integer | 当前最新版本，至少 1 |
 | `available_versions` | integer[] | 可用版本号升序；未迁移的旧记录至少返回当前版本 |
+| `default_version` | integer/null | 固定默认版本；null 表示动态跟随最新 |
+| `version_names` | object | 版本号到名称的映射，键为字符串版本号，值为版本名称或 null；旧记录无名称时可能为空对象 |
 | `created_at`、`updated_at` | string/null | 字段主记录的创建 / 更新时间，ISO 日期时间 |
 
 实际实现边界：列表构造 `ExtractionFieldResponse` 时没有传入 `extra_params`，因此本接口该键返回默认 `null`；要读取保存的完整指标模型参数，请读取 4.8 / 4.9 的 `config.extra_params`。列表不是所有历史配置的快照。
@@ -2153,7 +2159,7 @@ curl 'http://localhost:5019/extraction/fields?type_id=financial_report' \
 响应示例（仅展示关键字段，其余字段仍按 4.3 返回）：
 
 ```json
-{"code":200,"message":"success","data":[{"field_id":"company_name","type_id":"financial_report","field_name":"公司名称","source_type":"text","enabled":1,"priority":0,"use_llm":1,"empty_retry_enabled":false,"empty_retry_count":2,"search_type":"context","search_config":{"keywords":["公司名称"]},"text_extract_prompt":"提取公司名称：<search_result>公司名称</search_result>","is_advanced":0,"depend_fields":null,"extra_params":null,"version":2,"available_versions":[1,2],"created_at":"2026-11-01T09:00:00","updated_at":"2026-11-25T09:00:00"}]}
+{"code":200,"message":"success","data":[{"field_id":"company_name","type_id":"financial_report","field_name":"公司名称","source_type":"text","enabled":1,"priority":0,"use_llm":1,"empty_retry_enabled":false,"empty_retry_count":2,"search_type":"context","search_config":{"keywords":["公司名称"]},"text_extract_prompt":"提取公司名称：<search_result>公司名称</search_result>","is_advanced":0,"depend_fields":null,"extra_params":null,"version":2,"available_versions":[1,2],"default_version":null,"version_names":{"1":"初始版","2":"2026 年报正式版"},"created_at":"2026-11-01T09:00:00","updated_at":"2026-11-25T09:00:00"}]}
 ```
 
 ### 4.3 `POST /extraction/fields` 新增字段 / 新版本 / 修改指定版本
@@ -2167,6 +2173,7 @@ curl 'http://localhost:5019/extraction/fields?type_id=financial_report' \
 | `field_id` | string | 是 | 无 | `^[a-zA-Z0-9_]+$`，最长 100 |
 | `type_id` | string | 否 | `"default"` | `^[a-zA-Z0-9_-]+$`，最长 64 |
 | `version` | integer/null | 否 | `null` | 严格正整数，不能传字符串、布尔值；省略 / null：新字段建 V1，已存在字段建最新号 + 1；指定：修改已有版本，不能借此跳号新增 |
+| `version_name` | string/null | 否 | `null` | 版本名称，最长 200 字符；创建新版本时随配置保存，修改已有版本时传入则同步修改名称，省略则保留原名称；首尾空白会被去除。名称仅用于识别，版本选择仍使用整数 `version` |
 | `field_name` | string | 是 | 无 | 显示名，最长 200；模型未设置最小长度 |
 | `source_type` | string | 是 | 无 | `table` / `text` / `vl` |
 | `enabled` | integer | 否 | `1` | 运行时启用标记；该模型未声明 0/1 数值范围 |
@@ -2208,12 +2215,12 @@ VL 来源请求字段：
 | `vl_system_prompt` | string/null | `null` | 视觉模型 system prompt |
 | `vl_extract_prompt` | string/null | `null` | vl 时必填，必须含 reason 和 value 字样（大小写不敏感）；服务器追加先 reason 后 value 的输出约束 |
 
-版本行为：新增 Vn 更新主表最新配置；修改历史 V1 不会把 V1 升为最新。文件任务使用其选定配置版本，保存新配置不自动执行任务。历史版本可原位修改，因此版本号代表可选配置版本，并不保证内容永远不可变。
+版本行为：新增 Vn 更新主表最新配置；修改历史 V1 不会把 V1 升为最新。文件任务使用其选定配置版本，保存新配置不自动执行任务。历史版本可原位修改，因此版本号代表可选配置版本，并不保证内容永远不可变。请求体中的 `version_name` 是该版本的名称；列表接口用 `version_names` 映射返回，历史列表和单版本查询用 `name` 返回。
 
 text 配置 `field.json` 示例：
 
 ```json
-{"field_id":"company_name","type_id":"financial_report","field_name":"公司名称","source_type":"text","search_type":"context","search_config":{"keywords":["公司名称"],"context_before":50,"context_after":200,"max_results":3},"text_extract_prompt":"提取公司名称：<search_result>公司名称</search_result>，输出 reason、value、pages。","empty_retry_enabled":true,"empty_retry_count":2,"extra_params":{"temperature":0.1}}
+{"field_id":"company_name","type_id":"financial_report","field_name":"公司名称","version_name":"年报正式版","source_type":"text","search_type":"context","search_config":{"keywords":["公司名称"],"context_before":50,"context_after":200,"max_results":3},"text_extract_prompt":"提取公司名称：<search_result>公司名称</search_result>，输出 reason、value、pages。","empty_retry_enabled":true,"empty_retry_count":2,"extra_params":{"temperature":0.1}}
 ```
 
 table 配置示例（匹配词与占位符 label 分别设置）：
@@ -2438,13 +2445,14 @@ curl 'http://localhost:5019/extraction/fields/company_name/versions' \
 | `latest_version` | integer | 当前最新版本号 |
 | `versions` | object[] | 按 version 降序，不分页 |
 | `versions[].version` | integer | 历史版本号 |
+| `versions[].name` | string/null | 该版本名称；未命名时为 null |
 | `versions[].config` | object | 对应保存的完整字段配置，结构同 4.3；旧记录回退生成的 config 可能另带 version |
 | `versions[].created_at`、`updated_at` | string/null | 该版本的时间戳 |
 
 响应示例（config 只展示关键字段）：
 
 ```json
-{"code":200,"message":"success","data":{"field_id":"company_name","latest_version":2,"versions":[{"version":2,"config":{"field_id":"company_name","type_id":"financial_report","field_name":"公司名称","source_type":"text","search_type":"context","search_config":{"keywords":["公司名称"]},"text_extract_prompt":"提取名称：<search_result>公司名称</search_result>","extra_params":{"temperature":0.1}},"created_at":"2026-11-25T09:00:00","updated_at":"2026-11-25T09:00:00"}]}}
+{"code":200,"message":"success","data":{"field_id":"company_name","latest_version":2,"versions":[{"version":2,"name":"2026 年报正式版","config":{"field_id":"company_name","type_id":"financial_report","field_name":"公司名称","source_type":"text","search_type":"context","search_config":{"keywords":["公司名称"]},"text_extract_prompt":"提取名称：<search_result>公司名称</search_result>","extra_params":{"temperature":0.1}},"created_at":"2026-11-25T09:00:00","updated_at":"2026-11-25T09:00:00"}]}}
 ```
 
 不存在字段返回 HTTP 404 `字段配置不存在`。旧主记录没有版本行时，以主记录合成一条当前版本。
@@ -2465,12 +2473,29 @@ curl 'http://localhost:5019/extraction/fields/company_name/versions/1' \
 |---|---|---|
 | `field_id` | string | 字段 ID |
 | `version` | integer | 所查版本 |
+| `name` | string/null | 该版本名称；未命名时为 null |
 | `config` | object | 该版本完整配置，字段同 4.3；旧主记录可回退提供当前版本 |
 
 响应示例（config 为节选）：
 
 ```json
-{"code":200,"message":"success","data":{"field_id":"company_name","version":1,"config":{"field_id":"company_name","type_id":"financial_report","field_name":"公司名称","source_type":"text","search_type":"context","search_config":{"keywords":["公司名称"]},"text_extract_prompt":"提取名称：<search_result>公司名称</search_result>"}}}
+{"code":200,"message":"success","data":{"field_id":"company_name","version":1,"name":"初始版","config":{"field_id":"company_name","type_id":"financial_report","field_name":"公司名称","source_type":"text","search_type":"context","search_config":{"keywords":["公司名称"]},"text_extract_prompt":"提取名称：<search_result>公司名称</search_result>"}}}
+```
+
+### 4.10 `PATCH /extraction/fields/{field_id}/versions/{version}/name` 修改字段版本名称
+
+只修改版本名称，不改动该版本配置。名称通过 JSON 请求体中的 `name` 传入，最长 200 字符；首尾空白会被去除。
+
+```bash
+curl -X PATCH 'http://localhost:5019/extraction/fields/company_name/versions/2/name' \
+  -H 'Authorization: Bearer <API_KEY>' -H 'Content-Type: application/json' \
+  -d '{"name":"2026 年报正式版"}'
+```
+
+成功响应：`data` 包含 `field_id`、`version`、`name`。字段或版本不存在返回 HTTP 404；名称超长或请求体不合法返回 HTTP 422。
+
+```json
+{"code":200,"message":"success","data":{"field_id":"company_name","version":2,"name":"2026 年报正式版"}}
 ```
 
 ---
@@ -2526,6 +2551,8 @@ curl "http://localhost:5019/analysis/rules?type_id=financial_report" -H 'Authori
       "priority": 0,
       "version": 1,
       "available_versions": [1],
+      "default_version": null,
+      "version_names": {"1": "财报基础版"},
       "created_at": "2026-08-07T09:00:00",
       "updated_at": "2026-08-07T09:00:00"
     }
@@ -2547,13 +2574,15 @@ curl "http://localhost:5019/analysis/rules?type_id=financial_report" -H 'Authori
 | `enabled/priority` | integer | 启用标志/排序值 |
 | `version` | integer | 最新配置版本，至少 1 |
 | `available_versions` | integer[] | 已有快照版本升序；无子表行的旧数据回退当前版本 |
+| `default_version` | integer/null | 固定默认版本；null 表示动态跟随最新 |
+| `version_names` | object | 版本号到名称的映射，键为字符串版本号，值为版本名称或 null；旧记录无名称时可能为空对象 |
 | `created_at/updated_at` | datetime string/null | 创建/更新时间 |
 
 列表不分页，不过滤 enabled，也不检查 type_id 是否存在；无匹配时 data=[]。同 priority 项的相对顺序未进一步保证。
 
 ### 5.2 `POST /analysis/rules` 新增/更新分析规则
 
-按 `rule_id` 保存完整规则配置。首次创建 V1；已存在且省略 `version` 时新增下一版本；显式指定 `version` 时修改该版本。修改历史版本不覆盖最新配置；修改最新版本会同步当前配置。此接口不是局部 PATCH，未传的可选字段使用 schema 默认值。若同 ID 已存在且属于其它 `type_id`，返回 409。修改规则不会自动重跑历史文件；需要调用 `/file/{file_id}/retry/analyzing`。
+按 `rule_id` 保存完整规则配置。首次创建 V1；已存在且省略 `version` 时新增下一版本；显式指定 `version` 时修改该版本。可通过可选 `version_name` 设置本次写入版本的名称（最长 200 字符，首尾空白会被去除）；指定已有 `version` 修改时，省略 `version_name` 会保留原名称。版本名称只用于识别，任务仍通过整数版本号选择配置。修改历史版本不覆盖最新配置；修改最新版本会同步当前配置。此接口不是局部 PATCH，未传的可选字段使用 schema 默认值。若同 ID 已存在且属于其它 `type_id`，返回 409。修改规则不会自动重跑历史文件；需要调用 `/file/{file_id}/retry/analyzing`。
 
 | 项 | 说明 |
 |---|---|
@@ -2570,6 +2599,7 @@ curl "http://localhost:5019/analysis/rules?type_id=financial_report" -H 'Authori
 | `rule_id` | string | 是 | 无 | 规则 ID，`^[a-zA-Z0-9_]+$`，最长 100，全局唯一 |
 | `type_id` | string | 否 | `default` | 文档类型 ID，`^[a-zA-Z0-9_-]+$`，最长 64 |
 | `version` | integer/null | 否 | `null` | 严格正整数，不接受布尔、字符串；缺省新增下一版本，指定则修改已有版本 |
+| `version_name` | string/null | 否 | `null` | 版本名称，最长 200 字符；创建新版本时随配置保存，修改已有版本时传入则同步修改名称，省略则保留原名称；首尾空白会被去除。版本选择仍使用整数 `version` |
 | `rule_name` | string | 是 | 无 | 规则显示名，最长 200 |
 | `rule_type` | string | 是 | 无 | `judge` / `calc` / `custom` |
 | `expression` | string | 是 | 无 | 表达式或提示词，非空时必须包含至少一个 `<field_result>字段ID</field_result>` |
@@ -2617,6 +2647,7 @@ calc 示例：
   "rule_id": "profit_margin",
   "type_id": "financial_report",
   "rule_name": "净利率",
+  "version_name": "年报正式版",
   "rule_type": "calc",
   "expression": "<field_result>net_profit</field_result> / <field_result>revenue</field_result> * 100",
   "depend_fields": ["net_profit", "revenue"],
@@ -3248,6 +3279,7 @@ curl 'http://localhost:5019/analysis/tasks/b8d67f3b0d3f4c3d9f6b1c2a4e5f6789' -H 
 | `latest_version` | integer | 最新版本，至少 1 |
 | `versions` | object[] | 倒序版本列表 |
 | `versions[].version` | integer | 快照版本 |
+| `versions[].name` | string/null | 该版本名称；未命名时为 null |
 | `versions[].config` | object | 完整规则配置，字段见 5.2；可能含旧配置值 |
 | `versions[].created_at/updated_at` | datetime string/null | 版本创建/最后修改时间 |
 
@@ -3267,6 +3299,7 @@ curl 'http://localhost:5019/analysis/rules/profit_margin/versions' -H 'Authoriza
     "versions": [
       {
         "version": 1,
+        "name": "财报基础版",
         "config": {
           "rule_id": "profit_margin",
           "type_id": "financial_report",
@@ -3304,6 +3337,7 @@ curl 'http://localhost:5019/analysis/rules/profit_margin/versions' -H 'Authoriza
 |---|---|---|
 | `rule_id` | string | 规则 ID |
 | `version` | integer | 所查版本 |
+| `name` | string/null | 该版本名称；未命名时为 null |
 | `config` | object | 完整规则配置快照，字段同 5.2 |
 
 ```bash
@@ -3319,6 +3353,7 @@ curl 'http://localhost:5019/analysis/rules/profit_margin/versions/1' -H 'Authori
   "data": {
     "rule_id": "profit_margin",
     "version": 1,
+    "name": "财报基础版",
     "config": {
       "rule_id": "profit_margin",
       "type_id": "financial_report",
@@ -3342,6 +3377,22 @@ curl 'http://localhost:5019/analysis/rules/profit_margin/versions/1' -H 'Authori
 ```
 
 规则或该版本不存在返回 HTTP 404；两个版本查询接口均无副作用。config 通常保存 5.2 中除 version 外的完整配置；旧数据回退生成的 config 可能额外带 version。版本号以外层 version 为准。
+
+### 5.11 `PATCH /analysis/rules/{rule_id}/versions/{version}/name` 修改规则版本名称
+
+只修改版本名称，不改动该版本配置。名称通过 JSON 请求体中的 `name` 传入，最长 200 字符；首尾空白会被去除。
+
+```bash
+curl -X PATCH 'http://localhost:5019/analysis/rules/profit_margin/versions/1/name' \
+  -H 'Authorization: Bearer <API_KEY>' -H 'Content-Type: application/json' \
+  -d '{"name":"财报基础版"}'
+```
+
+成功响应：`data` 包含 `rule_id`、`version`、`name`。规则或版本不存在返回 HTTP 404；名称超长或请求体不合法返回 HTTP 422。
+
+```json
+{"code":200,"message":"success","data":{"rule_id":"profit_margin","version":1,"name":"财报基础版"}}
+```
 
 ## 6. 文档类型接口 `/doctype`
 

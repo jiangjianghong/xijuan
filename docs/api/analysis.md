@@ -44,6 +44,15 @@ _data 为数组，每个元素：_
 | updated_at | string | 是 | 更新时间 |
 <!-- /AUTOGEN:response -->
 
+**版本元数据**
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| version | integer | 当前最新版本号，至少为 1。 |
+| available_versions | integer[] | 可用版本号，升序。 |
+| default_version | integer/null | 固定默认版本；null 表示动态跟随最新版本。 |
+| version_names | object | 版本号到名称的映射；键为字符串版本号，值为名称或 null，例如 `{"1":"初始版","2":"正式版"}`。 |
+
 **状态码 / 错误**
 
 | 状态码 | 触发条件 | 响应体 |
@@ -77,11 +86,19 @@ _data 为数组，每个元素：_
 | priority | integer | 否 | 0 | 执行优先级（升序）。 |
 <!-- /AUTOGEN:request-body -->
 
+**版本控制字段**（与完整规则配置一起放在 JSON 请求体中）
+
+| 字段 | 类型 | 必填 | 默认 | 说明 |
+|---|---|:--:|---|---|
+| version | integer/null | 否 | null | 严格正整数。省略或传 null：新规则创建 V1，已有规则创建下一版本；传已有版本号则修改该版本的完整配置。 |
+| version_name | string/null | 否 | null | 本次写入版本的名称，最长 200 字符，首尾空白会被去除。创建新版本时设置名称；修改已有版本时传入则更新名称，省略则保留原名称。版本选择仍使用整数 version。 |
+
 ```jsonc
 {
   "rule_id": "assets_positive",
   "type_id": "financial_report",
   "rule_name": "资产为正",
+  "version_name": "财报正式版",
   "rule_type": "calc",
   "expression": "<field_result>total_assets</field_result> > 0",
   "depend_fields": ["total_assets"]
@@ -117,6 +134,8 @@ _data 为数组，每个元素：_
 | rule_id | string | 是 | 规则 ID |
 <!-- /AUTOGEN:response -->
 
+版本保存成功时，`data.version` 为本次新建或修改的版本号，`data.latest_version` 为保存后的最新版本号。响应不回显版本名称；名称保存后可通过规则列表的 `version_names` 或历史版本接口的 `name` 读取。
+
 **状态码 / 错误**
 
 | 状态码 | 触发条件 | 响应体 |
@@ -126,6 +145,28 @@ _data 为数组，每个元素：_
 | 422 | `expression` 缺 `<field_result>` 占位符 / 启用 `web_search` 时的校验失败 | Pydantic 错误体 |
 
 > `system_prompt` 对 `judge` / `custom` 生效；`calc` 用 `numexpr` 计算，结果按 `analysis.calc_precision`（默认 2 位）保留小数。`custom` 走 LLM 自由生成，要求先输出 reason 再输出 value（返回 `{reason, value}`），`is_formatted=1` 时 `value` 为按 `output_schema` 组织的结构化 JSON 字符串；开启格式化但 `output_schema` 为空 / 结构非法 → **422**。
+
+## 规则版本查询与命名
+
+规则版本接口如下，均需有效凭证：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/analysis/rules/{rule_id}/versions` | 查询版本列表；每个版本含 `version`、`name`、`config`、`created_at`、`updated_at`。 |
+| GET | `/analysis/rules/{rule_id}/versions/{version}` | 查询指定版本；`name` 与 `config` 位于 `data` 顶层。 |
+| PATCH | `/analysis/rules/{rule_id}/versions/{version}/name` | 仅修改版本名称，请求体为 `{"name":"财报正式版"}`；名称最长 200 字符。 |
+| PUT | `/analysis/rules/{rule_id}/default-version` | 设置长期默认版本；请求体为 `{"version":2}`，传 null 表示跟随最新。 |
+| DELETE | `/analysis/rules/{rule_id}/versions/{version}` | 删除可删除的历史版本；最新版本及当前固定默认版本不能删除。 |
+
+单独改名示例：
+
+```bash
+curl -X PATCH 'http://localhost:5019/analysis/rules/assets_positive/versions/1/name' \
+  -H 'Authorization: Bearer <API_KEY>' -H 'Content-Type: application/json' \
+  -d '{"name":"财报正式版"}'
+```
+
+`GET /analysis/rules` 用 `version_names` 返回名称映射；历史列表和单版本查询用 `name` 返回名称。旧数据没有版本快照时，名称返回 null 或映射为空。
 
 ## 删除分析规则
 

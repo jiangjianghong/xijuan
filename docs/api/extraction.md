@@ -58,6 +58,15 @@ _data 为数组，每个元素：_
 | updated_at | string | 是 | 更新时间 |
 <!-- /AUTOGEN:response -->
 
+**版本元数据**
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| version | integer | 当前最新版本号，至少为 1。 |
+| available_versions | integer[] | 可用版本号，升序。 |
+| default_version | integer/null | 固定默认版本；null 表示动态跟随最新版本。 |
+| version_names | object | 版本号到名称的映射；键为字符串版本号，值为名称或 null，例如 `{"1":"初始版","2":"正式版"}`。 |
+
 **状态码 / 错误**
 
 | 状态码 | 触发条件 | 响应体 |
@@ -119,11 +128,19 @@ _data 为数组，每个元素：_
 | depend_fields | array[string] | 否 | — | 进阶字段引用的普通字段 ID 列表。**由服务端扫描配置算出并覆盖**，请求传入无效；`GET /extraction/fields` 回传。 |
 <!-- /AUTOGEN:request-body -->
 
+**版本控制字段**（与完整字段配置一起放在 JSON 请求体中）
+
+| 字段 | 类型 | 必填 | 默认 | 说明 |
+|---|---|:--:|---|---|
+| version | integer/null | 否 | null | 严格正整数。省略或传 null：新字段创建 V1，已有字段创建下一版本；传已有版本号则修改该版本的完整配置。 |
+| version_name | string/null | 否 | null | 本次写入版本的名称，最长 200 字符，首尾空白会被去除。创建新版本时设置名称；修改已有版本时传入则更新名称，省略则保留原名称。版本选择仍使用整数 version。 |
+
 ```jsonc
 {
   "field_id": "company_name",
   "type_id": "financial_report",
   "field_name": "公司名称",
+  "version_name": "财报正式版",
   "source_type": "text",
   "search_type": "context",
   "search_config": { "keywords": ["公司名称"], "context_after": 200, "max_results": 3 },
@@ -146,6 +163,8 @@ curl -X POST http://localhost:5019/extraction/fields \
 | field_id | string | 是 | 字段 ID |
 <!-- /AUTOGEN:response -->
 
+版本保存成功时，`data.version` 为本次新建或修改的版本号，`data.latest_version` 为保存后的最新版本号。响应不回显版本名称；名称保存后可通过字段列表的 `version_names` 或历史版本接口的 `name` 读取。
+
 **状态码 / 错误**
 
 | 状态码 | 触发条件 | 响应体 |
@@ -162,6 +181,28 @@ curl -X POST http://localhost:5019/extraction/fields \
 - **只能引用同类型的普通字段**：引用的 `field_id` 不存在于该 `type_id`、或本身是进阶字段，返回 **400**。
 - `depend_fields` 由服务端扫描配置算出后写库并在 `GET /extraction/fields` 回传，**请求体传入的值会被覆盖**。
 - `search_type=page` 时可配 `search_config.page_source_field`（+ 可选 `max_pages`）按来源字段的模型自报页码联动取文，详见 [extraction-config 指南](../guides/extraction-config.md#6-进阶字段字段引用--页码联动)。
+
+## 字段版本查询与命名
+
+字段版本接口如下，均需有效凭证：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/extraction/fields/{field_id}/versions` | 查询版本列表；每个版本含 `version`、`name`、`config`、`created_at`、`updated_at`。 |
+| GET | `/extraction/fields/{field_id}/versions/{version}` | 查询指定版本；`name` 与 `config` 位于 `data` 顶层。 |
+| PATCH | `/extraction/fields/{field_id}/versions/{version}/name` | 仅修改版本名称，请求体为 `{"name":"财报正式版"}`；名称最长 200 字符。 |
+| PUT | `/extraction/fields/{field_id}/default-version` | 设置长期默认版本；请求体为 `{"version":2}`，传 null 表示跟随最新。 |
+| DELETE | `/extraction/fields/{field_id}/versions/{version}` | 删除可删除的历史版本；最新版本及当前固定默认版本不能删除。 |
+
+单独改名示例：
+
+```bash
+curl -X PATCH 'http://localhost:5019/extraction/fields/company_name/versions/2/name' \
+  -H 'Authorization: Bearer <API_KEY>' -H 'Content-Type: application/json' \
+  -d '{"name":"财报正式版"}'
+```
+
+`GET /extraction/fields` 用 `version_names` 返回名称映射；历史列表和单版本查询用 `name` 返回名称。旧数据没有版本快照时，名称返回 null 或映射为空。
 
 ## 删除字段配置
 

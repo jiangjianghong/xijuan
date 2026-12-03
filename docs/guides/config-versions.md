@@ -67,3 +67,30 @@
 ```
 
 新增或更新配置仍使用 `POST /extraction/fields`、`POST /analysis/rules`，在原配置请求中增加可选的 `version_name`。完整配置字段见 [字段接口参考](../api/extraction.md) 与 [规则接口参考](../api/analysis.md)。
+
+名称字段在不同接口中的位置如下。`version_name` 是保存配置时的请求字段；版本名称是独立元数据，不放入历史快照的 `config` 对象。
+
+| 场景 | 字段 / 位置 | 示例 |
+|---|---|---|
+| 创建字段或规则版本 | `POST` 请求体：`version_name` | `"version_name":"年报正式版"` |
+| 字段 / 规则配置列表 | `GET /extraction/fields`、`GET /analysis/rules`：`version_names` | `{"1":"初始版","2":"年报正式版"}`；键是字符串版本号 |
+| 历史版本列表 | `versions[]`：`name` | `{"version":2,"name":"年报正式版"}` |
+| 查询单个版本 | `data.name` | `{"version":2,"name":"年报正式版"}` |
+| 单独修改名称 | `PATCH .../versions/{version}/name` 请求体：`name` | `{"name":"年报正式版"}` |
+
+例如，新增下一版字段配置时，在原有完整配置中加入名称：
+
+```json
+{
+  "field_id": "company_name",
+  "type_id": "financial_report",
+  "field_name": "公司名称",
+  "source_type": "text",
+  "version_name": "年报正式版",
+  "search_type": "context",
+  "search_config": {"keywords": ["公司名称"]},
+  "text_extract_prompt": "提取公司名称：<search_result>公司名称</search_result>"
+}
+```
+
+规则配置同样在 `POST /analysis/rules` 请求体中传 `version_name`。名称首尾空白会被去除，最长 200 字符；若在 POST 中修改已有版本而省略 `version_name`，原名称保留。
