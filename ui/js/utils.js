@@ -34,6 +34,33 @@ const Utils = {
         return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
     },
 
+    tokenUsageText(usage) {
+        if (!usage) return '用量未采集';
+        const actualCalls = Number(usage.actual_calls) || 0;
+        const estimatedCalls = Number(usage.estimated_calls) || 0;
+        if (!actualCalls && !estimatedCalls) return '无模型请求';
+        const actualKnown = Number(usage.actual_total_known_calls) || 0;
+        const estimatedKnown = Number(usage.estimated_total_known_calls) || 0;
+        const actualTotal = Number(usage.actual?.total_tokens) || 0;
+        const estimatedTotal = Number(usage.estimated?.total_tokens) || 0;
+        const actual = !actualCalls ? '0 tokens' : actualKnown
+            ? `${actualTotal.toLocaleString()} tokens${actualKnown < actualCalls ? `（已知 ${actualKnown}/${actualCalls} 次）` : ''}`
+            : `服务端 usage ${actualCalls} 次（未返回总量）`;
+        const estimated = !estimatedCalls ? '0 tokens' : estimatedKnown
+            ? `${estimatedTotal.toLocaleString()} tokens${estimatedKnown < estimatedCalls ? `（已知 ${estimatedKnown}/${estimatedCalls} 次）` : ''}`
+            : `本地估算 ${estimatedCalls} 次（总量不可用）`;
+        return `实际 ${actual} · 估算 ${estimated}`;
+    },
+
+    tokenUsageHtml(usage) {
+        const text = this.escapeHtml(this.tokenUsageText(usage));
+        const categories = Object.entries(usage?.by_category || {}).map(([name, counts]) =>
+            `${this.escapeHtml(name)}: 实际 ${Number(counts.actual_calls) || 0} 次 / 估算 ${Number(counts.estimated_calls) || 0} 次`,
+        ).join('；');
+        return `<div class="data-card-field token-usage-row"${categories ? ` title="${categories}"` : ''}>` +
+            `<span class="data-card-field-label">Token:</span><span class="data-card-field-value">${text}</span></div>`;
+    },
+
     /**
      * 计算两个时间之间的持续时间 (秒)
      */

@@ -17,6 +17,8 @@ from utils.concurrency import get_limiter
 from utils.config import get_config, merge_extra_params
 from utils.model_config import metric_extra_params, model_override, resolve_model_config
 from utils.empty_retry import is_empty_retry_active, retry_temperature
+from utils.token_usage import estimate_multimodal_messages_tokens, has_token_usage_scope, record_token_usage
+from utils.tokenizer import count_tokens, encoding_name_for
 
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -83,7 +85,22 @@ async def vl_chat(
                 async with httpx.AsyncClient(timeout=cfg.timeout) as client:
                     resp = await client.post(url, json=payload, headers=headers)
                     resp.raise_for_status()
-                    return resp.json()
+                    data = resp.json()
+                    message = ((data.get("choices") or [{}])[0].get("message") or {})
+                    content = message.get("content") or ""
+                    if isinstance(content, list):
+                        content = "".join(
+                            str(part.get("text") or "") for part in content
+                            if isinstance(part, dict)
+                        )
+                    if has_token_usage_scope():
+                        encoding_name = encoding_name_for(base_config)
+                        record_token_usage(
+                            "vl", data.get("usage"),
+                            estimated_prompt_tokens=estimate_multimodal_messages_tokens(messages, encoding_name),
+                            estimated_completion_tokens=count_tokens(str(content), encoding_name),
+                        )
+                    return data
         except httpx.HTTPStatusError as e:
             status = e.response.status_code if e.response else None
             if status is not None and 400 <= status < 500 and status != 429:

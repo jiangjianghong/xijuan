@@ -14,6 +14,7 @@ from utils.model_config import (
     model_config_stream,
     with_model_config,
 )
+from utils.token_usage import token_usage_scope, with_token_usage_response
 from utils.config import merge_extra_params
 from loguru import logger
 from sqlalchemy import delete, select, update
@@ -667,6 +668,7 @@ async def resolve_debug_params(
 
 @router.post("/test", response_model=ResponseWrapper)
 @with_model_config
+@with_token_usage_response("field_debug")
 async def test_extraction(
     req: ExtractionTestRequest, db: AsyncSession = Depends(get_db)
 ):
@@ -833,8 +835,16 @@ async def test_extraction_stream(
     version = int(getattr(field, "version", 1) or 1)
 
     async def event_generator():
-        async for item in model_config_stream(test_field_extraction_stream(file_id, field, db), req.model_overrides):
-            yield _sse_event(item["event"], {**item["data"], "version": version})
+        done_item = None
+        async with token_usage_scope("field_debug") as usage:
+            async for item in model_config_stream(test_field_extraction_stream(file_id, field, db), req.model_overrides):
+                if item["event"] == "done":
+                    done_item = item
+                else:
+                    yield _sse_event(item["event"], {**item["data"], "version": version})
+        yield _sse_event("token_usage", {"token_usage": usage.snapshot(), "version": version})
+        if done_item is not None:
+            yield _sse_event(done_item["event"], {**done_item["data"], "version": version})
 
     return StreamingResponse(
         event_generator(),

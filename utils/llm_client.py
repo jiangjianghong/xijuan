@@ -19,7 +19,8 @@ from utils.concurrency import (
 from utils.config import get_config, merge_extra_params
 from utils.model_config import metric_extra_params, model_override, resolve_model_config
 from utils.empty_retry import is_empty_retry_active, retry_temperature
-from utils.tokenizer import encoding_name_for, truncate_text_to_tokens
+from utils.token_usage import estimate_messages_tokens, has_token_usage_scope, record_token_usage
+from utils.tokenizer import count_tokens, encoding_name_for, truncate_text_to_tokens
 
 
 def _resolve_extra_params(config_group, fallback_cfg, call_extra_params):
@@ -122,7 +123,15 @@ async def chat_completion(
                     resp = await client.post(url, json=payload, headers=headers)
                 resp.raise_for_status()
                 data = resp.json()
-                return data["choices"][0]["message"]["content"]
+                content = data["choices"][0]["message"]["content"]
+                if has_token_usage_scope():
+                    encoding_name = encoding_name_for(app_cfg)
+                    record_token_usage(
+                        "chat", data.get("usage"),
+                        estimated_prompt_tokens=estimate_messages_tokens(messages, encoding_name),
+                        estimated_completion_tokens=count_tokens(content or "", encoding_name),
+                    )
+                return content
             except httpx.HTTPStatusError as e:
                 status_code = e.response.status_code if e.response else None
                 # 4xx（除 429）通常是参数/权限/模型错误，直接抛出不重试
@@ -222,6 +231,8 @@ async def chat_completion_stream_events(
     async with httpx.AsyncClient(timeout=timeout) as client:
         for attempt in range(retry_count):
             emitted = False
+            response_parts: list[str] = []
+            reported_usage = None
             try:
                 async with limiter.context({"stage": "model_request", "model": model}):
                     async with client.stream("POST", url, json=payload, headers=headers) as resp:
@@ -241,6 +252,13 @@ async def chat_completion_stream_events(
                             data = line[5:].strip()
                             if not data or data == "[DONE]":
                                 if data == "[DONE]":
+                                    if has_token_usage_scope():
+                                        encoding_name = encoding_name_for(app_cfg)
+                                        record_token_usage(
+                                            "chat", reported_usage,
+                                            estimated_prompt_tokens=estimate_messages_tokens(messages, encoding_name),
+                                            estimated_completion_tokens=count_tokens("".join(response_parts), encoding_name),
+                                        )
                                     return
                                 continue
                             try:
@@ -249,6 +267,8 @@ async def chat_completion_stream_events(
                                 continue
                             if chunk.get("error"):
                                 raise RuntimeError(f"LLM 流式响应失败: {chunk['error']}")
+                            if chunk.get("usage"):
+                                reported_usage = chunk["usage"]
                             choices = chunk.get("choices") or []
                             if not choices:
                                 continue
@@ -259,11 +279,20 @@ async def chat_completion_stream_events(
                             ), None)
                             if reasoning:
                                 emitted = True
+                                response_parts.append(reasoning)
                                 yield {"type": "reasoning", "content": reasoning}
                             content = delta.get("content")
                             if isinstance(content, str) and content:
                                 emitted = True
+                                response_parts.append(content)
                                 yield {"type": "content", "content": content}
+                        if (response_parts or reported_usage) and has_token_usage_scope():
+                            encoding_name = encoding_name_for(app_cfg)
+                            record_token_usage(
+                                "chat", reported_usage,
+                                estimated_prompt_tokens=estimate_messages_tokens(messages, encoding_name),
+                                estimated_completion_tokens=count_tokens("".join(response_parts), encoding_name),
+                            )
             except httpx.HTTPStatusError as e:
                 status_code = e.response.status_code if e.response else None
                 if status_code is not None and 400 <= status_code < 500 and status_code != 429:
@@ -400,6 +429,13 @@ async def get_embeddings(
                     resp.raise_for_status()
                     data = resp.json()
                     slots[batch_index] = [item["embedding"] for item in data["data"]]
+                    encoding_name = encoding_name_for(app_cfg)
+                    if has_token_usage_scope():
+                        record_token_usage(
+                            "embedding", data.get("usage"),
+                            estimated_prompt_tokens=sum(count_tokens(text, encoding_name) for text in payload["input"]),
+                            estimated_completion_tokens=0,
+                        )
                     logger.debug("Embedding batch {}/{} 完成", batch_index + 1, len(batches))
                     return
                 except httpx.HTTPStatusError as e:

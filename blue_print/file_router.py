@@ -50,6 +50,7 @@ from model.tables import (
     FileChunk,
     FileContent,
     FileTable,
+    InvocationLog,
     Project,
 )
 from service.invocation_log_service import new_log_id, track_file_call
@@ -241,6 +242,31 @@ def resolve_stats_range(
     return midnight - timedelta(days=days - 1), None, granularity
 
 
+async def _aggregate_token_usage(db: AsyncSession, start: Optional[datetime], end: Optional[datetime]) -> dict:
+    usage_conditions = []
+    if start is not None:
+        usage_conditions.append(InvocationLog.created_at >= start)
+    if end is not None:
+        usage_conditions.append(InvocationLog.created_at < end)
+    usage_row = (await db.execute(
+        select(
+            # 用可空的数值列判断是否已采集，避免 JSON null 被 COUNT 当成非 NULL。
+            func.count(InvocationLog.actual_calls).label("tracked"),
+            func.sum(InvocationLog.actual_total_tokens).label("actual_total"),
+            func.sum(InvocationLog.estimated_total_tokens).label("estimated_total"),
+            func.sum(InvocationLog.actual_calls).label("actual_calls"),
+            func.sum(InvocationLog.estimated_calls).label("estimated_calls"),
+        ).where(*usage_conditions)
+    )).one()
+    return {
+        "tracked_invocations": int(usage_row.tracked or 0),
+        "actual_total_tokens": int(usage_row.actual_total) if usage_row.actual_total is not None else None,
+        "estimated_total_tokens": int(usage_row.estimated_total) if usage_row.estimated_total is not None else None,
+        "actual_calls": int(usage_row.actual_calls or 0),
+        "estimated_calls": int(usage_row.estimated_calls or 0),
+    }
+
+
 @router.get("/stats", response_model=ResponseWrapper)
 async def file_stats(
     range: StatsRangeEnum = StatsRangeEnum.D30,
@@ -413,6 +439,8 @@ async def file_stats(
         for stage in PIPELINE_STAGES
     ]
 
+    token_usage = await _aggregate_token_usage(db, start, end)
+
     overview = StatsOverview(
         total_files=total_files,
         completed=completed,
@@ -433,6 +461,7 @@ async def file_stats(
             by_type=by_type,
             trend=trend,
             stage_durations=stage_durations,
+            token_usage=token_usage,
             range=range,
             granularity=granularity,
             start_time=start,
@@ -1264,6 +1293,7 @@ async def get_extraction_results(file_id: str, db: AsyncSession = Depends(get_db
                 pages=model_pages,
                 source_pages=derive_source_pages(model_pages, r.source_refs),
                 source_refs=strip_legacy_model_pages(r.source_refs),
+                token_usage=r.token_usage,
             ).model_dump()
         )
     return ResponseWrapper(data=items)
@@ -1318,6 +1348,7 @@ async def get_analysis_results(file_id: str, db: AsyncSession = Depends(get_db))
             input_values=r.input_values,
             reason=r.reason,
             source_refs=r.source_refs,
+            token_usage=r.token_usage,
         ).model_dump())
     return ResponseWrapper(data=items)
 

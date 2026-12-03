@@ -119,7 +119,7 @@ const Statistics = {
     },
 
     render(data) {
-        this.renderKpi(data.overview || {});
+        this.renderKpi(data.overview || {}, data.token_usage || {});
         this.renderStatus(data.status_distribution || []);
         this.renderProject(data.by_project || []);
         this.renderTrend(data.trend || [], data);
@@ -185,9 +185,27 @@ const Statistics = {
     // KPI 概览
     // ─────────────────────────────────────────────────────────
 
-    renderKpi(ov) {
+    renderKpi(ov, tokenUsage) {
         const el = document.getElementById('stats-kpi');
         if (!el) return;
+        const trackedInvocations = Number(tokenUsage.tracked_invocations) || 0;
+        const actualCalls = Number(tokenUsage.actual_calls) || 0;
+        const estimatedCalls = Number(tokenUsage.estimated_calls) || 0;
+        const modelCalls = actualCalls + estimatedCalls;
+        const actualTotal = tokenUsage.actual_total_tokens;
+        const estimatedTotal = tokenUsage.estimated_total_tokens;
+        const tokenValue = !trackedInvocations ? '未采集'
+            : !modelCalls ? '无模型请求'
+            : actualCalls && actualTotal == null ? '服务端未返回'
+            : Number(actualTotal || 0).toLocaleString();
+        const estimatedSummary = !estimatedCalls ? '估算累计 0 tokens'
+            : estimatedTotal == null ? '本地估算总量未记录'
+            : `估算累计 ${Number(estimatedTotal).toLocaleString()} tokens`;
+        const tokenSub = !trackedInvocations
+            ? '当前窗口没有已采集的调用用量'
+            : !modelCalls
+                ? `${trackedInvocations} 次处理已采集，没有发起模型请求`
+                : `${estimatedSummary} · 实际 ${actualCalls} 次 / 估算 ${estimatedCalls} 次模型请求`;
         // 失败 / 处理中不单独立卡：两者的构成在「处理状态分布」环形图里已经按状态拆得更细。
         const cards = [
             { label: '已处理文件', value: ov.total_files || 0, icon: 'files', tone: 'primary',
@@ -201,6 +219,7 @@ const Statistics = {
               sub: '全部状态，PDF 原始大小' },
             { label: '平均全流程耗时', value: this.fmtDuration(ov.avg_total_seconds), icon: 'timer', tone: 'primary',
               sub: '六阶段实际耗时合计' },
+            { label: '模型 Token 用量', value: tokenValue, icon: 'cpu', tone: 'earth', sub: tokenSub },
         ];
         el.innerHTML = cards.map(c => `
             <div class="stats-kpi-card glass-card tone-${c.tone}">

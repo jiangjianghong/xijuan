@@ -13,6 +13,7 @@ from PIL import Image
 from utils import vl_client
 from utils import concurrency
 from utils.config import AppConfig, get_config, replace_config
+from utils.token_usage import token_usage_scope
 
 
 def _make_test_pdf_bytes(num_pages: int = 2) -> bytes:
@@ -155,10 +156,12 @@ async def test_vl_chat_success(monkeypatch, reset_vl_semaphore):
     monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
 
     messages = [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
-    resp = await vl_client.vl_chat(messages)
+    async with token_usage_scope("request") as usage:
+        resp = await vl_client.vl_chat(messages)
     assert resp["choices"][0]["message"]["content"] == "hello"
     assert resp["usage"]["total_tokens"] == 15
     assert captured["url"].endswith("/chat/completions")
+    assert usage.snapshot()["actual"]["total_tokens"] == 15
 
 
 async def test_vl_chat_4xx_raises_immediately(monkeypatch, reset_vl_semaphore):

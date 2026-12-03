@@ -3753,6 +3753,9 @@ const RuleConfig = {
                 this.renderDebugResult(data);
                 this.revealDebugResult();
                 break;
+            case 'token_usage':
+                this.renderDebugTokenUsage(data.token_usage);
+                break;
             case 'error':
                 this._hideDebugLoading();
                 if (this.state.hybridDebug?.started) {
@@ -4091,9 +4094,17 @@ const RuleConfig = {
                     <span class="reason">${Utils.escapeHtml(data.reason || '(无)')}</span>
                 </div>
                 ${pagesRow}
+                ${Utils.tokenUsageHtml(data.token_usage)}
             </div>
         `;
         section.style.display = '';
+    },
+
+    renderDebugTokenUsage(usage) {
+        const card = document.querySelector('#debug-result-content .debug-result-card');
+        if (!card) return;
+        card.querySelector('.token-usage-row')?.remove();
+        card.insertAdjacentHTML('beforeend', Utils.tokenUsageHtml(usage));
     },
 
     showDebugError(msg) {
@@ -4341,6 +4352,9 @@ const RuleConfig = {
                 this.renderRuleDebugResult(data);
                 this.revealDebugResult();
                 break;
+            case 'token_usage':
+                this.renderDebugTokenUsage(data.token_usage);
+                break;
             case 'error':
                 this._hideDebugLoading();
                 this.showDebugError(data.message);
@@ -4497,6 +4511,7 @@ const RuleConfig = {
                     <span class="label">理由:</span>
                     <span class="reason">${Utils.escapeHtml(data.reason || '(无)')}</span>
                 </div>
+                ${Utils.tokenUsageHtml(data.token_usage)}
             </div>
         `;
         section.style.display = '';

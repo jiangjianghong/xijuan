@@ -29,13 +29,17 @@ const sandbox = {
         .replaceAll('<', '&lt;')
         .replaceAll('>', '&gt;')
         .replaceAll('"', '&quot;');
-    }
+    },
+    tokenUsageHtml(usage) {
+      return `<div class="data-card-field token-usage-row">${usage ? 'tokens' : 'untracked'}</div>`;
+    },
   },
   SchemaBuilder: { mount: () => {} },
   // 调试请求会带上该类型的入参（ui/js/typeParams.js），此处给个空实现
   TypeParams: { collectDebugValues: () => ({}), btnHtml: () => '', display: (t) => t },
 };
 sandbox.sandbox = sandbox;
+sandbox.window = sandbox;
 vm.createContext(sandbox);
 vm.runInContext(source + '\n;globalThis.__RuleConfig = RuleConfig;', sandbox);
 (async () => {

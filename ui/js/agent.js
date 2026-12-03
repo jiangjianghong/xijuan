@@ -420,8 +420,8 @@
             case "tool_result": showToolResult(run, event); break;
             case "retry": appendEvidenceNote(run, event.message || "正在重新连接模型"); break;
             case "history_state": state.history = Array.isArray(event.messages) ? event.messages : state.history; break;
-            case "done": run.terminal = true; run.completed = true; clearPendingCompaction(run); setStatus("研究完成", "done"); setRunPhase(run, "研究完成 · 证据可展开查看"); run.view.answer.dataset.complete = "true"; finishAnswer(run); break;
-            case "error": run.terminal = true; clearPendingCompaction(run); setStatus("研究中断", "error"); setRunPhase(run, "研究暂时中断"); showError(run, event.message); finishAnswer(run); break;
+            case "done": appendTokenUsage(run, event.token_usage); run.terminal = true; run.completed = true; clearPendingCompaction(run); setStatus("研究完成", "done"); setRunPhase(run, "研究完成 · 证据可展开查看"); run.view.answer.dataset.complete = "true"; finishAnswer(run); break;
+            case "error": appendTokenUsage(run, event.token_usage); run.terminal = true; clearPendingCompaction(run); setStatus("研究中断", "error"); setRunPhase(run, "研究暂时中断"); showError(run, event.message); finishAnswer(run); break;
         }
     }
     async function consumeStream(run, response) {
@@ -627,7 +627,7 @@
             const usage = data.context_usage;
             if (usage && Number(usage.max_tokens) > 0) {
                 updateContextMeter(usage.estimated_request_tokens ?? usage.estimated_tokens, usage.max_tokens, "最近请求");
-                els["workspace-note"].textContent = "显示最近一次模型请求的本地计数快照，包含系统提示、工具定义、检索结果和输出预留。";
+                els["workspace-note"].textContent = usage.token_usage ? `上下文进度为本地估算；${tokenUsageSummary(usage.token_usage)}` : "上下文进度为本地 tokenizer 估算，服务端模型用量尚未记录。";
             } else {
                 els["context-usage"].textContent = "暂无记录";
                 els["context-meter"].hidden = true;
@@ -660,6 +660,22 @@
         els["context-meter"].setAttribute("aria-valuenow", String(Math.round(percent)));
         els["context-meter"].setAttribute("aria-valuetext", `本地 tokenizer 计算 ${used.toLocaleString()} / ${max.toLocaleString()} tokens`);
         els["context-fill"].style.transform = `scaleX(${percent / 100})`;
+    }
+    function tokenUsageSummary(usage) {
+        if (!usage) return "模型用量未采集";
+        const actualCalls = Number(usage.actual_calls) || 0;
+        const estimatedCalls = Number(usage.estimated_calls) || 0;
+        if (!actualCalls && !estimatedCalls) return "本轮没有模型请求";
+        const actualKnown = Number(usage.actual_total_known_calls) || 0;
+        const estimatedKnown = Number(usage.estimated_total_known_calls) || 0;
+        const actual = actualCalls ? (actualKnown ? `${Number(usage.actual?.total_tokens || 0).toLocaleString()} 实际 tokens` : `服务端 usage ${actualCalls} 次（未返回总量）`) : "0 实际 tokens";
+        const estimated = estimatedCalls ? (estimatedKnown ? `${Number(usage.estimated?.total_tokens || 0).toLocaleString()} 估算 tokens` : `本地估算 ${estimatedCalls} 次（总量不可用）`) : "0 估算 tokens";
+        return `${actual} · ${estimated}`;
+    }
+    function appendTokenUsage(run, usage) {
+        if (!usage || run.view.bubble.querySelector(".agent-token-usage")) return;
+        const summary = document.createElement("div"); summary.className = "agent-token-usage";
+        summary.textContent = tokenUsageSummary(usage); run.view.bubble.append(summary);
     }
     function cancelTitleWatch(conversationId) {
         const watcher = state.titleWatchers.get(conversationId);

@@ -77,6 +77,11 @@ class InvocationLog(Base):
     parameters: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     stage_times: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     result: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    token_usage: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    actual_total_tokens: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    estimated_total_tokens: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    actual_calls: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    estimated_calls: Mapped[int | None] = mapped_column(Integer, nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), index=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
@@ -399,6 +404,7 @@ class ExtractionResult(Base):
     # 存量行为 NULL——老数据的值在 source_refs["_model_pages"] 里，
     # 读取一律走 read_model_pages() 兼容，不要直读本列。
     model_pages: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    token_usage: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
     __table_args__ = (
         Index("ix_extraction_result_file_id", "file_id"),
@@ -419,6 +425,7 @@ class AnalysisResult(Base):
     input_values: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     source_refs: Mapped[dict | None] = mapped_column(JSON, nullable=True)  # 依赖字段的参考块
+    token_usage: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
     __table_args__ = (
         Index("ix_analysis_result_file_id", "file_id"),

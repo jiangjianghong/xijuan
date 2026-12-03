@@ -8,6 +8,7 @@ import httpx
 
 from utils import llm_client
 from utils.config import AppConfig
+from utils.token_usage import token_usage_scope
 
 
 async def test_chat_completion_stream_yields_sse_deltas_and_sets_stream_flag(monkeypatch):
@@ -48,9 +49,10 @@ async def test_chat_completion_stream_yields_sse_deltas_and_sets_stream_flag(mon
         lambda **kwargs: real_client(transport=transport, **kwargs),
     )
 
-    events = [
-        event async for event in llm_client.chat_completion_stream_events("debug prompt")
-    ]
+    async with token_usage_scope("request") as usage:
+        events = [
+            event async for event in llm_client.chat_completion_stream_events("debug prompt")
+        ]
 
     assert events == [
         {"type": "reasoning", "content": "check fields "},
@@ -67,3 +69,27 @@ async def test_chat_completion_stream_yields_sse_deltas_and_sets_stream_flag(mon
     assert json.loads(requests[0].content)["extra_body"] == {
         "chat_template_kwargs": {"enable_thinking": False}
     }
+    assert usage.snapshot()["estimated_calls"] == 1
+
+
+async def test_chat_completion_stream_collects_usage_only_chunks(monkeypatch):
+    config = AppConfig.model_validate({"extraction": {"base_url": "http://model.test/v1", "model": "debug-model", "retry_count": 1}})
+    monkeypatch.setattr(llm_client, "get_config", lambda: config)
+
+    def handler(_request):
+        chunks = [
+            {"choices": [{"delta": {"content": "answer"}}]},
+            {"choices": [], "usage": {"prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15}},
+        ]
+        body = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body + "data: [DONE]\n\n")
+
+    transport = httpx.MockTransport(handler)
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(llm_client.httpx, "AsyncClient", lambda **kwargs: real_client(transport=transport, **kwargs))
+
+    async with token_usage_scope("request") as usage:
+        events = [event async for event in llm_client.chat_completion_stream_events("prompt")]
+
+    assert events == [{"type": "content", "content": "answer"}]
+    assert usage.snapshot()["actual"]["total_tokens"] == 15

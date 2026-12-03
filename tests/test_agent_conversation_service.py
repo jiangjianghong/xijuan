@@ -227,6 +227,9 @@ async def test_agent_stream_persists_answer_before_sending_terminal_event(conver
     )
 
     async def fake_generate_title(*_args):
+        from utils.token_usage import record_token_usage
+
+        record_token_usage("agent_title", {"prompt_tokens": 8, "completion_tokens": 2, "total_tokens": 10})
         return "合同期限核对"
 
     async def fake_stream_agent(*_args):
@@ -246,11 +249,12 @@ async def test_agent_stream_persists_answer_before_sending_terminal_event(conver
 
     assert [message["role"] for message in conversation["messages"]] == ["user", "assistant"]
     assert conversation["messages"][-1]["text"] == "付款期限为 30 天。"
-    assert conversation["context_usage"] == {
-        "estimated_tokens": 180,
-        "estimated_request_tokens": 220,
-        "max_tokens": 1000,
-    }
+    assert conversation["context_usage"]["estimated_tokens"] == 180
+    assert conversation["context_usage"]["estimated_request_tokens"] == 220
+    assert conversation["context_usage"]["max_tokens"] == 1000
+    assert conversation["context_usage"]["token_usage"]["actual"]["total_tokens"] == 10
+    terminal = json.loads(chunks[-1].split("data: ", 1)[1])
+    assert terminal["token_usage"]["by_category"]["agent_title"]["actual_calls"] == 1
     assert '"type":"done"' in chunks[-1]
 
 

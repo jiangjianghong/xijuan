@@ -8,7 +8,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Annotated, Any, Dict, List, Literal, Optional
 
-from pydantic import AnyHttpUrl, BaseModel, Field, StrictInt, field_validator, model_validator
+from pydantic import AnyHttpUrl, BaseModel, Field, StrictInt, field_validator, model_serializer, model_validator
 from service.text_matching import compile_keyword
 from utils.config import merge_extra_params
 from utils.model_config import ModelConfigRequest
@@ -863,9 +863,17 @@ class AnalysisRunRuleResult(BaseModel):
     reason: str = ""
     input_values: Dict[str, str] = Field(default_factory=dict)
     source_refs: Optional[Dict[str, Any]] = None
+    token_usage: Optional[Dict[str, Any]] = None
     success: bool
     index: int
     total: int
+
+    @model_serializer(mode="wrap")
+    def omit_uncollected_token_usage(self, handler):
+        data = handler(self)
+        if self.token_usage is None:
+            data.pop("token_usage", None)
+        return data
 
 
 class AnalysisRunItemResult(BaseModel):
@@ -885,6 +893,14 @@ class AnalysisRunItemResult(BaseModel):
 class AnalysisRunResponse(BaseModel):
     total_items: int
     items: List[AnalysisRunItemResult] = Field(default_factory=list)
+    token_usage: Optional[Dict[str, Any]] = None
+
+    @model_serializer(mode="wrap")
+    def omit_uncollected_token_usage(self, handler):
+        data = handler(self)
+        if self.token_usage is None:
+            data.pop("token_usage", None)
+        return data
 
 
 class AnalysisTaskStatusResponse(BaseModel):
@@ -952,6 +968,7 @@ class ExtractionResultItem(BaseModel):
     # 键恒存在，值可能为空数组（失败字段 / 无命中 / vl_progressive）
     source_pages: List[int] = Field(default_factory=list)
     source_refs: Optional[Dict[str, Any]] = None
+    token_usage: Optional[Dict[str, Any]] = None
 
 
 class AnalysisResultItem(BaseModel):
@@ -964,6 +981,7 @@ class AnalysisResultItem(BaseModel):
     input_values: Optional[Dict[str, str]] = None
     reason: Optional[str] = None
     source_refs: Optional[Dict[str, Any]] = None
+    token_usage: Optional[Dict[str, Any]] = None
 
 
 # ── 调试接口 ────────────────────────────────────────────────
@@ -995,6 +1013,7 @@ class ExtractionTestResponse(BaseModel):
     # 组合调试的逐通道摘要与真实执行事件，普通字段为 None。
     hybrid: Optional[Dict[str, Any]] = None
     debug_events: Optional[List[Dict[str, Any]]] = None
+    token_usage: Optional[Dict[str, Any]] = None
 
 
 class AnalysisTestRequest(ModelConfigRequest):
@@ -1014,6 +1033,7 @@ class AnalysisTestResponse(BaseModel):
     expression_resolved: str = ""
     result_value: str = ""
     reason: str = ""
+    token_usage: Optional[Dict[str, Any]] = None
 
 
 # ── 向量检索 ────────────────────────────────────────────────
@@ -1182,6 +1202,8 @@ class FileStatsResponse(BaseModel):
     by_type: List[StatsCountItem] = []
     trend: List[StatsTrendItem] = []
     stage_durations: List[StatsStageItem] = []
+    # Token 用量按 invocation_log.create_time 窗口聚合；旧调用不计入采集量。
+    token_usage: Dict[str, Any] = Field(default_factory=dict)
     # 生效的时间窗口：range 为入参回显，start/end 为解析后的实际边界
     range: StatsRangeEnum = StatsRangeEnum.D30
     granularity: str = "day"

@@ -9,6 +9,7 @@ from httpx import ASGITransport, AsyncClient
 from model.database import get_db
 from model.tables import InvocationLog
 from service import invocation_log_service
+from utils.token_usage import record_token_usage
 
 analysis_module = importlib.import_module("blue_print.analysis_router")
 invocation_module = importlib.import_module("blue_print.invocation_router")
@@ -41,6 +42,8 @@ async def test_analysis_modes_persist_raw_input_and_download(log_client, monkeyp
     }]}
 
     async def run(*args, **kwargs):
+        record_token_usage("chat", {"prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15})
+        record_token_usage("embedding", None, estimated_prompt_tokens=5, estimated_completion_tokens=2)
         return expected
 
     monkeypatch.setattr(analysis_module, "_run_analysis_with_session", run)
@@ -51,6 +54,12 @@ async def test_analysis_modes_persist_raw_input_and_download(log_client, monkeyp
     assert listing["total"] == 1
     summary = listing["items"][0]
     assert summary["status"] == "complete"
+    assert summary["actual_total_tokens"] == 15
+    assert summary["estimated_total_tokens"] == 7
+    assert summary["actual_calls"] == 1
+    assert summary["estimated_calls"] == 1
+    assert summary["token_usage"]["actual"]["total_tokens"] == 15
+    assert summary["token_usage"]["estimated"]["total_tokens"] == 7
     assert "result" not in summary
     assert "request_input" not in summary
     detail = (await log_client.get(f"/invocations/{summary['log_id']}")).json()["data"]

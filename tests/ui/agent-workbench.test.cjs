@@ -60,7 +60,12 @@ test('SSE 分块解析保留中文、工具结果、历史和最终 Markdown', a
         { type: 'tool_call', round: 1, index: 0, tool_call_id: 'call-a', name: 'read_table', arguments: { file_id: 'a', table_index: 0 } },
         { type: 'tool_result', round: 1, tool_call_id: 'call-a', name: 'read_table', content: '{"value":12}' },
         { type: 'token', text: '## 数据核对\n\n**结论**：金额一致。\n\n| 指标 | 结果 |\n| --- | --- |\n| 收入 | 12 |' },
-        { type: 'history_state', messages: history }, { type: 'done' },
+        { type: 'history_state', messages: history },
+        { type: 'done', token_usage: {
+          actual: { total_tokens: 100 }, estimated: { total_tokens: 90 },
+          actual_calls: 1, estimated_calls: 1,
+          actual_total_known_calls: 1, estimated_total_known_calls: 1,
+        } },
       ], true);
     };
     await x.submit({ preventDefault() {} });
@@ -70,6 +75,7 @@ test('SSE 分块解析保留中文、工具结果、历史和最终 Markdown', a
     assert.equal(x.els['chat-inner'].querySelector('.tool-state').textContent, '已完成');
     assert.equal(x.els['chat-inner'].querySelector('.tool-name').textContent, '表格精读');
     assert.equal(x.els['chat-inner'].querySelectorAll('.answer-text table td').length, 2);
+    assert.match(x.els['chat-inner'].querySelector('.agent-token-usage').textContent, /100 实际 tokens · 90 估算 tokens/);
     assert.equal(x.els['context-usage'].textContent, '当前请求 · 约 50%');
     assert.equal(x.state.history.length, 2);
     assert.equal(x.state.controller, null);

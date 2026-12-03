@@ -70,6 +70,7 @@ from utils.tokenizer import (
     estimate_message_tokens,
     truncate_text_to_tokens,
 )
+from utils.token_usage import token_usage_scope
 
 
 # ── JSON 解析辅助 ────────────────────────────────────────────
@@ -3551,6 +3552,7 @@ class FieldComputation:
     reason: str
     source_refs: Optional[Dict]
     model_pages: List[int]
+    token_usage: Optional[Dict[str, Any]] = None
 
 
 @dataclass(frozen=True)
@@ -3693,27 +3695,30 @@ async def _iter_field_group(
             "stage": "extracting",
             "field_id": field.field_id,
         }
-        try:
-            with work_item():
-                async with task_semaphore.context(context):
-                    async with global_semaphore.context(context):
-                        value, reason, source_refs, model_pages = await _extract_field_result(
-                            file_id, field, snapshot, field_values, field_source_pages, field_pages_from
-                        )
-            _ensure_valid_extraction_result(field, value, reason, source_refs)
-            return FieldComputation(
-                index=index, field=field, success=True, value=value,
-                reason=reason, source_refs=source_refs, model_pages=model_pages,
-            )
-        except asyncio.CancelledError:
-            # 取消必须外抛：吞掉会让上层以为任务正常结束
-            raise
-        except Exception as e:
-            _log_field_extraction_failure(field.field_id, e)
-            return FieldComputation(
-                index=index, field=field, success=False, value="",
-                reason=format_exception(e), source_refs=None, model_pages=[],
-            )
+        async with token_usage_scope("field", field_id=field.field_id) as usage:
+            try:
+                with work_item():
+                    async with task_semaphore.context(context):
+                        async with global_semaphore.context(context):
+                            value, reason, source_refs, model_pages = await _extract_field_result(
+                                file_id, field, snapshot, field_values, field_source_pages, field_pages_from
+                            )
+                _ensure_valid_extraction_result(field, value, reason, source_refs)
+                return FieldComputation(
+                    index=index, field=field, success=True, value=value,
+                    reason=reason, source_refs=source_refs, model_pages=model_pages,
+                    token_usage=usage.snapshot(),
+                )
+            except asyncio.CancelledError:
+                # 取消必须外抛：吞掉会让上层以为任务正常结束
+                raise
+            except Exception as e:
+                _log_field_extraction_failure(field.field_id, e)
+                return FieldComputation(
+                    index=index, field=field, success=False, value="",
+                    reason=format_exception(e), source_refs=None, model_pages=[],
+                    token_usage=usage.snapshot(),
+                )
 
     tasks = [asyncio.create_task(_worker(i, f)) for i, f in enumerate(fields)]
     try:
@@ -3853,6 +3858,7 @@ def _format_field_computation(
         "pages": model_pages,
         "source_pages": source_pages,
         "source_refs": source_refs,
+        "token_usage": computation.token_usage,
         "success": computation.success,
         "index": computation.index,
         "total": total,
@@ -3900,6 +3906,7 @@ async def _persist_field_computation(
         existing.reason = computation.reason
         existing.source_refs = computation.source_refs
         existing.model_pages = computation.model_pages or None
+        existing.token_usage = computation.token_usage
     else:
         session.add(
             ExtractionResult(
@@ -3910,6 +3917,7 @@ async def _persist_field_computation(
                 reason=computation.reason,
                 source_refs=computation.source_refs,
                 model_pages=computation.model_pages or None,
+                token_usage=computation.token_usage,
             )
         )
 

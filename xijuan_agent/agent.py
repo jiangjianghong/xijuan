@@ -13,6 +13,7 @@ from loguru import logger
 from utils.concurrency import get_limiter
 from utils.config import AgentConfig, get_config
 from utils.tokenizer import encoding_name_for, truncate_text_to_tokens
+from utils.token_usage import has_token_usage_scope, record_token_usage
 from service.extraction_service import parse_sections
 from xijuan_agent.context import ContextWindow, estimate_tokens, remove_image_messages, sanitize_history
 from xijuan_agent.tools import AgentFileContext, AgentToolContext, TOOL_DEFINITIONS, ToolOutput, execute_tool, limit_tool_output
@@ -50,6 +51,8 @@ def _request_payload(messages: list[dict[str, Any]], config: AgentConfig, use_to
         payload["tools"] = TOOL_DEFINITIONS
         payload["tool_choice"] = "auto"
     payload.update(config.extra_params)
+    stream_options = payload.get("stream_options")
+    payload["stream_options"] = {**(stream_options if isinstance(stream_options, dict) else {}), "include_usage": True}
     return payload
 
 
@@ -181,6 +184,17 @@ async def _stream_turn(
                 assistant_message["reasoning_content"] = "".join(reasoning_parts)
             if tool_calls:
                 assistant_message["tool_calls"] = [tool_calls[index] for index in sorted(tool_calls)]
+            if has_token_usage_scope():
+                encoding_name = encoding_name_for(get_config())
+                prompt_estimate = estimate_tokens(messages, encoding_name)
+                if use_tools:
+                    prompt_estimate += estimate_tokens([
+                        {"role": "system", "content": TOOL_DEFINITIONS}
+                    ], encoding_name)
+                record_token_usage(
+                    "agent", usage, estimated_prompt_tokens=prompt_estimate,
+                    estimated_completion_tokens=estimate_tokens([assistant_message], encoding_name),
+                )
             yield {"type": "turn_complete", "round": round_number, "message": assistant_message, "usage": usage}
             return
         except (httpx.HTTPError, RuntimeError, ValueError) as exc:
@@ -439,4 +453,3 @@ async def stream_agent(
     finally:
         if window is not None:
             await window.close()
-

@@ -6,6 +6,25 @@ import pytest
 from httpx import AsyncClient
 
 
+@pytest.fixture
+def legacy_stats_db(monkeypatch):
+    """These route tests use a pre-migration shared DB; token aggregation is isolated below."""
+    import importlib
+
+    module = importlib.import_module("blue_print.file_router")
+
+    async def no_token_usage(*_args):
+        return {
+            "tracked_invocations": 0,
+            "actual_total_tokens": 0,
+            "estimated_total_tokens": 0,
+            "actual_calls": 0,
+            "estimated_calls": 0,
+        }
+
+    monkeypatch.setattr(module, "_aggregate_token_usage", no_token_usage)
+
+
 @pytest.mark.anyio
 async def test_get_file_status_not_found(client: AsyncClient):
     """不存在的文件应返回 404。"""
@@ -30,9 +49,9 @@ async def test_get_file_outline_route(client: AsyncClient):
 
 
 @pytest.mark.anyio
-async def test_get_extraction_results_with_source_refs(client: AsyncClient):
-    """提取结果应透出 source_refs（含检索原文）。"""
-    from model.database import get_session_factory
+async def test_get_extraction_results_with_source_refs():
+    """提取结果应透出 source_refs 与已采集的 Token 用量。"""
+    from blue_print.file_router import get_extraction_results
     from model.tables import ExtractionResult
 
     file_id = "test_src_refs_file"
@@ -41,26 +60,32 @@ async def test_get_extraction_results_with_source_refs(client: AsyncClient):
         "金额": [{"type": "context", "start_pos": 1, "end_pos": 9,
                   "page_num": "1", "text": "合同金额为100万元"}],
     }
-    factory = get_session_factory()
-    async with factory() as session:
-        session.add(ExtractionResult(
-            file_id=file_id, field_id="f_amount",
-            extracted_value="100万元", reason="r", source_refs=refs,
-        ))
-        await session.commit()
+    usage = {"actual": {"total_tokens": 12}, "actual_calls": 1}
+    row = ExtractionResult(
+        file_id=file_id, field_id="f_amount", extracted_value="100万元",
+        reason="r", source_refs=refs, token_usage=usage,
+    )
 
-    try:
-        resp = await client.get(f"/file/{file_id}/extraction")
-        assert resp.status_code == 200
-        items = resp.json()["data"]
-        assert len(items) == 1
-        assert items[0]["source_refs"] == refs
-    finally:
-        async with factory() as session:
-            obj = await session.get(ExtractionResult, (file_id, "f_amount"))
-            if obj:
-                await session.delete(obj)
-                await session.commit()
+    class FakeResult:
+        def scalar_one_or_none(self):
+            return None
+
+        def all(self):
+            return [(row, "金额")]
+
+    class SessionAdapter:
+        def __init__(self):
+            self.query_count = 0
+
+        async def execute(self, statement):
+            self.query_count += 1
+            return FakeResult()
+
+    response = await get_extraction_results(file_id, SessionAdapter())
+    items = response.data
+    assert len(items) == 1
+    assert items[0]["source_refs"] == refs
+    assert items[0]["token_usage"] == usage
 
 
 @pytest.mark.anyio
@@ -153,7 +178,7 @@ def test_resolve_stats_range_windows():
 
 
 @pytest.mark.anyio
-async def test_file_stats_aggregation(client: AsyncClient):
+async def test_file_stats_aggregation(client: AsyncClient, legacy_stats_db):
     """/file/stats 聚合口径正确。
 
     测试库是共享 dev 库、无隔离，全局统计必然混入既有数据，
@@ -243,7 +268,7 @@ async def test_file_stats_aggregation(client: AsyncClient):
 
 
 @pytest.mark.anyio
-async def test_file_stats_range_scopes_every_metric(client: AsyncClient):
+async def test_file_stats_range_scopes_every_metric(client: AsyncClient, legacy_stats_db):
     """时间窗口必须作用于整页指标，而不只是趋势图。
 
     造一条 400 天前的旧文件：`range=all` 能看到它，`range=30d` 必须把它从
@@ -292,7 +317,7 @@ async def test_file_stats_range_scopes_every_metric(client: AsyncClient):
 
 
 @pytest.mark.anyio
-async def test_file_stats_hour_granularity_and_bad_range(client: AsyncClient):
+async def test_file_stats_hour_granularity_and_bad_range(client: AsyncClient, legacy_stats_db):
     """短窗口用小时桶（date 带 HH:00），非法 range 走 422。"""
     data = (await client.get("/file/stats?range=24h")).json()["data"]
     assert data["granularity"] == "hour"
@@ -303,3 +328,93 @@ async def test_file_stats_hour_granularity_and_bad_range(client: AsyncClient):
     assert (await client.get("/file/stats?range=all")).json()["data"]["granularity"] == "day"
     assert (await client.get("/file/stats?range=7d")).json()["data"]["granularity"] == "day"
     assert (await client.get("/file/stats?range=nonsense")).status_code == 422
+
+
+@pytest.mark.anyio
+async def test_file_stats_token_usage_distinguishes_captured_from_legacy():
+    """JSON null on historical logs must not count as a captured usage snapshot."""
+    from datetime import datetime
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    from blue_print.file_router import _aggregate_token_usage
+    from model.tables import InvocationLog
+
+    engine = create_engine("sqlite://")
+    InvocationLog.__table__.create(engine)
+    session = Session(engine)
+    session.add_all([
+        InvocationLog(
+            log_id="actual", kind="token_test", status="complete", created_at=datetime.now(),
+            token_usage={"actual_calls": 1, "estimated_calls": 0},
+            actual_total_tokens=11, estimated_total_tokens=0, actual_calls=1, estimated_calls=0,
+        ),
+        InvocationLog(
+            log_id="estimated", kind="token_test", status="complete", created_at=datetime.now(),
+            token_usage={"actual_calls": 0, "estimated_calls": 1},
+            actual_total_tokens=0, estimated_total_tokens=7, actual_calls=0, estimated_calls=1,
+        ),
+        InvocationLog(
+            log_id="no-model-call", kind="token_test", status="complete", created_at=datetime.now(),
+            token_usage={"actual_calls": 0, "estimated_calls": 0},
+            actual_total_tokens=0, estimated_total_tokens=0, actual_calls=0, estimated_calls=0,
+        ),
+        InvocationLog(log_id="legacy", kind="token_test", status="complete", created_at=datetime.now()),
+    ])
+    session.commit()
+
+    class SessionAdapter:
+        async def execute(self, statement):
+            return session.execute(statement)
+
+    try:
+        usage = await _aggregate_token_usage(SessionAdapter(), None, None)
+        assert usage == {
+            "tracked_invocations": 3,
+            "actual_total_tokens": 11,
+            "estimated_total_tokens": 7,
+            "actual_calls": 1,
+            "estimated_calls": 1,
+        }
+    finally:
+        session.close()
+        engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_file_stats_keeps_provider_total_unknown_when_not_reported():
+    from datetime import datetime
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    from blue_print.file_router import _aggregate_token_usage
+    from model.tables import InvocationLog
+
+    engine = create_engine("sqlite://")
+    InvocationLog.__table__.create(engine)
+    session = Session(engine)
+    session.add(InvocationLog(
+        log_id="unknown-total", kind="token_test", status="complete", created_at=datetime.now(),
+        token_usage={"actual_calls": 1, "estimated_calls": 0},
+        actual_total_tokens=None, estimated_total_tokens=0, actual_calls=1, estimated_calls=0,
+    ))
+    session.commit()
+
+    class SessionAdapter:
+        async def execute(self, statement):
+            return session.execute(statement)
+
+    try:
+        usage = await _aggregate_token_usage(SessionAdapter(), None, None)
+        assert usage == {
+            "tracked_invocations": 1,
+            "actual_total_tokens": None,
+            "estimated_total_tokens": 0,
+            "actual_calls": 1,
+            "estimated_calls": 0,
+        }
+    finally:
+        session.close()
+        engine.dispose()

@@ -14,6 +14,7 @@ from loguru import logger
 from model.database import get_session_factory
 from model.tables import File, InvocationLog
 from utils.model_config import redact_model_config
+from utils.token_usage import token_usage_scope
 
 
 def new_log_id() -> str:
@@ -53,18 +54,26 @@ async def safe_update_log(log_id: str | None, **values: Any) -> None:
 @asynccontextmanager
 async def track_analysis_call(log_id: str | None):
     await safe_update_log(log_id, status="running", started_at=datetime.now())
-    try:
-        yield
-    except asyncio.CancelledError:
-        await safe_update_log(log_id, status="failed", error="流式连接关闭，独立分析已中断", finished_at=datetime.now())
-        raise
-    except Exception as exc:
-        await safe_update_log(log_id, status="failed", error=f"{type(exc).__name__}: {exc}", finished_at=datetime.now())
-        raise
+    async with token_usage_scope("independent_analysis") as usage:
+        try:
+            yield usage
+        except asyncio.CancelledError:
+            await safe_update_log(log_id, status="failed", error="流式连接关闭，独立分析已中断", finished_at=datetime.now())
+            raise
+        except Exception as exc:
+            await safe_update_log(log_id, status="failed", error=f"{type(exc).__name__}: {exc}", finished_at=datetime.now())
+            raise
+        finally:
+            await safe_update_log(log_id, **_usage_log_fields(usage.snapshot()))
 
 
 async def complete_analysis_log(log_id: str | None, result: dict) -> None:
     """批次正常返回也可能含失败项/规则，列表标成部分失败便于筛查。"""
+    from utils.token_usage import current_token_usage
+
+    usage = current_token_usage()
+    if usage and (usage.get("actual_calls") or usage.get("estimated_calls")):
+        result["token_usage"] = usage
     failed = any(item.get("failed", 0) or item.get("error") for item in result.get("items", []))
     await safe_update_log(log_id, status="partial_failed" if failed else "complete",
                           result={"analysis": result}, finished_at=datetime.now())
@@ -75,26 +84,53 @@ async def track_file_call(log_id: str | None, file_id: str, session):
     """仅正式上传和重试使用；调试接口不进入此上下文。"""
     await safe_update_log(log_id, status="running", started_at=datetime.now())
     error = None
-    try:
-        yield
-    except asyncio.CancelledError:
-        error = "流式连接关闭，文件处理已中断"
-        raise
-    except Exception as exc:
-        error = f"{type(exc).__name__}: {exc}"
-        raise
-    finally:
-        if log_id:
-            try:
-                # 业务写入失败时先释放事务，否则查询快照也会失败。
-                await session.rollback()
-                await finalize_file_log(log_id, file_id, error)
-            except Exception:
-                logger.exception("保存文件调用日志快照失败: log_id={}", log_id)
-                await safe_update_log(log_id, status="failed", error=error or "保存结果快照失败", finished_at=datetime.now())
+    async with token_usage_scope("file_processing") as usage:
+        try:
+            yield usage
+        except asyncio.CancelledError:
+            error = "流式连接关闭，文件处理已中断"
+            raise
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+            raise
+        finally:
+            if log_id:
+                try:
+                    # 业务写入失败时先释放事务，否则查询快照也会失败。
+                    await session.rollback()
+                    await finalize_file_log(log_id, file_id, error, token_usage=usage.snapshot())
+                except Exception:
+                    logger.exception("保存文件调用日志快照失败: log_id={}", log_id)
+                    await safe_update_log(
+                        log_id, status="failed", error=error or "保存结果快照失败",
+                        finished_at=datetime.now(), **_usage_log_fields(usage.snapshot()),
+                    )
 
 
-async def finalize_file_log(log_id: str, file_id: str, error: str | None = None) -> None:
+def _usage_log_fields(usage: dict | None) -> dict:
+    if not usage:
+        return {"token_usage": None, "actual_total_tokens": None,
+                "estimated_total_tokens": None, "actual_calls": None, "estimated_calls": None}
+    actual = usage.get("actual") or {}
+    estimated = usage.get("estimated") or {}
+    return {
+        "token_usage": usage,
+        "actual_total_tokens": (
+            actual.get("total_tokens") if usage.get("actual_total_known_calls")
+            else 0 if not usage.get("actual_calls") else None
+        ),
+        "estimated_total_tokens": (
+            estimated.get("total_tokens") if usage.get("estimated_total_known_calls")
+            else 0 if not usage.get("estimated_calls") else None
+        ),
+        "actual_calls": usage.get("actual_calls", 0),
+        "estimated_calls": usage.get("estimated_calls", 0),
+    }
+
+
+async def finalize_file_log(
+    log_id: str, file_id: str, error: str | None = None, *, token_usage: dict | None = None
+) -> None:
     """从文件及结果表生成稳定快照，避免详情依赖文件是否后来被删除。"""
     async with get_session_factory()() as session:
         file = await session.get(File, file_id)
@@ -124,6 +160,7 @@ async def finalize_file_log(log_id: str, file_id: str, error: str | None = None)
             status=status, type_id=file.type_id, file_name=file.file_name, file_size=file.file_size,
             stage_times=stage_times, result=result, error=error or file.error,
             finished_at=datetime.now(), updated_at=datetime.now(),
+            **_usage_log_fields(token_usage),
         ))
         await session.commit()
 

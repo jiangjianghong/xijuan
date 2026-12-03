@@ -12,6 +12,7 @@ from typing import Any, Dict
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from utils.model_config import with_model_config
+from utils.token_usage import token_usage_scope, with_token_usage_response
 from utils.config import merge_extra_params
 from loguru import logger
 from sqlalchemy import delete, select
@@ -382,6 +383,7 @@ async def _load_debug_rule(req: AnalysisTestRequest, db: AsyncSession):
 
 @router.post("/test", response_model=ResponseWrapper)
 @with_model_config
+@with_token_usage_response("rule_debug")
 async def test_analysis(
     req: AnalysisTestRequest, db: AsyncSession = Depends(get_db)
 ):
@@ -786,14 +788,22 @@ async def test_analysis_stream(
     web_search = _rendered.web_search
 
     async def event_generator():
-        async for item in test_rule_analysis_stream(
-            file_id, rule_type, expression, depend_fields, system_prompt, db,
-            web_search=web_search, is_formatted=is_formatted, output_schema=output_schema,
-            re_extract=req.re_extract,
-            **({"extra_params": extra_params} if extra_params is not None else {}),
-            **({"model_config": req.model_overrides} if req.model_overrides is not None else {}),
-        ):
-            yield _sse_event(item["event"], {**item["data"], "version": int(getattr(rule, "version", 1) or 1)})
+        done_item = None
+        async with token_usage_scope("rule_debug") as usage:
+            async for item in test_rule_analysis_stream(
+                file_id, rule_type, expression, depend_fields, system_prompt, db,
+                web_search=web_search, is_formatted=is_formatted, output_schema=output_schema,
+                re_extract=req.re_extract,
+                **({"extra_params": extra_params} if extra_params is not None else {}),
+                **({"model_config": req.model_overrides} if req.model_overrides is not None else {}),
+            ):
+                if item["event"] == "done":
+                    done_item = item
+                else:
+                    yield _sse_event(item["event"], {**item["data"], "version": int(getattr(rule, "version", 1) or 1)})
+        yield _sse_event("token_usage", {"token_usage": usage.snapshot(), "version": int(getattr(rule, "version", 1) or 1)})
+        if done_item is not None:
+            yield _sse_event(done_item["event"], {**done_item["data"], "version": int(getattr(rule, "version", 1) or 1)})
 
     return StreamingResponse(
         event_generator(),

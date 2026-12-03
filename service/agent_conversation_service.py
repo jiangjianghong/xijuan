@@ -17,6 +17,8 @@ from model.database import get_session_factory
 from model.tables import AgentConversation
 from utils.concurrency import get_limiter
 from utils.config import get_config
+from utils.token_usage import estimate_messages_tokens, has_token_usage_scope, record_token_usage
+from utils.tokenizer import count_tokens, encoding_name_for
 
 
 TITLE_GENERATION_COUNTS = {1, 3, 5}
@@ -152,6 +154,8 @@ async def save_context_usage(conversation_id: str, usage: dict[str, Any]) -> boo
         "estimated_request_tokens": estimated_request_tokens,
         "max_tokens": max_tokens,
     }
+    if isinstance(usage.get("token_usage"), dict):
+        snapshot["token_usage"] = usage["token_usage"]
     async with get_session_factory()() as session:
         row = (
             await session.execute(
@@ -280,7 +284,15 @@ async def _request_title(questions: list[str]) -> str | None:
                 headers=headers,
             )
     response.raise_for_status()
-    content = response.json()["choices"][0]["message"].get("content")
+    data = response.json()
+    content = data["choices"][0]["message"].get("content")
+    if has_token_usage_scope():
+        encoding_name = encoding_name_for(config)
+        record_token_usage(
+            "agent_title", data.get("usage"),
+            estimated_prompt_tokens=estimate_messages_tokens(payload["messages"], encoding_name),
+            estimated_completion_tokens=count_tokens(content or "", encoding_name),
+        )
     if not isinstance(content, str):
         return None
     title = _clean_title(content)

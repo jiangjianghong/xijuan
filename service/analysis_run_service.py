@@ -31,6 +31,7 @@ from service.type_param_store import (
 from service.type_params import render_rule_params
 from utils.config import get_config
 from utils.model_config import resolve_model_config, with_model_config
+from utils.token_usage import token_usage_scope
 from utils.concurrency import (
     get_limiter,
     work_item,
@@ -395,6 +396,7 @@ async def persist_analysis_results(
                 existing.input_values = row["input_values"]
                 existing.reason = row["reason"]
                 existing.source_refs = row["source_refs"]
+                existing.token_usage = row.get("token_usage")
             else:
                 session.add(AnalysisResult(
                     file_id=file_id,
@@ -404,6 +406,7 @@ async def persist_analysis_results(
                     input_values=row["input_values"],
                     reason=row["reason"],
                     source_refs=row["source_refs"],
+                    token_usage=row.get("token_usage"),
                 ))
     await session.commit()
 
@@ -534,15 +537,17 @@ async def run_analysis_batch(
                 "rule_id": rule.rule_id,
                 "index": index,
             }
-            with work_item():
-                async with item_limiter.context(context):
-                    async with stage_limiter.context(context):
-                        result = await execute_rule(
-                            rule,
-                            field_values,
-                            require_coverage=plan.require_coverage,
-                            params=params,
-                        )
+            async with token_usage_scope("rule", rule_id=rule.rule_id) as usage:
+                with work_item():
+                    async with item_limiter.context(context):
+                        async with stage_limiter.context(context):
+                            result = await execute_rule(
+                                rule,
+                                field_values,
+                                require_coverage=plan.require_coverage,
+                                params=params,
+                            )
+                result = {**result, "token_usage": usage.snapshot()}
             if from_file:
                 result = {
                     **result,

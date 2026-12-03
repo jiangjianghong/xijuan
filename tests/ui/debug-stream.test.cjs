@@ -13,6 +13,7 @@ function setup() {
         <div id="debug-llm-reasoning-section"><div id="debug-llm-reasoning"></div></div>
         <div id="debug-llm-response"></div>
       </div>
+      <div id="debug-result-content"><div class="debug-result-card"></div></div>
       <div id="debug-loading-area"></div>
     </div>
   `, { runScripts: 'dangerously' });
@@ -21,6 +22,7 @@ function setup() {
     escapeHtml: value => String(value ?? '')
       .replaceAll('&', '&amp;').replaceAll('<', '&lt;')
       .replaceAll('>', '&gt;').replaceAll('"', '&quot;'),
+    tokenUsageHtml: usage => `<div class="data-card-field token-usage-row">${usage.actual.total_tokens} actual / ${usage.estimated.total_tokens} estimated</div>`,
   };
   w.eval(source + '\nwindow.rc = RuleConfig;');
   return { w, rc: w.rc };
@@ -53,6 +55,14 @@ test('analysis debug dispatches streamed model deltas', () => {
 
   assert.equal(w.document.getElementById('debug-llm-reasoning').textContent, 'checking');
   assert.equal(w.document.getElementById('debug-llm-response').textContent, '{"result":true}');
+});
+
+test('debug result displays actual and estimated token totals separately', () => {
+  const { rc, w } = setup();
+  rc.handleDebugEvent({ event: 'token_usage', data: { token_usage: {
+    actual: { total_tokens: 15 }, estimated: { total_tokens: 9 },
+  } } });
+  assert.equal(w.document.querySelector('.token-usage-row').textContent, '15 actual / 9 estimated');
 });
 
 test('debug output follows new stages until the user scrolls away', async () => {

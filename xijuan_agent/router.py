@@ -16,6 +16,7 @@ from sqlalchemy import func, or_, select
 from model.database import get_session_factory
 from model.tables import File as FileModel
 from utils.config import get_config
+from utils.token_usage import token_usage_scope
 from xijuan_agent.agent import stream_agent
 from service import agent_conversation_service as conversation_service
 
@@ -222,18 +223,13 @@ async def run_agent_stream(payload: AgentRunRequest):
 
     async def event_stream():
         title_task = None
-        if conversation["generate_title"]:
-            title_task = asyncio.create_task(
-                conversation_service.generate_title(
-                    conversation["conversation_id"],
-                    conversation["question_count"],
-                    conversation["title_questions"],
-                )
-            )
+        title_value = None
         answer_parts: list[str] = []
         terminal_event = None
+        terminal_data = None
         answer_outcome: str | None = "研究中断"
         assistant_saved = False
+        last_context_usage = None
 
         async def persist_answer() -> None:
             nonlocal assistant_saved
@@ -253,31 +249,60 @@ async def run_agent_stream(payload: AgentRunRequest):
         yield f"data: {json.dumps({'type': 'conversation', 'conversation_id': conversation['conversation_id'], 'title': conversation['title'], 'title_generation_due': conversation['generate_title']}, ensure_ascii=False)}\n\n"
 
         try:
-            async for chunk in stream_agent(file_ids, question, payload.history):
-                event = _parse_sse_event(chunk)
-                if event and event.get("type") == "token":
-                    answer_parts.append(str(event.get("text") or ""))
-                if event and event.get("type") == "context_window":
+            async with token_usage_scope("agent_run") as usage:
+                if conversation["generate_title"]:
+                    title_task = asyncio.create_task(
+                        conversation_service.generate_title(
+                            conversation["conversation_id"],
+                            conversation["question_count"],
+                            conversation["title_questions"],
+                        )
+                    )
+                async for chunk in stream_agent(file_ids, question, payload.history):
+                    event = _parse_sse_event(chunk)
+                    if event and event.get("type") == "token":
+                        answer_parts.append(str(event.get("text") or ""))
+                    if event and event.get("type") == "context_window":
+                        last_context_usage = event
+                        try:
+                            await conversation_service.save_context_usage(
+                                conversation["conversation_id"], event
+                            )
+                        except Exception as exc:
+                            logger.warning(
+                                "智能体上下文用量持久化失败 conversation_id={} error={}",
+                                conversation["conversation_id"],
+                                exc,
+                            )
+                    if event and event.get("type") in {"done", "error"}:
+                        terminal_data = event
+                        answer_outcome = "研究中断" if event["type"] == "error" else None
+                    else:
+                        yield chunk
+
+                if title_task is not None:
+                    try:
+                        title_value = await title_task
+                    except Exception as exc:
+                        logger.warning("智能体标题任务失败 conversation_id={} error={}", conversation["conversation_id"], exc)
+                usage_snapshot = usage.snapshot()
+                if terminal_data is not None:
+                    terminal_data["token_usage"] = usage_snapshot
+                    terminal_event = f"data: {json.dumps(terminal_data, ensure_ascii=False, separators=(',', ':'))}\n\n"
+                if last_context_usage:
                     try:
                         await conversation_service.save_context_usage(
-                            conversation["conversation_id"], event
+                            conversation["conversation_id"],
+                            {**last_context_usage, "token_usage": usage_snapshot},
                         )
                     except Exception as exc:
                         logger.warning(
-                            "智能体上下文用量持久化失败 conversation_id={} error={}",
-                            conversation["conversation_id"],
-                            exc,
+                            "智能体 Token 用量持久化失败 conversation_id={} error={}",
+                            conversation["conversation_id"], exc,
                         )
-                if event and event.get("type") in {"done", "error"}:
-                    terminal_event = chunk
-                    answer_outcome = "研究中断" if event["type"] == "error" else None
-                else:
-                    yield chunk
 
-            if title_task is not None and title_task.done():
-                title = title_task.result()
-                if title:
-                    yield f"data: {json.dumps({'type': 'conversation_title', 'conversation_id': conversation['conversation_id'], 'title': title}, ensure_ascii=False)}\n\n"
+            if title_value:
+                yield f"data: {json.dumps({'type': 'conversation_title', 'conversation_id': conversation['conversation_id'], 'title': title_value}, ensure_ascii=False)}\n\n"
             await persist_answer()
             if terminal_event:
                 yield terminal_event
@@ -290,4 +315,3 @@ async def run_agent_stream(payload: AgentRunRequest):
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
     )
-

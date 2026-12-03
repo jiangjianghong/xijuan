@@ -266,7 +266,7 @@ body.workbench {
 .workbench .api-docs-shell { grid-template-columns: 220px minmax(0,1fr); gap: 20px; }
 .workbench .api-docs-toc { position: sticky; top: 84px; height: fit-content; max-height: calc(100vh - 108px); }
 .workbench .api-docs-body { padding: 26px; }
-.workbench .stats-kpi-grid { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 0; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+.workbench .stats-kpi-grid { display: grid; grid-template-columns: repeat(5,minmax(0,1fr)); gap: 0; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
 .workbench .stats-kpi-card { border: 0; border-right: 1px solid var(--border); border-radius: 0; background: #fff; padding: 22px; box-shadow: none; }
 .workbench .stats-kpi-card:last-child { border-right: 0; }
 .workbench .stats-kpi-icon { display: none; }

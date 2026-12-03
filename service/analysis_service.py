@@ -33,6 +33,7 @@ from utils.llm_client import chat_completion, chat_completion_stream_events
 from utils.output_schema import render_schema_prompt
 from utils.prompt_contract import REASON_FIRST_RESULT_CONSTRAINT, REASON_FIRST_VALUE_CONSTRAINT
 from utils.text_utils import normalize_cjk_quotes, salvage_reason, salvage_value_reason
+from utils.token_usage import token_usage_scope
 from utils.tokenizer import encoding_name_for, estimate_message_tokens
 from utils.web_search import bocha_web_search
 
@@ -81,6 +82,7 @@ class FileRuleComputation:
     source_refs: dict[str, Any] | None
     success: bool
     version: int = 1
+    token_usage: dict[str, Any] | None = None
 
 
 async def _compute_file_rule(
@@ -190,15 +192,17 @@ async def _compute_file_rules(
             "rule_id": rule.rule_id,
         }
         with work_item():
-            async with file_limiter.context(context):
-                async with total_limiter.context(context):
-                    return await _compute_file_rule(
-                        rule,
-                        field_values,
-                        field_source_refs,
-                        calc_precision,
-                        params,
-                    )
+            async with token_usage_scope("rule", rule_id=rule.rule_id) as usage:
+                async with file_limiter.context(context):
+                    async with total_limiter.context(context):
+                        computation = await _compute_file_rule(
+                            rule,
+                            field_values,
+                            field_source_refs,
+                            calc_precision,
+                            params,
+                        )
+                return replace(computation, token_usage=usage.snapshot())
 
     tasks = [asyncio.create_task(guarded(rule)) for rule in rules]
     try:
@@ -716,6 +720,7 @@ async def _persist_file_computation(
         "input_values": item.input_values,
         "reason": item.reason,
         "source_refs": item.source_refs,
+        "token_usage": item.token_usage,
     }
     if existing:
         for key, value in values.items():
@@ -775,6 +780,7 @@ def _callback_item(
         "reason": item.reason,
         "input_values": item.input_values,
         "source_refs": item.source_refs,
+        "token_usage": item.token_usage,
         "success": item.success,
         "index": index,
         "total": total,
@@ -795,6 +801,7 @@ def _stream_item(
         "input_values": item.input_values,
         "reason": item.reason,
         "source_refs": item.source_refs,
+        "token_usage": item.token_usage,
         "success": item.success,
         "current": index,
         "total": total,

@@ -1021,6 +1021,7 @@ const App = {
                                         <span class="data-card-field-label">值:</span>
                                         <span class="data-card-field-value">${this.escapeHtml(item.extracted_value) || '-'}</span>
                                     </div>
+                                    ${Utils.tokenUsageHtml(item.token_usage)}
                                     ${item.reason ? `
                                         <div class="data-card-field">
                                             <span class="data-card-field-label">原因:</span>
@@ -1059,6 +1060,7 @@ const App = {
                                         <span class="data-card-field-label">结果:</span>
                                         <span class="data-card-field-value">${this.escapeHtml(item.result_value) || '-'}</span>
                                     </div>
+                                    ${Utils.tokenUsageHtml(item.token_usage)}
                                     ${item.input_values ? `
                                         <div class="data-card-field">
                                             <span class="data-card-field-label">输入:</span>

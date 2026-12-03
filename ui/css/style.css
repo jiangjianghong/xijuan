@@ -4902,6 +4902,10 @@ input[type="checkbox"] {
 
 .stats-kpi-card.tone-primary { border-left-color: var(--bio-med); }
 
+.token-usage-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; padding-top: 6px; border-top: 1px solid rgba(44,76,59,0.08); }
+.token-usage-row .data-card-field-value { color: var(--text-secondary); font-size: 11px; overflow-wrap: anywhere; }
+.token-usage-row .data-card-field-label { color: var(--bio-dark); }
+
 /* ── 图表网格 ── */
 .stats-chart-grid {
     display: grid;
