@@ -112,9 +112,12 @@ class ReadOnlySession:
     def __init__(self, rows):
         self.rows = rows
         self.execute_count = 0
+        self.transaction_active = False
+        self.rollback_count = 0
 
     async def execute(self, statement):
         self.execute_count += 1
+        self.transaction_active = True
         # 这个 stub 模拟「只有规则、没有入参定义」的库：入参清单查询返回空，
         # 否则 load_type_param_defs_by_types 会拿到规则行
         if _selects_table(statement, "type_param"):
@@ -123,6 +126,10 @@ class ReadOnlySession:
 
     def add(self, value):
         raise AssertionError("独立分析不得写数据库")
+
+    async def rollback(self):
+        self.rollback_count += 1
+        self.transaction_active = False
 
     async def commit(self):
         raise AssertionError("独立分析不得 commit")
@@ -639,9 +646,13 @@ class FileModeSession:
         self.execute_count = 0
         self.added = []
         self.commits = 0
+        self.rollbacks = 0
+        self.transaction_active = False
+        self.transaction_events = []
 
     async def execute(self, statement):
         self.execute_count += 1
+        self.transaction_active = True
         if _selects_table(statement, "type_param"):
             return _Result([])
         rows = self._batches.pop(0) if self._batches else []
@@ -650,8 +661,15 @@ class FileModeSession:
     def add(self, value):
         self.added.append(value)
 
+    async def rollback(self):
+        self.rollbacks += 1
+        self.transaction_active = False
+        self.transaction_events.append("rollback")
+
     async def commit(self):
         self.commits += 1
+        self.transaction_active = False
+        self.transaction_events.append("commit")
 
 
 @pytest.mark.anyio
@@ -799,20 +817,41 @@ async def test_values_source_keeps_error_none_and_skips_file_queries(monkeypatch
     assert data["items"][0]["error"] is None
 
 
+@pytest.mark.anyio
+async def test_run_analysis_batch_releases_read_transaction_before_rule_execution(monkeypatch):
+    session = ReadOnlySession([_orm_rule("amount_check", ["amount"], priority=1)])
+
+    async def fake_execute(rule, field_values, *, require_coverage=False, **kwargs):
+        assert session.transaction_active is False
+        return _success(rule)
+
+    monkeypatch.setattr(analysis_run_service, "execute_rule", fake_execute)
+
+    await analysis_run_service.run_analysis_batch(
+        [{"type_id": "contract", "biz_id": "b0", "field_values": {"amount": "1"}}],
+        session,
+    )
+
+    assert session.rollback_count == 1
+    assert session.transaction_active is False
+
+
 # ── persist 落库 ────────────────────────────────────────────
 
 
 @pytest.mark.anyio
 async def test_persist_inserts_new_analysis_results(monkeypatch):
-    async def fake_execute(rule, field_values, *, require_coverage=False, **kwargs):
-        return {**_success(rule), "result": "true", "reason": "命中"}
-
-    monkeypatch.setattr(analysis_run_service, "execute_rule", fake_execute)
     session = FileModeSession(
         rules=[_orm_rule("amount_check", ["amount"], priority=1)],
         files=[_orm_file("f1")],
         extractions=[_orm_extraction("f1", "amount", "120")],
     )
+
+    async def fake_execute(rule, field_values, *, require_coverage=False, **kwargs):
+        assert session.transaction_active is False
+        return {**_success(rule), "result": "true", "reason": "命中"}
+
+    monkeypatch.setattr(analysis_run_service, "execute_rule", fake_execute)
     # persist 阶段会再查一次已有结果：返回空表示需要 insert
     session._batches.append([])
 
@@ -828,7 +867,9 @@ async def test_persist_inserts_new_analysis_results(monkeypatch):
     assert row.file_id == "f1"
     assert row.rule_id == "amount_check"
     assert row.result_value == "true"
-    assert session.commits >= 1
+    assert session.rollbacks == 1
+    assert session.commits == 1
+    assert session.transaction_events == ["rollback", "commit"]
 
 
 @pytest.mark.anyio
@@ -1036,8 +1077,8 @@ async def test_independent_item_limit_is_shared_across_concurrent_batches(monkey
     ]
 
     first_result, second_result = await asyncio.gather(
-        analysis_run_service.run_analysis_batch(first, object()),
-        analysis_run_service.run_analysis_batch(second, object()),
+        analysis_run_service.run_analysis_batch(first, ReadOnlySession([])),
+        analysis_run_service.run_analysis_batch(second, ReadOnlySession([])),
     )
 
     assert peak == 2
@@ -1068,7 +1109,7 @@ async def test_independent_item_keeps_rule_and_callback_order(monkeypatch):
     monkeypatch.setattr(analysis_run_service, "execute_rule", fake_execute)
     response = await analysis_run_service.run_analysis_batch(
         [{"type_id": "contract", "biz_id": "b1", "field_values": {}}],
-        object(),
+        ReadOnlySession([]),
         on_rule_done=on_rule_done,
     )
 
@@ -1105,7 +1146,7 @@ async def test_independent_limit_applies_to_rules_not_items(monkeypatch):
     # 单个 item、6 条规则：闸门在 item 层时串行跑，peak 恒为 1
     result = await analysis_run_service.run_analysis_batch(
         [{"type_id": "contract", "biz_id": "b0", "field_values": {}}],
-        object(),
+        ReadOnlySession([]),
     )
 
     assert peak == 4
@@ -1138,7 +1179,7 @@ async def test_independent_results_stay_in_config_order_despite_completion_order
 
     result = await analysis_run_service.run_analysis_batch(
         [{"type_id": "contract", "biz_id": "b0", "field_values": {}}],
-        object(),
+        ReadOnlySession([]),
         on_rule_done=on_rule_done,
     )
 

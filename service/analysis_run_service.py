@@ -448,6 +448,10 @@ async def run_analysis_batch(
     # 单次 IN 查询而非按 type 循环，理由同 _load_rules_by_type：避免 N+1。
     param_defs_by_type = await load_type_param_defs_by_types(type_ids, session)
 
+    # 规则执行可能长时间等待 LLM；快照已脱离 ORM Session，先结束只读事务归还连接。
+    # persist=True 时会在计算结束后重新开启事务写入结果。
+    await session.rollback()
+
     concurrency_cfg = get_config().concurrency
     stage_limiter = get_limiter("global_analysis", concurrency_cfg.global_analysis)
     # 闸门在规则层：所有独立分析请求合计同时执行的规则数，与 task_file_analysis
