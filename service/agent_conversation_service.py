@@ -12,9 +12,10 @@ from uuid import uuid4
 import httpx
 from loguru import logger
 from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from model.database import get_session_factory
-from model.tables import AgentConversation
+from model.tables import AgentConversation, AgentConversationEvent
 from utils.concurrency import get_limiter
 from utils.config import get_config
 from utils.token_usage import estimate_messages_tokens, has_token_usage_scope, record_token_usage
@@ -23,6 +24,56 @@ from utils.tokenizer import count_tokens, encoding_name_for
 
 TITLE_GENERATION_COUNTS = {1, 3, 5}
 FALLBACK_TITLE_LENGTH = 32
+
+
+async def migrate_legacy_agent_conversations(session: AsyncSession) -> int:
+    """将旧会话消息及其引用、用量快照一次性迁移为事件。"""
+    rows = (await session.execute(select(AgentConversation))).scalars().all()
+    migrated = 0
+    for row in rows:
+        messages = row.messages or []
+        file_ids = row.file_ids or []
+        context_usage = row.context_usage
+        if not messages and not file_ids and not context_usage:
+            continue
+
+        legacy_turn = 0
+        turn_id = f"legacy-{legacy_turn}"
+        for message in messages:
+            if message.get("role") == "user":
+                legacy_turn += 1
+                turn_id = f"legacy-{legacy_turn}"
+            session.add(AgentConversationEvent(
+                conversation_id=row.conversation_id,
+                turn_id=turn_id,
+                event_type="message",
+                payload={**message, "source": "legacy_migration"},
+                created_at=row.created_at,
+            ))
+        if file_ids:
+            session.add(AgentConversationEvent(
+                conversation_id=row.conversation_id,
+                turn_id="legacy-references",
+                event_type="file_references",
+                payload={"file_ids": file_ids, "source": "legacy_migration"},
+                created_at=row.created_at,
+            ))
+        if context_usage:
+            session.add(AgentConversationEvent(
+                conversation_id=row.conversation_id,
+                turn_id="legacy-context",
+                event_type="context_usage",
+                payload={"usage": context_usage, "source": "legacy_migration"},
+                created_at=row.created_at,
+            ))
+        row.messages = []
+        row.file_ids = []
+        row.context_usage = None
+        migrated += 1
+
+    if migrated:
+        await session.commit()
+    return migrated
 
 
 def fallback_title(question: str) -> str:

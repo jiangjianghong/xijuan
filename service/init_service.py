@@ -333,6 +333,11 @@ async def init_database() -> None:
     session_factory = get_session_factory()
     async with session_factory() as session:
         await backfill_config_versions(session)
+        from service.agent_conversation_service import migrate_legacy_agent_conversations
+
+        migrated_conversations = await migrate_legacy_agent_conversations(session)
+        if migrated_conversations:
+            logger.info("已迁移旧智能体会话: {} 条", migrated_conversations)
 
     logger.info("数据库表检查完成")
 

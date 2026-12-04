@@ -3,19 +3,26 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 import pytest
 
-from model.tables import AgentConversation
+from model.tables import (
+    AgentConversation,
+    AgentConversationAttachment,
+    AgentConversationEvent,
+)
 
 
 @pytest.fixture
 def conversation_db(monkeypatch):
     engine = create_engine("sqlite://")
     AgentConversation.__table__.create(engine)
+    AgentConversationEvent.__table__.create(engine)
+    AgentConversationAttachment.__table__.create(engine)
 
     class SessionAdapter:
         async def __aenter__(self):
@@ -47,6 +54,137 @@ def conversation_db(monkeypatch):
     monkeypatch.setattr(agent_router_module, "get_session_factory", lambda: SessionAdapter)
     yield SessionAdapter
     engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_legacy_migration_preserves_events_and_clears_legacy_fields(conversation_db):
+    from sqlalchemy import select
+
+    from service.agent_conversation_service import migrate_legacy_agent_conversations
+
+    created_at = datetime(2026, 12, 4, 10, 30)
+    async with conversation_db() as session:
+        session.add(AgentConversation(
+            conversation_id="legacy-with-content",
+            title="旧会话",
+            title_edited=False,
+            title_generation_count=0,
+            question_count=1,
+            questions=["第一问"],
+            messages=[
+                {"role": "user", "text": "第一问"},
+                {"role": "assistant", "text": "第一答", "outcome": "complete"},
+            ],
+            file_ids=["file-a", "file-b"],
+            context_usage={"estimated_tokens": 17},
+            created_at=created_at,
+            updated_at=created_at,
+        ))
+        await session.commit()
+
+        assert await migrate_legacy_agent_conversations(session) == 1
+        events = (await session.execute(
+            select(AgentConversationEvent).order_by(AgentConversationEvent.event_id)
+        )).scalars().all()
+        messages = [event for event in events if event.event_type == "message"]
+        assert [event.payload["text"] for event in messages] == ["第一问", "第一答"]
+        assert all(event.payload["source"] == "legacy_migration" for event in messages)
+        assert messages[0].turn_id == messages[1].turn_id == "legacy-1"
+        assert messages[0].created_at == created_at
+        assert messages[1].payload == {
+            "role": "assistant",
+            "text": "第一答",
+            "outcome": "complete",
+            "source": "legacy_migration",
+        }
+
+        references = next(event for event in events if event.event_type == "file_references")
+        assert references.turn_id == "legacy-references"
+        assert references.payload == {
+            "file_ids": ["file-a", "file-b"],
+            "source": "legacy_migration",
+        }
+        usage = next(event for event in events if event.event_type == "context_usage")
+        assert usage.turn_id == "legacy-context"
+        assert usage.payload == {
+            "usage": {"estimated_tokens": 17},
+            "source": "legacy_migration",
+        }
+
+        row = await session.get(AgentConversation, "legacy-with-content")
+        assert row.messages == []
+        assert row.file_ids == []
+        assert row.context_usage is None
+        event_count = len(events)
+        assert await migrate_legacy_agent_conversations(session) == 0
+        events_after_retry = (await session.execute(
+            select(AgentConversationEvent).order_by(AgentConversationEvent.event_id)
+        )).scalars().all()
+        assert len(events_after_retry) == event_count
+
+
+@pytest.mark.asyncio
+async def test_legacy_migration_leaves_empty_legacy_row_unchanged(conversation_db):
+    from service.agent_conversation_service import migrate_legacy_agent_conversations
+
+    from sqlalchemy import select
+
+    created_at = datetime(2026, 12, 4, 11, 0)
+    async with conversation_db() as session:
+        session.add(AgentConversation(
+            conversation_id="legacy-empty",
+            title="空会话",
+            title_edited=False,
+            title_generation_count=0,
+            question_count=0,
+            questions=[],
+            messages=[],
+            file_ids=[],
+            context_usage=None,
+            created_at=created_at,
+            updated_at=created_at,
+        ))
+        await session.commit()
+
+        assert await migrate_legacy_agent_conversations(session) == 0
+        row = await session.get(AgentConversation, "legacy-empty")
+        assert row.messages == []
+        assert row.file_ids == []
+        assert row.context_usage is None
+        assert (await session.execute(select(AgentConversationEvent))).scalars().all() == []
+
+
+@pytest.mark.asyncio
+async def test_agent_conversation_event_and_attachment_models_support_sqlite(conversation_db):
+    from sqlalchemy import select
+
+    async with conversation_db() as session:
+        session.add(AgentConversationEvent(
+            conversation_id="conversation-a",
+            turn_id="turn-a",
+            event_type="tool_result",
+            payload={"ok": True},
+            created_at=datetime(2026, 12, 4, 12, 0),
+        ))
+        session.add(AgentConversationAttachment(
+            conversation_id="conversation-a",
+            turn_id="turn-a",
+            tool_call_id="tool-a",
+            file_id="file-a",
+            page_num=2,
+            mime_type="image/png",
+            image_bytes=b"\x89PNG\r\n",
+            created_at=datetime(2026, 12, 4, 12, 0),
+        ))
+        await session.commit()
+
+        event = (await session.execute(select(AgentConversationEvent))).scalar_one()
+        attachment = (await session.execute(select(AgentConversationAttachment))).scalar_one()
+        assert event.event_id == 1
+        assert event.payload == {"ok": True}
+        assert attachment.attachment_id == 1
+        assert attachment.conversation_id == "conversation-a"
+        assert attachment.image_bytes == b"\x89PNG\r\n"
 
 
 @pytest.mark.asyncio

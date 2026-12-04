@@ -12,6 +12,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
     String,
     Text,
     event,
@@ -57,6 +58,53 @@ class AgentConversation(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, default=func.now(), onupdate=func.now(), index=True
+    )
+
+
+class AgentConversationEvent(Base):
+    """有序保存智能体会话事件。"""
+
+    __tablename__ = "agent_conversation_event"
+
+    event_id: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True
+    )
+    conversation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("agent_conversation.conversation_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    turn_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    event_type: Mapped[str] = mapped_column(String(50), nullable=False)
+    payload: Mapped[dict] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+    __table_args__ = (
+        Index("ix_agent_conversation_event_order", "conversation_id", "event_id"),
+    )
+
+
+class AgentConversationAttachment(Base):
+    """按会话归属保存智能体工具产生的图片附件。"""
+
+    __tablename__ = "agent_conversation_attachment"
+
+    attachment_id: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True
+    )
+    conversation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("agent_conversation.conversation_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    turn_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    tool_call_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    file_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    page_num: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    mime_type: Mapped[str] = mapped_column(String(100), nullable=False)
+    image_bytes: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=func.now())
+
+    __table_args__ = (
+        Index("ix_agent_conversation_attachment_owner", "conversation_id"),
     )
 
 
