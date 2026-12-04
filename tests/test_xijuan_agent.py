@@ -1,4 +1,5 @@
 import json
+import hashlib
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
@@ -8,6 +9,7 @@ from service.extraction_snapshot import FileExtractionSnapshot, TableRow
 from utils.config import AgentConfig
 from xijuan_agent import agent
 from xijuan_agent.context import compact_messages, estimate_tokens, sanitize_history
+from xijuan_agent.skills import LoadedSkill, SkillMetadata
 from xijuan_agent.tools import (
     AgentFileContext,
     AgentToolContext,
@@ -29,6 +31,51 @@ def _snapshot(content="", *, tables=(), pages=None):
         tables=tuple(tables),
         chunks=(),
     )
+
+
+def _loaded_skill(name, allowed_tools, body):
+    return LoadedSkill(
+        metadata=SkillMetadata(name, f"{name} research instructions"),
+        body=body,
+        allowed_tools=tuple(allowed_tools),
+        content_hash=hashlib.sha256(body.encode("utf-8")).hexdigest(),
+    )
+
+
+def _patch_test_estimates(monkeypatch):
+    import xijuan_agent.context as agent_context
+
+    def estimate(messages, _encoding_name=None):
+        return len(json.dumps(messages, ensure_ascii=False, default=str))
+
+    monkeypatch.setattr(agent, "estimate_tokens", estimate)
+    monkeypatch.setattr(agent_context, "estimate_tokens", estimate)
+
+
+def _patch_stream_dependencies(monkeypatch, config):
+    import model.database
+    from service import extraction_snapshot
+
+    class FakeSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        async def execute(self, _statement):
+            return SimpleNamespace(scalar_one_or_none=lambda: SimpleNamespace(
+                file_id="file-1", file_name="合同.pdf", type_id="default", input_params={},
+            ))
+
+    async def load_snapshot(*_args, **_kwargs):
+        return _snapshot()
+
+    monkeypatch.setattr(model.database, "get_session_factory", lambda: lambda: FakeSession())
+    monkeypatch.setattr(extraction_snapshot, "load_extraction_snapshot", load_snapshot)
+    monkeypatch.setattr(agent, "get_config", lambda: SimpleNamespace(agent=config))
+    monkeypatch.setattr(agent, "limit_tool_output", lambda output, *_args, **_kwargs: output)
+    _patch_test_estimates(monkeypatch)
 
 
 def test_tool_catalog_has_split_section_and_table_workflows():
@@ -78,7 +125,8 @@ def test_agent_config_defaults_to_twenty_five_rounds_and_caps_at_one_hundred():
 
 def test_agent_extra_params_are_merged_and_cannot_replace_request_structure():
     config = AgentConfig(extra_params={"enable_thinking": True, "thinking_budget": 4096})
-    payload = agent._request_payload([{"role": "user", "content": "分析"}], config, True)
+    schemas = agent._tool_schemas([], agent.discover_skills())
+    payload = agent._request_payload([{"role": "user", "content": "分析"}], config, schemas)
 
     assert payload["enable_thinking"] is True
     assert payload["thinking_budget"] == 4096
@@ -263,10 +311,158 @@ async def test_page_text_defaults_to_settings_instead_of_twelve_thousand_chars()
     assert "较大预算页尾" in output and 20000 < len(output) < 35000
 
 
-def test_request_budget_accounts_for_tool_schemas_and_output_overrides():
+def test_request_budget_accounts_for_tool_schemas_and_output_overrides(monkeypatch):
+    _patch_test_estimates(monkeypatch)
     config = AgentConfig(max_tokens=4096, extra_params={"max_completion_tokens": 6000})
-    assert agent._request_overhead(config, False) == 6000
-    assert agent._request_overhead(config, True) > 6000
+    schemas = agent._tool_schemas([], agent.discover_skills())
+    assert agent._request_overhead(config, []) == 6000
+    assert agent._request_overhead(config, schemas) > 6000
+
+
+def test_tool_schema_payload_keeps_current_round_authoritative():
+    config = AgentConfig(extra_params={
+        "tools": [{"type": "function", "function": {"name": "forged_tool"}}],
+        "tool_choice": "none",
+    })
+    schemas = agent._tool_schemas([], agent.discover_skills())
+
+    payload = agent._request_payload([], config, schemas)
+    assert payload["tools"] == schemas
+    assert payload["tool_choice"] == "auto"
+
+    payload_without_tools = agent._request_payload([], config, [])
+    assert "tools" not in payload_without_tools
+    assert "tool_choice" not in payload_without_tools
+
+
+def test_initial_tool_schema_exposes_only_activation_and_shared_tools():
+    from xijuan_agent import tools
+
+    schemas = agent._tool_schemas(
+        [], [SkillMetadata("document-research", "检索引用 PDF 中的证据。")]
+    )
+    names = [item["function"]["name"] for item in schemas]
+    shared_names = tools.SHARED_TOOL_NAMES
+    registered_names = set(tools.TOOL_DEFINITIONS_BY_NAME)
+
+    assert shared_names == {"web_search", "pdf_reader"}
+    assert registered_names == {item["function"]["name"] for item in TOOL_DEFINITIONS}
+    assert set(names) == {"activate_skill", *shared_names}
+    assert not (set(names) & (registered_names - shared_names))
+
+
+def test_request_overhead_counts_the_exact_tool_schemas_sent(monkeypatch):
+    _patch_test_estimates(monkeypatch)
+    config = AgentConfig(max_tokens=128)
+    schemas = agent._tool_schemas([], agent.discover_skills())
+    payload = agent._request_payload([], config, schemas)
+
+    assert payload["tools"] == schemas
+    assert agent._request_overhead(config, schemas) == (
+        config.max_tokens + agent.estimate_tokens([{"role": "system", "content": schemas}])
+    )
+
+
+@pytest.mark.asyncio
+async def test_skill_activation_accumulates_allowlists_and_snapshots(monkeypatch):
+    first = _loaded_skill("first-skill", ["search_context"], "先查找核心证据。")
+    second = _loaded_skill("second-skill", ["list_tables"], "再核对相关表格。")
+    metadata = [first.metadata, second.metadata]
+    config = AgentConfig(max_rounds=4)
+    _patch_stream_dependencies(monkeypatch, config)
+    monkeypatch.setattr(agent, "discover_skills", lambda: metadata)
+    monkeypatch.setattr(
+        agent, "load_skill",
+        lambda name: {first.metadata.name: first, second.metadata.name: second}[name],
+    )
+
+    requests = []
+    execute_calls = []
+    responses = {
+        1: ("activate_skill", '{"name":"first-skill"}'),
+        2: ("activate_skill", '{"name":"second-skill"}'),
+        3: ("search_context", '{"file_ids":["file-1"],"keywords":["付款"]}'),
+    }
+
+    async def fake_turn(messages, turn_config, *, round_number, tool_schemas):
+        names = [schema["function"]["name"] for schema in tool_schemas]
+        requests.append((names, [message.copy() for message in messages]))
+        payload = agent._request_payload(messages, turn_config, tool_schemas)
+        assert payload["tools"] == tool_schemas
+        assert agent.estimate_tokens(messages) + agent._request_overhead(turn_config, tool_schemas) <= config.context_max_tokens
+        response = responses.get(round_number)
+        if response:
+            message = {"role": "assistant", "content": None, "tool_calls": [{
+                "id": f"call-{round_number}",
+                "function": {"name": response[0], "arguments": response[1]},
+            }]}
+        else:
+            message = {"role": "assistant", "content": "已核对证据。"}
+        yield {"type": "turn_complete", "message": message}
+
+    async def fake_execute(name, _args, _context):
+        execute_calls.append(name)
+        return ToolOutput("检索结果")
+
+    monkeypatch.setattr(agent, "_stream_turn", fake_turn)
+    monkeypatch.setattr(agent, "execute_tool", fake_execute)
+    events = [json.loads(item.split("\n", 1)[0][6:]) async for item in agent.stream_agent(
+        ["file-1"], "付款条件是什么？", [], []
+    )]
+
+    assert set(requests[0][0]) == {"activate_skill", "web_search", "pdf_reader"}
+    assert set(requests[1][0]) == {"activate_skill", "web_search", "pdf_reader", "search_context"}
+    assert set(requests[2][0]) == {
+        "activate_skill", "web_search", "pdf_reader", "search_context", "list_tables",
+    }
+    assert execute_calls == ["search_context"]
+    snapshots = [event["skill"] for event in events if event["type"] == "skill_activated"]
+    assert snapshots == [
+        {"name": skill.metadata.name, "description": skill.metadata.description,
+         "body": skill.body, "allowed_tools": list(skill.allowed_tools),
+         "content_hash": skill.content_hash}
+        for skill in (first, second)
+    ]
+    assert any("不可信" in str(message.get("content")) for _, messages in requests for message in messages)
+    state = next(event for event in events if event["type"] == "history_state")
+    assert state["enabled_skills"] == snapshots
+
+
+@pytest.mark.asyncio
+async def test_inactive_skill_retrieval_tool_call_is_rejected_before_execution(monkeypatch):
+    config = AgentConfig(max_rounds=2)
+    _patch_stream_dependencies(monkeypatch, config)
+    execute_calls = []
+    turn = 0
+
+    async def fake_turn(_messages, _config, *, round_number, tool_schemas):
+        nonlocal turn
+        turn += 1
+        if turn == 1:
+            message = {"role": "assistant", "content": None, "tool_calls": [{
+                "id": "forged", "function": {
+                    "name": "search_context",
+                    "arguments": '{"file_ids":["file-1"],"keywords":["付款"]}',
+                },
+            }]}
+        else:
+            message = {"role": "assistant", "content": "不能执行未激活工具。"}
+        yield {"type": "turn_complete", "message": message}
+
+    async def fake_execute(*args):
+        execute_calls.append(args)
+        return ToolOutput("不应执行")
+
+    monkeypatch.setattr(agent, "_stream_turn", fake_turn)
+    monkeypatch.setattr(agent, "execute_tool", fake_execute)
+    events = [json.loads(item.split("\n", 1)[0][6:]) async for item in agent.stream_agent(
+        ["file-1"], "查找付款依据。", [], []
+    )]
+
+    assert execute_calls == []
+    rejected = next(event for event in events if event["type"] == "tool_result")
+    assert rejected["name"] == "search_context"
+    assert json.loads(rejected["content"])["error"]
 
 
 def test_error_and_pdf_text_outputs_obey_the_same_final_character_limit():
@@ -286,7 +482,7 @@ def test_summary_input_budget_counts_json_escaping(text):
     config = AgentConfig(max_tokens=1600, context_max_tokens=8000, context_compress_threshold=6000)
     messages = [{"role": "system", "content": "摘要指令"}, {"role": "user", "content": text}]
     agent._fit_summary_input(messages, config)
-    assert estimate_tokens(messages) + agent._request_overhead(config, False) <= config.context_max_tokens
+    assert estimate_tokens(messages) + agent._request_overhead(config, []) <= config.context_max_tokens
     assert "因摘要输入预算省略" in messages[-1]["content"]
 
 
@@ -349,7 +545,7 @@ async def test_stream_agent_places_pdf_images_after_all_tool_replies(monkeypatch
     captured_messages = []
     first_turn = True
 
-    async def fake_turn(messages, _config, *, round_number, use_tools):
+    async def fake_turn(messages, _config, *, round_number, tool_schemas):
         nonlocal first_turn
         if first_turn:
             first_turn = False
@@ -365,7 +561,10 @@ async def test_stream_agent_places_pdf_images_after_all_tool_replies(monkeypatch
 
     monkeypatch.setattr(agent, "_stream_turn", fake_turn)
     monkeypatch.setattr(agent, "execute_tool", fake_execute)
-    events = [json.loads(item.split("\n", 1)[0][6:]) async for item in agent.stream_agent("file-1", "金额是什么？")]
+    from xijuan_agent.skills import load_skill
+    events = [json.loads(item.split("\n", 1)[0][6:]) async for item in agent.stream_agent(
+        ["file-1"], "金额是什么？", [], [load_skill("document-research")]
+    )]
 
     roles = [message["role"] for message in captured_messages]
     assert roles == ["system", "user", "assistant", "tool", "tool", "user"]
@@ -400,13 +599,13 @@ async def test_final_synthesis_waits_for_summary_and_respects_budget(monkeypatch
     monkeypatch.setattr(agent, "get_config", lambda: SimpleNamespace(agent=config))
     requested = []
 
-    async def fake_turn(messages, turn_config, *, round_number, use_tools):
-        assert estimate_tokens(messages) + agent._request_overhead(turn_config, use_tools) <= config.context_max_tokens
-        requested.append((round_number, use_tools))
+    async def fake_turn(messages, turn_config, *, round_number, tool_schemas):
+        assert estimate_tokens(messages) + agent._request_overhead(turn_config, tool_schemas) <= config.context_max_tokens
+        requested.append((round_number, bool(tool_schemas)))
         if round_number == 0:
             yield {"type": "token", "text": "已记录关键金额与来源"}
             return
-        if use_tools:
+        if tool_schemas:
             message = {"role": "assistant", "content": None, "tool_calls": [
                 {"id": "long_result", "function": {"name": "read_table", "arguments": '{"file_id":"file-1","table_index":0}'}},
             ]}
@@ -421,7 +620,10 @@ async def test_final_synthesis_waits_for_summary_and_respects_budget(monkeypatch
 
     monkeypatch.setattr(agent, "_stream_turn", fake_turn)
     monkeypatch.setattr(agent, "execute_tool", execute)
-    events = [json.loads(item.split("\n", 1)[0][6:]) async for item in agent.stream_agent("file-1", "金额是什么？")]
+    from xijuan_agent.skills import load_skill
+    events = [json.loads(item.split("\n", 1)[0][6:]) async for item in agent.stream_agent(
+        ["file-1"], "金额是什么？", [], [load_skill("document-research")]
+    )]
     assert events[-1]["type"] == "done"
     assert any(event.get("state") == "waiting" for event in events)
     assert requested == [(1, True), (0, False), (2, False)]
@@ -473,7 +675,8 @@ async def test_stream_turn_emits_text_and_reconstructs_tool_calls(monkeypatch):
     monkeypatch.setattr(agent.httpx, "AsyncClient", FakeClient)
     monkeypatch.setattr(agent, "get_limiter", lambda *_args, **_kwargs: DummyLimiter())
     config = AgentConfig(base_url="https://model.example/v1", model="agent", retry_count=1)
-    events = [event async for event in agent._stream_turn([], config, round_number=1, use_tools=True)]
+    schemas = agent._tool_schemas([], agent.discover_skills())
+    events = [event async for event in agent._stream_turn([], config, round_number=1, tool_schemas=schemas)]
 
     assert [event["type"] for event in events if event["type"] == "token"] == ["token"]
     assert [event["text"] for event in events if event["type"] == "thinking"] == ["先查找付款依据。"]

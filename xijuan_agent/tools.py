@@ -201,6 +201,11 @@ TOOL_DEFINITIONS = [
     ),
 ]
 
+TOOL_DEFINITIONS_BY_NAME = {
+    item["function"]["name"]: item for item in TOOL_DEFINITIONS
+}
+SHARED_TOOL_NAMES = frozenset({"web_search", "pdf_reader"})
+
 
 def _bounded_int(value: Any, name: str, default: int, minimum: int = 1, maximum: int = 20) -> int:
     if value is None:

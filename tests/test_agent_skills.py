@@ -167,6 +167,8 @@ def test_load_skill_rejects_invalid_name_and_path_escape(tmp_path):
 
 
 def test_production_skill_matches_required_document_research_contract():
+    from xijuan_agent import tools
+
     skills = discover_skills()
     assert skills == [
         SkillMetadata(
@@ -175,3 +177,8 @@ def test_production_skill_matches_required_document_research_contract():
         )
     ]
     assert load_skill("document-research").allowed_tools == EXPECTED_TOOLS
+    assert set(tools.TOOL_DEFINITIONS_BY_NAME) == {
+        item["function"]["name"] for item in tools.TOOL_DEFINITIONS
+    }
+    assert tools.SHARED_TOOL_NAMES == {"web_search", "pdf_reader"}
+    assert set(EXPECTED_TOOLS) <= set(tools.TOOL_DEFINITIONS_BY_NAME)
