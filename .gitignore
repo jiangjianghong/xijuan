@@ -38,10 +38,12 @@ logs/*.log
 # Data
 data/*
 !data/.gitkeep
+/tmp
 
 # doc
 docs/superpowers/plans/*.md
 docs/superpowers/specs/*.md
+superpowers/
 
 # OS
 .DS_Store
