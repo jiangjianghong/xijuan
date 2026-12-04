@@ -351,6 +351,15 @@ def test_initial_tool_schema_exposes_only_activation_and_shared_tools():
     assert not (set(names) & (registered_names - shared_names))
 
 
+def test_initial_tool_schema_omits_activation_when_skill_catalog_is_empty():
+    from xijuan_agent import tools
+
+    schemas = agent._tool_schemas([], [])
+    names = {item["function"]["name"] for item in schemas}
+
+    assert names == tools.SHARED_TOOL_NAMES
+
+
 def test_request_overhead_counts_the_exact_tool_schemas_sent(monkeypatch):
     _patch_test_estimates(monkeypatch)
     config = AgentConfig(max_tokens=128)

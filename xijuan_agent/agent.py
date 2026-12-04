@@ -79,7 +79,9 @@ def _tool_schemas(
         schema for name, schema in TOOL_DEFINITIONS_BY_NAME.items()
         if name in allowed_names
     ]
-    return [_activation_tool_definition(skill_catalog), *schemas]
+    if skill_catalog:
+        schemas.insert(0, _activation_tool_definition(skill_catalog))
+    return schemas
 
 
 def _request_payload(
