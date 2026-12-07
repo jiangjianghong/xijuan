@@ -1,8 +1,7 @@
-"""智能体对话持久化、标题里程碑及 HTTP 契约。"""
+"""智能体对话时间线持久化与标题生成测试。"""
 
 from __future__ import annotations
 
-import json
 from datetime import datetime
 
 from sqlalchemy import create_engine
@@ -54,6 +53,25 @@ def conversation_db(monkeypatch):
     monkeypatch.setattr(agent_router_module, "get_session_factory", lambda: SessionAdapter)
     yield SessionAdapter
     engine.dispose()
+
+
+async def _seed_conversation(conversation_db, conversation_id, created_at=None):
+    created_at = created_at or datetime(2026, 12, 4, 9, 0)
+    async with conversation_db() as session:
+        session.add(AgentConversation(
+            conversation_id=conversation_id,
+            title="测试会话",
+            title_edited=False,
+            title_generation_count=0,
+            question_count=0,
+            questions=[],
+            messages=[],
+            file_ids=[],
+            context_usage=None,
+            created_at=created_at,
+            updated_at=created_at,
+        ))
+        await session.commit()
 
 
 @pytest.mark.asyncio
@@ -188,6 +206,124 @@ async def test_agent_conversation_event_and_attachment_models_support_sqlite(con
 
 
 @pytest.mark.asyncio
+async def test_append_event_returns_ordered_envelopes_and_updates_activity_time(
+    conversation_db, monkeypatch,
+):
+    from service import agent_conversation_service as store
+
+    fixed_at = datetime(2026, 12, 4, 12, 30)
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed_at
+
+    monkeypatch.setattr(store, "datetime", FixedDateTime)
+    await _seed_conversation(
+        conversation_db, "event-order", datetime(2020, 1, 1, 0, 0),
+    )
+
+    first = await store.append_event(
+        "event-order", "turn-a", "tool_call", {"name": "search_bm25"},
+    )
+    second = await store.append_event(
+        "event-order", "turn-a", "tool_result", {"ok": True},
+    )
+
+    assert {"event_id", "turn_id", "type", "created_at", "payload"} <= first.keys()
+    assert first["type"] == "tool_call"
+    assert first["payload"] == {"name": "search_bm25"}
+    assert first["created_at"] == second["created_at"]
+    assert first["event_id"] < second["event_id"]
+
+    detail = await store.get_conversation("event-order")
+    assert [event["event_id"] for event in detail["history"]] == [
+        first["event_id"], second["event_id"],
+    ]
+    async with conversation_db() as session:
+        row = await session.get(AgentConversation, "event-order")
+        assert row.updated_at == fixed_at
+
+
+@pytest.mark.asyncio
+async def test_get_model_state_returns_newest_snapshot(conversation_db):
+    from service import agent_conversation_service as store
+
+    await _seed_conversation(conversation_db, "model-state")
+    await store.append_event(
+        "model-state", "turn-a", "model_state",
+        {"messages": [{"role": "user", "content": "old"}], "enabled_skills": []},
+    )
+    latest = {
+        "messages": [{"role": "user", "content": "new"}],
+        "enabled_skills": [{"name": "document-research"}],
+    }
+    await store.append_event("model-state", "turn-b", "model_state", latest)
+
+    assert await store.get_model_state("model-state") == latest
+    assert await store.get_model_state("missing") is None
+
+
+@pytest.mark.asyncio
+async def test_attachment_reads_are_scoped_to_the_owning_conversation(conversation_db):
+    from service import agent_conversation_service as store
+
+    await _seed_conversation(conversation_db, "attachment-owner")
+    await _seed_conversation(conversation_db, "attachment-other")
+    attachment = await store.append_attachment(
+        "attachment-owner", "turn-a", "tool-call-a", "file-a", 3,
+        "image/png", b"page-image-bytes",
+    )
+
+    owned = await store.get_attachment("attachment-owner", attachment["attachment_id"])
+    assert owned["image_bytes"] == b"page-image-bytes"
+    assert owned["conversation_id"] == "attachment-owner"
+    assert await store.get_attachment(
+        "attachment-other", attachment["attachment_id"],
+    ) is None
+
+
+@pytest.mark.asyncio
+async def test_event_history_has_ordered_entries_and_file_snapshots(conversation_db):
+    from service import agent_conversation_service as store
+
+    await _seed_conversation(conversation_db, "conversation-history")
+    user_one = await store.append_event(
+        "conversation-history", "turn-a", "message",
+        {
+            "role": "user",
+            "text": "首轮问题",
+            "files": [{"file_id": "file-a", "file_name": "合同.pdf"}],
+        },
+    )
+    tool = await store.append_event(
+        "conversation-history", "turn-a", "tool_call", {"name": "search_bm25"},
+    )
+    user_two = await store.append_event(
+        "conversation-history", "turn-b", "message",
+        {
+            "role": "user",
+            "text": "追问",
+            "files": [
+                {"file_id": "file-a", "file_name": "合同.pdf"},
+                {"file_id": "file-b", "file_name": "附件.pdf"},
+            ],
+        },
+    )
+
+    detail = await store.get_conversation("conversation-history")
+    assert "messages" not in detail
+    assert "file_ids" not in detail
+    assert [event["event_id"] for event in detail["history"]] == [
+        user_one["event_id"], tool["event_id"], user_two["event_id"],
+    ]
+    assert detail["files"] == [
+        {"file_id": "file-a", "file_name": "合同.pdf"},
+        {"file_id": "file-b", "file_name": "附件.pdf"},
+    ]
+
+
+@pytest.mark.asyncio
 async def test_title_milestones_use_questions_and_manual_title_is_sticky(conversation_db, monkeypatch):
     from service import agent_conversation_service as store
 
@@ -198,14 +334,14 @@ async def test_title_milestones_use_questions_and_manual_title_is_sticky(convers
         return "模型生成的标题"
 
     monkeypatch.setattr(store, "_request_title", fake_request_title)
-    first = await store.begin_turn(None, "第一轮问题", ["file-a"])
+    first = await store.begin_turn(None, "第一轮问题")
     assert first["title"] == "第一轮问题"
     assert first["generate_title"] is True
     assert first["question_count"] == 1
 
-    second = await store.begin_turn(first["conversation_id"], "第二轮问题", ["file-a"])
+    second = await store.begin_turn(first["conversation_id"], "第二轮问题")
     assert second["generate_title"] is False
-    third = await store.begin_turn(first["conversation_id"], "第三轮问题", ["file-a"])
+    third = await store.begin_turn(first["conversation_id"], "第三轮问题")
     assert third["generate_title"] is True
     assert third["title_questions"] == ["第一轮问题", "第二轮问题", "第三轮问题"]
     assert await store.generate_title(first["conversation_id"], 3, third["title_questions"]) == "模型生成的标题"
@@ -216,8 +352,8 @@ async def test_title_milestones_use_questions_and_manual_title_is_sticky(convers
     )
     assert edited["title"] == "手动标题"
     assert edited["title_edited"] is True
-    fifth = await store.begin_turn(first["conversation_id"], "第四轮问题", ["file-a"])
-    fifth = await store.begin_turn(first["conversation_id"], "第五轮问题", ["file-a"])
+    fifth = await store.begin_turn(first["conversation_id"], "第四轮问题")
+    fifth = await store.begin_turn(first["conversation_id"], "第五轮问题")
     assert fifth["question_count"] == 5
     assert fifth["generate_title"] is False
     assert await store.generate_title(first["conversation_id"], 3, third["title_questions"]) is None
@@ -228,12 +364,12 @@ async def test_title_milestones_use_questions_and_manual_title_is_sticky(convers
 async def test_auto_title_is_scheduled_for_first_third_and_fifth_questions(conversation_db):
     from service import agent_conversation_service as store
 
-    turn = await store.begin_turn(None, "第 1 个问题", [])
+    turn = await store.begin_turn(None, "第 1 个问题")
     assert turn["generate_title"] is True
     assert turn["title_questions"] == ["第 1 个问题"]
 
     for number in range(2, 6):
-        turn = await store.begin_turn(turn["conversation_id"], f"第 {number} 个问题", [])
+        turn = await store.begin_turn(turn["conversation_id"], f"第 {number} 个问题")
         assert turn["generate_title"] is (number in {3, 5})
         if turn["generate_title"]:
             assert turn["title_questions"] == [f"第 {index} 个问题" for index in range(1, number + 1)]
@@ -243,9 +379,9 @@ async def test_auto_title_is_scheduled_for_first_third_and_fifth_questions(conve
 async def test_late_title_result_cannot_overwrite_a_later_milestone(conversation_db, monkeypatch):
     from service import agent_conversation_service as store
 
-    first = await store.begin_turn(None, "首问", ["file-a"])
-    await store.begin_turn(first["conversation_id"], "第二问", ["file-a"])
-    third = await store.begin_turn(first["conversation_id"], "第三问", ["file-a"])
+    first = await store.begin_turn(None, "首问")
+    await store.begin_turn(first["conversation_id"], "第二问")
+    third = await store.begin_turn(first["conversation_id"], "第三问")
     monkeypatch.setattr(store, "_request_title", _fixed_title)
 
     assert await store.generate_title(first["conversation_id"], 1, ["首问"]) is None
@@ -253,11 +389,8 @@ async def test_late_title_result_cannot_overwrite_a_later_milestone(conversation
 
     detail = await store.get_conversation(first["conversation_id"])
     assert detail["title"] == "更新后的标题"
-    assert detail["messages"] == [
-        {"role": "user", "text": "首问"},
-        {"role": "user", "text": "第二问"},
-        {"role": "user", "text": "第三问"},
-    ]
+    assert detail["history"] == []
+    assert "messages" not in detail
 
 
 async def _fixed_title(_questions):
@@ -275,125 +408,51 @@ def test_fallback_title_uses_first_question_prefix():
 
 
 @pytest.mark.asyncio
-async def test_conversation_list_detail_and_patch_endpoints(conversation_db):
-    from fastapi import FastAPI
-    from httpx import ASGITransport, AsyncClient
+async def test_title_only_update_preserves_history_and_file_snapshots(conversation_db):
     from service import agent_conversation_service as store
-    from xijuan_agent.router import router
 
-    created = await store.begin_turn(None, "提取付款期限", [])
-    app = FastAPI()
-    app.include_router(router)
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.get("/agent/conversations")
-        assert response.status_code == 200
-        listing = response.json()
-        assert listing["total"] == 1
-        assert listing["items"][0]["conversation_id"] == created["conversation_id"]
-        assert listing["items"][0]["title"] == "提取付款期限"
-        assert listing["items"][0]["created_at"]
-        assert listing["items"][0]["updated_at"]
+    created = await store.begin_turn(None, "提取付款期限")
+    await store.append_event(
+        created["conversation_id"], created["turn_id"], "message",
+        {
+            "role": "user",
+            "text": "提取付款期限",
+            "files": [{"file_id": "file-a", "file_name": "合同.pdf"}],
+        },
+    )
+    before = await store.get_conversation(created["conversation_id"])
 
-        detail = await client.get(f"/agent/conversations/{created['conversation_id']}")
-        assert detail.status_code == 200
-        assert detail.json()["messages"] == [{"role": "user", "text": "提取付款期限"}]
-        assert detail.json()["file_ids"] == []
-        assert detail.json()["context_usage"] is None
+    updated = await store.update_conversation(
+        created["conversation_id"], title="付款期限核对", title_was_provided=True,
+    )
+    after = await store.get_conversation(created["conversation_id"])
 
-        usage = {
-            "estimated_tokens": 220,
-            "estimated_request_tokens": 250,
-            "max_tokens": 1000,
-        }
-        assert await store.save_context_usage(created["conversation_id"], usage) is True
-        detail = await client.get(f"/agent/conversations/{created['conversation_id']}")
-        assert detail.json()["context_usage"] == usage
-
-        updated = await client.patch(
-            f"/agent/conversations/{created['conversation_id']}",
-            json={
-                "title": "付款期限核对",
-                "messages": [
-                    {"role": "user", "text": "提取付款期限"},
-                    {"role": "assistant", "text": "期限为 30 天。"},
-                ],
-            },
+    assert updated["title"] == "付款期限核对"
+    assert updated["title_edited"] is True
+    assert after["history"] == before["history"]
+    assert after["files"] == before["files"]
+    with pytest.raises(TypeError):
+        await store.update_conversation(
+            created["conversation_id"], messages=[], messages_were_provided=True,
         )
-        assert updated.status_code == 200
-        assert updated.json()["title"] == "付款期限核对"
-        assert updated.json()["title_edited"] is True
-        assert updated.json()["messages"][-1]["text"] == "期限为 30 天。"
-
-        missing = await client.get("/agent/conversations/not-found")
-        assert missing.status_code == 404
 
 
 @pytest.mark.asyncio
-async def test_agent_stream_persists_answer_before_sending_terminal_event(conversation_db, monkeypatch):
-    from types import SimpleNamespace
-
-    import importlib
-
+async def test_title_only_metadata_begin_turn_does_not_write_legacy_history(conversation_db):
     from service import agent_conversation_service as store
 
-    router_module = importlib.import_module("xijuan_agent.router")
+    first = await store.begin_turn(None, "首轮问题")
+    second = await store.begin_turn(first["conversation_id"], "后续问题")
 
-    class FileQueryResult:
-        def scalars(self):
-            return self
-
-        def all(self):
-            return [SimpleNamespace(file_id="file-a", file_name="合同.pdf", progress="complete")]
-
-    class FileSession:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_args):
-            return None
-
-        async def execute(self, _statement):
-            return FileQueryResult()
-
-    monkeypatch.setattr(router_module, "get_session_factory", lambda: FileSession)
-    monkeypatch.setattr(
-        router_module,
-        "get_config",
-        lambda: SimpleNamespace(
-            agent=SimpleNamespace(base_url="http://agent.test/v1", model="test-model")
-        ),
-    )
-
-    async def fake_generate_title(*_args):
-        from utils.token_usage import record_token_usage
-
-        record_token_usage("agent_title", {"prompt_tokens": 8, "completion_tokens": 2, "total_tokens": 10})
-        return "合同期限核对"
-
-    async def fake_stream_agent(*_args):
-        yield 'data: {"type":"context_window","estimated_tokens":180,"estimated_request_tokens":220,"max_tokens":1000}\n\n'
-        yield 'data: {"type":"token","text":"付款期限为 30 天。"}\n\n'
-        yield 'data: {"type":"done"}\n\n'
-
-    monkeypatch.setattr(store, "generate_title", fake_generate_title)
-    monkeypatch.setattr(router_module, "stream_agent", fake_stream_agent)
-
-    response = await router_module.run_agent_stream(
-        router_module.AgentRunRequest(file_ids=["file-a"], question="付款期限是多少？")
-    )
-    chunks = [chunk async for chunk in response.body_iterator]
-    conversation_event = json.loads(chunks[0].split("data: ", 1)[1])
-    conversation = await store.get_conversation(conversation_event["conversation_id"])
-
-    assert [message["role"] for message in conversation["messages"]] == ["user", "assistant"]
-    assert conversation["messages"][-1]["text"] == "付款期限为 30 天。"
-    assert conversation["context_usage"]["estimated_tokens"] == 180
-    assert conversation["context_usage"]["estimated_request_tokens"] == 220
-    assert conversation["context_usage"]["max_tokens"] == 1000
-    assert conversation["context_usage"]["token_usage"]["actual"]["total_tokens"] == 10
-    terminal = json.loads(chunks[-1].split("data: ", 1)[1])
-    assert terminal["token_usage"]["by_category"]["agent_title"]["actual_calls"] == 1
-    assert '"type":"done"' in chunks[-1]
+    assert first["turn_id"] != second["turn_id"]
+    assert second["question_count"] == 2
+    detail = await store.get_conversation(first["conversation_id"])
+    assert detail["history"] == []
+    assert detail["files"] == []
+    async with conversation_db() as session:
+        row = await session.get(AgentConversation, first["conversation_id"])
+        assert row.messages == []
+        assert row.file_ids == []
 
 
 def test_agent_conversation_api_is_in_openapi():

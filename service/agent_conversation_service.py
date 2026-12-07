@@ -15,7 +15,11 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from model.database import get_session_factory
-from model.tables import AgentConversation, AgentConversationEvent
+from model.tables import (
+    AgentConversation,
+    AgentConversationAttachment,
+    AgentConversationEvent,
+)
 from utils.concurrency import get_limiter
 from utils.config import get_config
 from utils.token_usage import estimate_messages_tokens, has_token_usage_scope, record_token_usage
@@ -91,19 +95,44 @@ def _conversation_payload(row: AgentConversation) -> dict[str, Any]:
         "title_edited": bool(row.title_edited),
         "created_at": row.created_at.isoformat() if row.created_at else None,
         "updated_at": row.updated_at.isoformat() if row.updated_at else None,
-        "messages": row.messages or [],
-        "file_ids": row.file_ids or [],
-        "context_usage": row.context_usage,
     }
+
+
+def _event_payload(row: AgentConversationEvent) -> dict[str, Any]:
+    return {
+        "event_id": row.event_id,
+        "turn_id": row.turn_id,
+        "type": row.event_type,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+        "payload": row.payload,
+    }
+
+
+def _attachment_payload(
+    row: AgentConversationAttachment, *, include_bytes: bool = False,
+) -> dict[str, Any]:
+    payload = {
+        "attachment_id": row.attachment_id,
+        "conversation_id": row.conversation_id,
+        "turn_id": row.turn_id,
+        "tool_call_id": row.tool_call_id,
+        "file_id": row.file_id,
+        "page_num": row.page_num,
+        "mime_type": row.mime_type,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+    }
+    if include_bytes:
+        payload["image_bytes"] = row.image_bytes
+    return payload
 
 
 async def begin_turn(
     conversation_id: str | None,
     question: str,
-    file_ids: list[str],
 ) -> dict[str, Any]:
-    """创建会话或记录新问题，并返回本轮标题生成快照。"""
+    """创建会话并更新标题生成元数据，不写入会话历史。"""
     now = datetime.now()
+    turn_id = str(uuid4())
     async with get_session_factory()() as session:
         if conversation_id:
             row = (
@@ -124,8 +153,6 @@ async def begin_turn(
                 title_generation_count=0,
                 question_count=0,
                 questions=[],
-                messages=[],
-                file_ids=[],
                 created_at=now,
                 updated_at=now,
             )
@@ -137,11 +164,6 @@ async def begin_turn(
         if question_count <= max(TITLE_GENERATION_COUNTS):
             questions.append(question)
         row.questions = questions
-
-        messages = list(row.messages or [])
-        messages.append({"role": "user", "text": question})
-        row.messages = messages
-        row.file_ids = list(dict.fromkeys(file_ids))
         row.updated_at = now
 
         generate_title = (
@@ -153,19 +175,20 @@ async def begin_turn(
         await session.commit()
         return {
             **_conversation_payload(row),
+            "turn_id": turn_id,
             "question_count": question_count,
             "generate_title": generate_title,
             "title_questions": questions if generate_title else [],
         }
 
 
-async def append_assistant_message(
+async def append_event(
     conversation_id: str,
-    text: str,
-    *,
-    outcome: str | None = None,
-) -> bool:
-    """在生成流结束或中断时保存已生成的回答。"""
+    turn_id: str,
+    event_type: str,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    """追加一个会话事件，并在同一事务中更新会话活动时间。"""
     async with get_session_factory()() as session:
         row = (
             await session.execute(
@@ -175,38 +198,31 @@ async def append_assistant_message(
             )
         ).scalar_one_or_none()
         if row is None:
-            return False
-        messages = list(row.messages or [])
-        message: dict[str, Any] = {"role": "assistant", "text": text}
-        if outcome:
-            message["outcome"] = outcome
-        messages.append(message)
-        row.messages = messages
-        row.updated_at = datetime.now()
-        await session.commit()
-    return True
-
-
-async def save_context_usage(conversation_id: str, usage: dict[str, Any]) -> bool:
-    """保存智能体按本轮完整请求上下文计算出的用量快照。"""
-    try:
-        estimated_tokens = int(usage.get("estimated_tokens") or 0)
-        estimated_request_tokens = int(
-            usage.get("estimated_request_tokens", estimated_tokens) or 0
+            raise LookupError(f"智能体会话不存在: {conversation_id}")
+        now = datetime.now()
+        event = AgentConversationEvent(
+            conversation_id=conversation_id,
+            turn_id=turn_id,
+            event_type=event_type,
+            payload=payload,
+            created_at=now,
         )
-        max_tokens = int(usage.get("max_tokens") or 0)
-    except (AttributeError, TypeError, ValueError):
-        return False
-    if estimated_tokens < 0 or estimated_request_tokens < 0 or max_tokens <= 0:
-        return False
+        session.add(event)
+        row.updated_at = now
+        await session.commit()
+        return _event_payload(event)
 
-    snapshot = {
-        "estimated_tokens": estimated_tokens,
-        "estimated_request_tokens": estimated_request_tokens,
-        "max_tokens": max_tokens,
-    }
-    if isinstance(usage.get("token_usage"), dict):
-        snapshot["token_usage"] = usage["token_usage"]
+
+async def append_attachment(
+    conversation_id: str,
+    turn_id: str,
+    tool_call_id: str,
+    file_id: str,
+    page_num: int,
+    mime_type: str,
+    image_bytes: bytes,
+) -> dict[str, Any]:
+    """保存属于指定会话的工具页图附件。"""
     async with get_session_factory()() as session:
         row = (
             await session.execute(
@@ -216,10 +232,65 @@ async def save_context_usage(conversation_id: str, usage: dict[str, Any]) -> boo
             )
         ).scalar_one_or_none()
         if row is None:
-            return False
-        row.context_usage = snapshot
+            raise LookupError(f"智能体会话不存在: {conversation_id}")
+        now = datetime.now()
+        attachment = AgentConversationAttachment(
+            conversation_id=conversation_id,
+            turn_id=turn_id,
+            tool_call_id=tool_call_id,
+            file_id=file_id,
+            page_num=page_num,
+            mime_type=mime_type,
+            image_bytes=image_bytes,
+            created_at=now,
+        )
+        session.add(attachment)
+        row.updated_at = now
         await session.commit()
-    return True
+        return _attachment_payload(attachment)
+
+
+async def get_attachment(
+    conversation_id: str, attachment_id: str,
+) -> dict[str, Any] | None:
+    try:
+        attachment_id = int(attachment_id)
+    except (TypeError, ValueError):
+        return None
+    async with get_session_factory()() as session:
+        row = (
+            await session.execute(
+                select(AgentConversationAttachment).where(
+                    AgentConversationAttachment.conversation_id == conversation_id,
+                    AgentConversationAttachment.attachment_id == attachment_id,
+                )
+            )
+        ).scalar_one_or_none()
+        return _attachment_payload(row, include_bytes=True) if row else None
+
+
+async def get_model_state(conversation_id: str) -> dict[str, Any] | None:
+    async with get_session_factory()() as session:
+        row = (
+            await session.execute(
+                select(AgentConversationEvent)
+                .where(
+                    AgentConversationEvent.conversation_id == conversation_id,
+                    AgentConversationEvent.event_type == "model_state",
+                )
+                .order_by(AgentConversationEvent.event_id.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+    if row is None:
+        return None
+    payload = row.payload if isinstance(row.payload, dict) else {}
+    messages = payload.get("messages")
+    enabled_skills = payload.get("enabled_skills")
+    return {
+        "messages": messages if isinstance(messages, list) else [],
+        "enabled_skills": enabled_skills if isinstance(enabled_skills, list) else [],
+    }
 
 
 async def update_conversation(
@@ -227,12 +298,8 @@ async def update_conversation(
     *,
     title: str | None = None,
     title_was_provided: bool = False,
-    messages: list[dict[str, Any]] | None = None,
-    messages_were_provided: bool = False,
-    file_ids: list[str] | None = None,
-    file_ids_were_provided: bool = False,
 ) -> dict[str, Any] | None:
-    """更新用户可见问答、引用文件或手动标题。"""
+    """仅更新会话标题。"""
     async with get_session_factory()() as session:
         row = await session.get(AgentConversation, conversation_id)
         if row is None:
@@ -240,10 +307,6 @@ async def update_conversation(
         if title_was_provided:
             row.title = re.sub(r"\s+", " ", (title or "")).strip()
             row.title_edited = True
-        if messages_were_provided:
-            row.messages = messages or []
-        if file_ids_were_provided:
-            row.file_ids = list(dict.fromkeys(file_ids or []))
         row.updated_at = datetime.now()
         await session.commit()
         return _conversation_payload(row)
@@ -288,7 +351,45 @@ async def list_conversations(page: int, page_size: int) -> dict[str, Any]:
 async def get_conversation(conversation_id: str) -> dict[str, Any] | None:
     async with get_session_factory()() as session:
         row = await session.get(AgentConversation, conversation_id)
-        return _conversation_payload(row) if row else None
+        if row is None:
+            return None
+        events = (
+            await session.execute(
+                select(AgentConversationEvent)
+                .where(AgentConversationEvent.conversation_id == conversation_id)
+                .order_by(AgentConversationEvent.event_id)
+            )
+        ).scalars().all()
+
+    file_refs: dict[str, dict[str, str]] = {}
+    for event in events:
+        payload = event.payload if isinstance(event.payload, dict) else {}
+        if event.event_type == "file_references":
+            references = [
+                {"file_id": file_id, "file_name": file_id}
+                for file_id in payload.get("file_ids", [])
+                if isinstance(file_id, str) and file_id
+            ]
+        elif event.event_type == "message" and payload.get("role") == "user":
+            references = payload.get("files") or []
+        else:
+            continue
+
+        for reference in references:
+            if not isinstance(reference, dict):
+                continue
+            file_id = reference.get("file_id")
+            if isinstance(file_id, str) and file_id:
+                file_refs.setdefault(file_id, {
+                    "file_id": file_id,
+                    "file_name": str(reference.get("file_name") or file_id),
+                })
+
+    return {
+        **_conversation_payload(row),
+        "history": [_event_payload(event) for event in events],
+        "files": list(file_refs.values()),
+    }
 
 
 def _clean_title(value: str) -> str:
