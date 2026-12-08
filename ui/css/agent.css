@@ -90,6 +90,12 @@ button svg, a svg { pointer-events: none; }
 .tool-section[open] > summary svg { transform: rotate(180deg); }
 summary::-webkit-details-marker { display: none; }
 .tool-catalog { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; padding-top: 12px; }
+.skill-section { margin-top: 18px; padding-top: 16px; }
+.skill-catalog { display: grid; gap: 8px; padding-top: 12px; }
+.skill-catalog-row { min-width: 0; padding: 9px 10px; border-left: 2px solid var(--control); background: var(--raised); }
+.skill-catalog-name { display: block; overflow-wrap: anywhere; font-size: 12px; font-weight: 600; }
+.skill-catalog-description, .skill-catalog-empty { margin: 4px 0 0; color: var(--muted); font-size: 11px; line-height: 1.55; overflow-wrap: anywhere; }
+.skill-catalog-empty { padding: 0 2px; }
 .catalog-row { display: flex; align-items: center; gap: 7px; padding: 7px 5px; border-radius: 6px; font-size: 11px; color: var(--muted); }
 .catalog-row svg { width: 13px; height: 13px; }
 .catalog-row.used { color: var(--accent); background: var(--accent-soft); }
@@ -150,6 +156,14 @@ summary::-webkit-details-marker { display: none; }
 .message.user { align-self: flex-end; max-width: 86%; }
 .message.user .message-meta { justify-content: flex-end; }
 .message.user .bubble { padding: 13px 18px; border-radius: 16px 16px 4px 16px; background: #e8eee4; white-space: pre-wrap; font-size: 14px; line-height: 1.8; }
+.message-file-refs { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.message-file-ref { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; padding: 4px 7px; border-radius: 5px; background: var(--raised); color: var(--muted); font-size: 10px; }
+.message-file-ref > span { min-width: 0; overflow-wrap: anywhere; }
+.message-file-ref svg { width: 12px; height: 12px; }
+.message-file-pages { color: var(--faint); white-space: nowrap; }
+.timeline-file-reference { margin: 8px 0; padding-left: 10px; border-left: 2px solid var(--control); }
+.timeline-file-reference > strong { color: var(--muted); font-size: 11px; font-weight: 600; }
+.timeline-file-reference .message-file-refs { margin-top: 5px; }
 .message.assistant { width: 100%; }
 .bubble { overflow-wrap: anywhere; min-width: 0; }
 .research-status { display: flex; align-items: center; gap: 10px; margin-bottom: 15px; color: var(--muted); font-size: 12px; }
@@ -195,6 +209,7 @@ summary::-webkit-details-marker { display: none; }
 .tool-card[open] > summary::after, .tool-subdetail[open] > summary::after, .thinking-details[open] > summary::after { transform: rotate(225deg); }
 .tool-glyph svg { width: 15px; height: 15px; color: var(--muted); }
 .tool-name { font-size: 12px; font-weight: 600; }
+.tool-id { min-width: 0; color: var(--faint); font: 10px/1.4 Consolas, monospace; overflow-wrap: anywhere; }
 .tool-state { margin-left: auto; white-space: nowrap; font-size: 11px; color: var(--muted); }
 .tool-state.fail { color: var(--danger); }
 .tool-card[data-running="true"] .tool-glyph { color: var(--accent); }
@@ -209,6 +224,10 @@ pre { margin: 8px 0 0; max-height: 260px; overflow: auto; padding: 12px; border-
 .thinking-summary { display: flex; align-items: center; gap: 8px; padding: 4px 0; list-style: none; cursor: pointer; color: var(--muted); font-size: 12px; }
 .thinking-body { max-height: 240px; overflow: auto; padding: 10px 0; font-size: 12px; line-height: 1.9; white-space: pre-wrap; color: var(--muted); }
 .thinking-round + .thinking-round { margin-top: 12px; }
+.skill-activation { margin: 0 0 10px; padding: 10px 12px; border-left: 2px solid var(--accent); background: var(--accent-soft); }
+.skill-activation-name { display: block; font-size: 12px; font-weight: 600; overflow-wrap: anywhere; }
+.skill-activation-description { margin: 3px 0 0; color: var(--muted); font-size: 11px; }
+.skill-activation-tools { margin-top: 5px; color: var(--muted); font: 10px/1.5 Consolas, monospace; overflow-wrap: anywhere; }
 .error-note { padding: 12px 15px; background: var(--danger-soft); border-radius: 8px; color: var(--danger); font-size: 12px; }
 .error-note .quiet-button { color: var(--danger); margin-left: 6px; }
 .composer-wrap { padding: 8px 40px 20px; background: var(--paper); }

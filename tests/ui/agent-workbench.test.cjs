@@ -14,7 +14,7 @@ function setup() {
   w.matchMedia = () => ({ matches: false, addEventListener() {} });
   w.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
   w.HTMLDialogElement.prototype.close = function () { this.open = false; this.dispatchEvent(new w.Event('close')); };
-  w.eval(script.replace(/\}\)\(\);\s*$/, 'window.agentTest = { state, els, handleEvent, createAssistantMessage, renderReferences, renderAnswer, submit, clearConversation, consumeStream, loadFiles, loadConversations, loadConversation, saveConversationTitle, watchConversationTitle, renderConversationList, addSelectedFiles, syncComposer, removeFile }; })();'));
+  w.eval(script.replace(/\}\)\(\);\s*$/, 'window.agentTest = { state, els, handleEvent, createAssistantMessage, renderReferences, renderAnswer, submit, clearConversation, consumeStream, loadFiles, loadConversations, loadConversation, loadSkillCatalog, saveConversationTitle, watchConversationTitle, renderConversationList, addSelectedFiles, syncComposer, removeFile }; })();'));
   return { dom, w, ...w.agentTest };
 }
 const file = (id, name = `研究文档${id}.pdf`) => ({ file_id: id, file_name: name, create_time: '2026-11-17T10:00:00' });
@@ -74,15 +74,30 @@ test('SSE 分块解析保留中文、工具结果、历史和最终 Markdown', a
     assert.equal(x.els['chat-inner'].querySelectorAll('.tool-card').length, 1);
     assert.equal(x.els['chat-inner'].querySelector('.tool-state').textContent, '已完成');
     assert.equal(x.els['chat-inner'].querySelector('.tool-name').textContent, '表格精读');
+    assert.equal(x.els['chat-inner'].querySelector('.tool-id').textContent, 'read_table');
     assert.equal(x.els['chat-inner'].querySelectorAll('.answer-text table td').length, 2);
     assert.match(x.els['chat-inner'].querySelector('.agent-token-usage').textContent, /100 实际 tokens · 90 估算 tokens/);
     assert.equal(x.els['context-usage'].textContent, '当前请求 · 约 50%');
-    assert.equal(x.state.history.length, 2);
+    assert.equal(Object.hasOwn(JSON.parse(requests[0].body), 'history'), false);
     assert.equal(x.state.controller, null);
     assert.equal(x.els['export-chat'].disabled, false);
     x.els.question.value = '继续核对';
     await x.submit({ preventDefault() {} });
-    assert.deepEqual(JSON.parse(requests[1].body).history, history);
+    assert.equal(Object.hasOwn(JSON.parse(requests[1].body), 'history'), false);
+  } finally { x.dom.window.close(); }
+});
+
+test('历史写入失败时显示服务端的持久化错误，不降级为连接中断', async () => {
+  const x = setup();
+  try {
+    x.state.conversationFiles = [file('a')];
+    x.els.question.value = '读取证据';
+    x.w.fetch = async () => stream([
+      { type: 'persistence_error', message: '研究记录未能完整保存，本轮已停止。' },
+    ]);
+    await x.submit({ preventDefault() {} });
+    assert.match(x.els['chat-inner'].querySelector('.error-note').textContent, /研究记录未能完整保存/);
+    assert.equal(x.els['conversation-status'].textContent, '记录保存失败');
   } finally { x.dom.window.close(); }
 });
 
@@ -113,25 +128,25 @@ test('新会话 SSE 返回 ID 和标题，服务端完成持久化后更新最�
 test('历史对话可恢复问答和引用，并通过标题编辑接口固定手动标题', async () => {
   const x = setup();
   try {
-    const messages = [
-      { role: 'user', text: '提取付款期限' },
-      { role: 'assistant', text: '付款期限为 30 天。' },
-    ];
     x.w.fetch = async (url, options = {}) => {
       if (url.startsWith('/agent/conversations/conversation-2') && options.method === 'PATCH') {
-        assert.equal(JSON.parse(options.body).title, '供应商付款期限');
+        assert.deepEqual(JSON.parse(options.body), { title: '供应商付款期限' });
         return Response.json({ conversation_id: 'conversation-2', title: '供应商付款期限', title_edited: true });
       }
       if (url.startsWith('/agent/conversations/conversation-2')) return Response.json({
         conversation_id: 'conversation-2', title: '提取付款期限', title_edited: false,
-        messages, file_ids: ['a'], files: [file('a')],
-        context_usage: { estimated_tokens: 220, estimated_request_tokens: 250, max_tokens: 1000 },
+        files: [file('a')], history: [
+          { event_id: 1, turn_id: 'turn-1', type: 'message', payload: { role: 'user', text: '提取付款期限', files: [{ file_id: 'a', file_name: '研究文档a.pdf' }] } },
+          { event_id: 2, turn_id: 'turn-1', type: 'token', payload: { text: '付款期限为 30 天。' } },
+          { event_id: 3, turn_id: 'turn-1', type: 'context_window', payload: { estimated_tokens: 220, estimated_request_tokens: 250, max_tokens: 1000 } },
+          { event_id: 4, turn_id: 'turn-1', type: 'done', payload: {} },
+        ],
       });
       return Response.json({ items: [{ conversation_id: 'conversation-2', title: '供应商付款期限', updated_at: '2026-11-17T10:00:00' }], total: 1, page: 1, page_size: 30 });
     };
 
     await x.loadConversation('conversation-2');
-    assert.equal(x.state.history.length, 2);
+    assert.equal(x.state.transcript.length, 2);
     assert.equal(x.state.conversationFiles[0].file_id, 'a');
     assert.equal(x.els['chat-inner'].querySelectorAll('.message').length, 2);
     assert.equal(x.els['context-meter'].getAttribute('aria-valuenow'), '25');
@@ -143,6 +158,120 @@ test('历史对话可恢复问答和引用，并通过标题编辑接口固定�
     await x.saveConversationTitle();
     assert.equal(x.els['conversation-title'].textContent, '供应商付款期限');
     assert.equal(x.els['edit-title'].disabled, false);
+  } finally { x.dom.window.close(); }
+});
+
+test('时间线按 event_id 回放 Skill、工具、文件快照、思考和附件页图', async () => {
+  const x = setup();
+  try {
+    const attachmentUrl = '/agent/conversations/timeline-1/attachments/17';
+    x.w.fetch = async url => {
+      if (url === '/agent/conversations/timeline-1') return Response.json({
+        conversation_id: 'timeline-1', title: '付款条款核对', title_edited: false,
+        files: [file('a', '付款协议.pdf')],
+        history: [
+          { event_id: 1, turn_id: 'turn-1', type: 'message', created_at: '2026-12-01T10:00:00', payload: {
+            role: 'user', text: '核对付款期限', files: [{ file_id: 'a', file_name: '付款协议.pdf' }],
+          } },
+          { event_id: 2, turn_id: 'turn-1', type: 'thinking', payload: { round: 1, text: '先检查付款条款。' } },
+          { event_id: 3, turn_id: 'turn-1', type: 'skill_activated', payload: { skill: {
+            name: 'document-research', description: '选择文档检索方式', body: '先搜索后引用',
+            allowed_tools: ['search_bm25'], content_hash: 'skill-hash',
+          } } },
+          { event_id: 4, turn_id: 'turn-1', type: 'tool_call', payload: {
+            round: 1, tool_call_id: 'call-1', name: 'search_bm25',
+            arguments: { file_ids: ['a'], query_text: '付款期限' },
+          } },
+          { event_id: 5, turn_id: 'turn-1', type: 'tool_result', payload: {
+            round: 1, tool_call_id: 'call-1', name: 'search_bm25', content: '[{"page_num":4}]',
+            images: [{ file_id: 'a', file_name: '付款协议.pdf', page: 4, mime_type: 'image/jpeg', attachment_id: 17, url: attachmentUrl }],
+          } },
+          { event_id: 6, turn_id: 'turn-1', type: 'context_window', payload: {
+            estimated_tokens: 200, estimated_request_tokens: 250, max_tokens: 1000,
+          } },
+          { event_id: 7, turn_id: 'turn-1', type: 'token', payload: { text: '付款期限为 30 日。' } },
+          { event_id: 8, turn_id: 'turn-1', type: 'done', payload: { token_usage: {
+            actual: { total_tokens: 44 }, estimated: { total_tokens: 40 },
+            actual_calls: 1, estimated_calls: 1,
+            actual_total_known_calls: 1, estimated_total_known_calls: 1,
+          } } },
+          { event_id: 9, turn_id: 'turn-1', type: 'model_state', payload: {
+            messages: [{ role: 'assistant', content: 'must stay server-side' }], enabled_skills: [],
+          } },
+        ].reverse(),
+      });
+      return Response.json({ items: [], total: 0, page: 1, page_size: 30 });
+    };
+
+    await x.loadConversation('timeline-1');
+    const chat = x.els['chat-inner'];
+    assert.equal(chat.querySelectorAll('.message').length, 2);
+    assert.match(chat.querySelector('.message.user').textContent, /核对付款期限/);
+    assert.match(chat.querySelector('.message-file-refs').textContent, /付款协议\.pdf/);
+    assert.match(chat.querySelector('.thinking-body').textContent, /检查付款条款/);
+    assert.match(chat.querySelector('.skill-activation').textContent, /document-research/);
+    assert.equal(chat.querySelector('.tool-name').textContent, '关键词检索');
+    assert.equal(chat.querySelector('.tool-id').textContent, 'search_bm25');
+    assert.equal(chat.querySelector('.page-figure img').getAttribute('src'), attachmentUrl);
+    assert.doesNotMatch(chat.textContent, /must stay server-side/);
+    assert.match(chat.querySelector('.answer-text').textContent, /付款期限为 30 日/);
+    assert.match(chat.querySelector('.agent-token-usage').textContent, /44 实际 tokens/);
+    assert.equal(x.els['context-usage'].textContent, '最近请求 · 约 25%');
+    assert.equal(x.els['conversation-status'].textContent, '研究完成');
+  } finally { x.dom.window.close(); }
+});
+
+test('后续轮次未结束时，历史状态不沿用之前轮次的完成状态', async () => {
+  const x = setup();
+  try {
+    x.w.fetch = async url => {
+      if (url === '/agent/conversations/multi-turn') return Response.json({
+        conversation_id: 'multi-turn', title: '多轮研究', title_edited: false, files: [],
+        history: [
+          { event_id: 1, turn_id: 'turn-1', type: 'message', payload: { role: 'user', text: '第一轮问题', files: [] } },
+          { event_id: 2, turn_id: 'turn-1', type: 'token', payload: { text: '第一轮回答' } },
+          { event_id: 3, turn_id: 'turn-1', type: 'done', payload: {} },
+          { event_id: 4, turn_id: 'turn-2', type: 'message', payload: { role: 'user', text: '第二轮问题', files: [] } },
+          { event_id: 5, turn_id: 'turn-2', type: 'token', payload: { text: '尚未完成的回答' } },
+        ],
+      });
+      return Response.json({ items: [], total: 0, page: 1, page_size: 30 });
+    };
+    await x.loadConversation('multi-turn');
+    assert.equal(x.els['conversation-status'].textContent, '研究未完成');
+    assert.equal([...x.els['chat-inner'].querySelectorAll('.research-status')].at(-1).dataset.phase, 'done');
+  } finally { x.dom.window.close(); }
+});
+
+test('Skills 目录从服务端动态载入名称和描述', async () => {
+  const x = setup();
+  try {
+    const calls = [];
+    x.w.fetch = async url => {
+      calls.push(url);
+      return Response.json([{ name: 'document-research', description: '按需选择文档检索工具并读取证据。' }]);
+    };
+    await x.loadSkillCatalog();
+    assert.deepEqual(calls, ['/agent/skills']);
+    assert.equal(x.els['skill-catalog'].querySelector('.skill-catalog-name').textContent, 'document-research');
+    assert.match(x.els['skill-catalog'].textContent, /按需选择文档检索工具/);
+  } finally { x.dom.window.close(); }
+});
+
+test('导出引用文档列表时会移除文件名中的图片 data URL', () => {
+  const x = setup();
+  try {
+    let parts;
+    x.w.Blob = class { constructor(value) { parts = value; } };
+    x.w.URL.createObjectURL = () => 'blob:agent-export';
+    x.w.URL.revokeObjectURL = () => {};
+    x.state.conversationFiles = [file('sensitive', 'data:image/png;base64,VEVTVFNFQ1JFVA==.pdf')];
+    x.state.transcript = [{ role: 'user', text: '读取文件' }];
+    x.els['export-chat'].disabled = false;
+    x.els['export-chat'].click();
+    const exported = parts.join('');
+    assert.doesNotMatch(exported, /data:image\/png;base64,VEVTVFNFQ1JFVA==/);
+    assert.match(exported, /\[image data hidden\]/);
   } finally { x.dom.window.close(); }
 });
 
@@ -349,18 +478,19 @@ test('清空后晚到的旧请求不能关闭新请求或写入旧历史', async
   const x = setup();
   try {
     const old = deferred(), current = deferred();
-    x.w.fetch = () => old.promise;
+    const requests = [];
+    x.w.fetch = (_url, options = {}) => { requests.push(options); return old.promise; };
     x.state.conversationFiles = [file('old')]; x.els.question.value = '旧问题';
     const first = x.submit({ preventDefault() {} });
     const oldRun = x.state.currentRun;
     x.clearConversation();
-    x.w.fetch = () => current.promise;
+    x.w.fetch = (_url, options = {}) => { requests.push(options); return current.promise; };
     x.state.conversationFiles = [file('new')]; x.els.question.value = '新问题';
     const second = x.submit({ preventDefault() {} }); const controller = x.state.controller;
     x.handleEvent(oldRun, { type: 'history_state', messages: [{ role: 'assistant', content: '不应写入' }] });
     old.resolve(stream([{ type: 'done' }])); await first;
     assert.equal(x.state.controller, controller);
-    assert.equal(x.state.history.length, 0);
+    assert.equal(requests.every(options => !options.body || !Object.hasOwn(JSON.parse(options.body), 'history')), true);
     assert.equal(x.els['chat-inner'].querySelectorAll('.message').length, 2);
     current.resolve(stream([{ type: 'token', text: '新回答' }, { type: 'done' }])); await second;
     assert.equal(x.els['chat-inner'].querySelector('.answer-text').textContent, '新回答');
@@ -448,5 +578,91 @@ test('第二个工具直接返回错误时，仍按 delta 的调用 ID 关联正
     assert.equal(cards[0].querySelector('.tool-state').textContent, '已完成');
     assert.equal(cards[1].querySelector('.tool-state').textContent, '未完成');
     assert.match(cards[1].textContent, /invalid arguments/);
+  } finally { x.dom.window.close(); }
+});
+
+test('HTTP 409 rejection rolls back optimistic messages and restores the original draft', async () => {
+  const x = setup();
+  try {
+    const selectedFiles = [file('a', 'research.pdf')];
+    const previousTranscript = [
+      { role: 'user', text: 'prior question', files: [{ file_id: 'a', file_name: 'research.pdf' }] },
+      { role: 'assistant', text: 'prior answer' },
+    ];
+    const errorMessage = 'This conversation is already processing another request.';
+    x.w.fetch = async (url) => {
+      if (url === '/agent/conversations/conversation-1') return Response.json({
+        conversation_id: 'conversation-1', title: 'Existing conversation', title_edited: false, files: selectedFiles,
+        history: [
+          { event_id: 1, turn_id: 'turn-1', type: 'message', payload: { role: 'user', text: 'prior question', files: selectedFiles } },
+          { event_id: 2, turn_id: 'turn-1', type: 'token', payload: { text: 'prior answer' } },
+          { event_id: 3, turn_id: 'turn-1', type: 'done', payload: {} },
+        ],
+      });
+      if (url === '/agent/stream') return Response.json({ detail: errorMessage }, { status: 409 });
+      return Response.json({ items: [], total: 0, page: 1, page_size: 30 });
+    };
+
+    await x.loadConversation('conversation-1');
+    const messageCount = x.els['chat-inner'].querySelectorAll('.message').length;
+    const draft = '  follow-up question  ';
+    x.els.question.value = draft;
+    await x.submit({ preventDefault() {} });
+
+    assert.deepEqual(JSON.parse(JSON.stringify(x.state.transcript)), previousTranscript);
+    assert.equal(x.els['chat-inner'].querySelectorAll('.message').length, messageCount);
+    assert.equal(x.els.question.value, draft);
+    assert.deepEqual(x.state.conversationFiles, selectedFiles);
+    assert.equal(x.state.conversationId, 'conversation-1');
+    assert.equal(x.els['conversation-title'].textContent, 'Existing conversation');
+    assert.equal(x.els.toast.textContent, errorMessage);
+    assert.equal(x.els.toast.classList.contains('hidden'), false);
+    assert.equal(x.els['conversation-status'].textContent, '\u8bf7\u6c42\u5931\u8d25');
+    assert.equal(x.state.controller, null);
+  } finally { x.dom.window.close(); }
+});
+
+test('cancelled event reopens with stopped status', async () => {
+  const x = setup();
+  try {
+    x.w.fetch = async (url) => {
+      if (url === '/agent/conversations/conversation-cancelled') return Response.json({
+        conversation_id: 'conversation-cancelled', title: 'Cancelled research', title_edited: false, files: [],
+        history: [
+          { event_id: 1, turn_id: 'turn-cancelled', type: 'message', payload: { role: 'user', text: 'question', files: [] } },
+          { event_id: 2, turn_id: 'turn-cancelled', type: 'token', payload: { text: 'partial answer' } },
+          { event_id: 3, turn_id: 'turn-cancelled', type: 'cancelled', payload: { message: 'Research stopped' } },
+        ],
+      });
+      return Response.json({ items: [], total: 0, page: 1, page_size: 30 });
+    };
+
+    await x.loadConversation('conversation-cancelled');
+
+    assert.equal(x.els['conversation-status'].textContent, '\u5df2\u505c\u6b62');
+  } finally { x.dom.window.close(); }
+});
+
+test('cancelled event records the partial answer with a stopped outcome', async () => {
+  const x = setup();
+  try {
+    x.w.fetch = async (url) => {
+      if (url === '/agent/conversations/conversation-cancelled') return Response.json({
+        conversation_id: 'conversation-cancelled', title: 'Cancelled research', title_edited: false, files: [],
+        history: [
+          { event_id: 1, turn_id: 'turn-cancelled', type: 'message', payload: { role: 'user', text: 'question', files: [] } },
+          { event_id: 2, turn_id: 'turn-cancelled', type: 'token', payload: { text: 'partial answer' } },
+          { event_id: 3, turn_id: 'turn-cancelled', type: 'cancelled', payload: { message: 'Research stopped' } },
+        ],
+      });
+      return Response.json({ items: [], total: 0, page: 1, page_size: 30 });
+    };
+
+    await x.loadConversation('conversation-cancelled');
+
+    assert.deepEqual(JSON.parse(JSON.stringify(x.state.transcript)), [
+      { role: 'user', text: 'question', files: [] },
+      { role: 'assistant', text: 'partial answer', outcome: '\u7814\u7a76\u5df2\u505c\u6b62' },
+    ]);
   } finally { x.dom.window.close(); }
 });

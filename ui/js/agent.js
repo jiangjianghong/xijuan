@@ -8,10 +8,10 @@
         ["list_tables", "表格目录", "table-2"], ["read_table", "表格精读", "table-properties"],
         ["web_search", "联网搜索", "globe-2"], ["pdf_reader", "PDF 视觉阅读", "scan-eye"],
     ];
-    const ids = ["tool-catalog", "reference-summary", "reference-count", "source-caption", "workspace-note", "context-usage", "context-meter", "context-fill", "conversation", "conversation-status", "conversation-title", "edit-title", "title-input", "save-title", "cancel-title", "conversation-list", "conversation-total", "load-more-conversations", "chat-scroll", "chat-inner", "welcome", "composer", "composer-files", "composer-guidance", "question", "attach-files", "send-button", "stop-button", "new-chat", "file-picker", "close-picker", "cancel-picker", "add-picker", "file-search", "file-list", "picker-count", "picker-total", "rail-add-files", "welcome-add-files", "toggle-rail", "close-rail", "rail-backdrop", "reference-panel", "jump-latest", "export-chat", "new-chat-dialog", "cancel-new-chat", "confirm-new-chat", "toast"];
+    const ids = ["tool-catalog", "skill-catalog", "skill-total", "reference-summary", "reference-count", "source-caption", "workspace-note", "context-usage", "context-meter", "context-fill", "conversation", "conversation-status", "conversation-title", "edit-title", "title-input", "save-title", "cancel-title", "conversation-list", "conversation-total", "load-more-conversations", "chat-scroll", "chat-inner", "welcome", "composer", "composer-files", "composer-guidance", "question", "attach-files", "send-button", "stop-button", "new-chat", "file-picker", "close-picker", "cancel-picker", "add-picker", "file-search", "file-list", "picker-count", "picker-total", "rail-add-files", "welcome-add-files", "toggle-rail", "close-rail", "rail-backdrop", "reference-panel", "jump-latest", "export-chat", "new-chat-dialog", "cancel-new-chat", "confirm-new-chat", "toast"];
     const els = Object.fromEntries(ids.map(id => [id, document.getElementById(id)]));
     const state = {
-        history: [], conversationFiles: [], transcript: [], conversationId: null, conversationTitle: "文档研究",
+        conversationFiles: [], transcript: [], skillCatalog: [], conversationId: null, conversationTitle: "文档研究",
         conversations: [], conversationPage: 0, conversationTotal: 0, conversationVersion: 0,
         conversationController: null, conversationLoadVersion: 0, conversationLoading: false,
         conversationDetailLoading: false, conversationLoadTarget: null, renderedRun: null, titleEditing: false,
@@ -23,6 +23,15 @@
     const icon = name => { const node = document.createElement("i"); node.setAttribute("data-lucide", name); return node; };
     const refreshIcons = () => window.lucide?.createIcons({ attrs: { "stroke-width": 1.6, "aria-hidden": "true" } });
     const escapeHtml = value => String(value ?? "").replace(/[&<>"']/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]));
+    const redactImageData = value => String(value ?? "").replace(/data:image\/[a-z0-9.+-]+;base64,[a-z0-9+/=\r\n]+/gi, "[image data hidden]");
+    function sanitizeEventValue(value) {
+        if (typeof value === "string") return redactImageData(value);
+        if (Array.isArray(value)) return value.map(sanitizeEventValue);
+        if (!value || typeof value !== "object") return value;
+        return Object.fromEntries(Object.entries(value)
+            .filter(([key]) => key !== "data_url")
+            .map(([key, item]) => [key, sanitizeEventValue(item)]));
+    }
     const toolInfo = name => TOOLS.find(item => item[0] === name);
     const toolIcon = name => toolInfo(name)?.[2] || "wrench";
     const toolLabel = name => toolInfo(name)?.[1] || name || "准备调用工具";
@@ -62,7 +71,6 @@
         run.followOutput = state.followOutput;
         run.scrollTop = els["chat-scroll"].scrollTop;
         run.transcript = state.transcript.map(item => ({ ...item }));
-        run.history = state.history.slice();
         run.conversationFiles = state.conversationFiles.map(file => ({ ...file }));
         run.hasStarted = state.hasStarted;
         run.title = state.conversationTitle;
@@ -166,6 +174,36 @@
             row.append(icon(iconName), text); els["tool-catalog"].append(row);
         }
     }
+    function renderSkillCatalog(skills = state.skillCatalog) {
+        els["skill-catalog"].replaceChildren();
+        const entries = skills.filter(skill => skill && typeof skill === "object" && String(skill.name || "").trim());
+        els["skill-total"].textContent = String(entries.length);
+        if (!entries.length) {
+            const empty = document.createElement("p"); empty.className = "skill-catalog-empty"; empty.textContent = "\u6682\u65e0\u53ef\u7528 Skill";
+            els["skill-catalog"].append(empty); return;
+        }
+        for (const skill of entries) {
+            const row = document.createElement("article"); row.className = "skill-catalog-row";
+            const name = document.createElement("strong"); name.className = "skill-catalog-name"; name.textContent = redactImageData(skill.name);
+            const description = document.createElement("p"); description.className = "skill-catalog-description"; description.textContent = redactImageData(skill.description || "");
+            row.append(name, description); els["skill-catalog"].append(row);
+        }
+    }
+    async function loadSkillCatalog() {
+        try {
+            const response = await fetch("/agent/skills", { credentials: "same-origin" });
+            if (!response.ok) throw new Error(`Skill catalog request failed (${response.status})`);
+            const data = await response.json();
+            const skills = Array.isArray(data) ? data : Array.isArray(data?.items) ? data.items : Array.isArray(data?.skills) ? data.skills : [];
+            state.skillCatalog = skills.filter(skill => skill && typeof skill === "object").map(skill => ({
+                name: redactImageData(skill.name), description: redactImageData(skill.description || ""),
+            }));
+        } catch {
+            state.skillCatalog = [];
+        }
+        renderSkillCatalog();
+        return state.skillCatalog;
+    }
     function markTool(name) {
         [...els["tool-catalog"].children].find(row => row.dataset.tool === name)?.classList.add("used");
     }
@@ -180,9 +218,36 @@
         const article = document.createElement("article"); article.className = `message ${role}`;
         const meta = document.createElement("div"); meta.className = "message-meta";
         meta.append(icon(role === "user" ? "user-round" : "book-open"), document.createTextNode(role === "user" ? "你" : "析卷 AI"));
-        const bubble = document.createElement("div"); bubble.className = "bubble"; bubble.textContent = text || "";
+        const bubble = document.createElement("div"); bubble.className = "bubble"; bubble.textContent = redactImageData(text || "");
         article.append(meta, bubble); els["chat-inner"].append(article);
         refreshIcons(); scrollToBottom(); return { article, bubble };
+    }
+    function snapshotFiles(files) {
+        if (!Array.isArray(files)) return [];
+        return files.map(item => {
+            const file = typeof item === "string" ? { file_id: item } : item;
+            if (!file || typeof file !== "object") return null;
+            const fileId = String(file.file_id || "").trim();
+            if (!fileId) return null;
+            const fallback = state.conversationFiles.find(candidate => candidate.file_id === fileId);
+            const pages = Array.isArray(file.pages) ? file.pages.map(Number).filter(Number.isFinite) : [];
+            return { file_id: fileId, file_name: redactImageData(file.file_name || fallback?.file_name || fileId), ...(pages.length ? { pages } : {}) };
+        }).filter(Boolean);
+    }
+    function renderMessageFileRefs(article, files) {
+        const snapshots = snapshotFiles(files);
+        if (!snapshots.length) return snapshots;
+        const refs = document.createElement("div"); refs.className = "message-file-refs";
+        for (const file of snapshots) {
+            const item = document.createElement("span"); item.className = "message-file-ref"; item.append(icon("file-text"));
+            const label = document.createElement("span"); label.textContent = file.file_name; item.append(label);
+            if (file.pages?.length) {
+                const pages = document.createElement("span"); pages.className = "message-file-pages"; pages.textContent = `\u7b2c ${file.pages.join("\u3001")} \u9875`;
+                item.append(pages);
+            }
+            refs.append(item);
+        }
+        article.append(refs); refreshIcons(); return snapshots;
     }
     function createAssistantMessage() {
         const view = createMessage("assistant", "");
@@ -217,7 +282,22 @@
         const round = event.round ?? 0;
         let segment = view.thinkingRounds.get(round);
         if (!segment) { segment = document.createElement("div"); segment.className = "thinking-round"; view.thinkingRounds.set(round, segment); view.thinkingBody.append(segment); }
-        segment.textContent += event.text || ""; scrollToBottom(false, run);
+        segment.textContent += redactImageData(event.text || ""); scrollToBottom(false, run);
+    }
+    function appendSkillActivation(run, skill) {
+        if (!skill || typeof skill !== "object") return;
+        const activation = document.createElement("section"); activation.className = "skill-activation";
+        const name = document.createElement("strong"); name.className = "skill-activation-name"; name.textContent = redactImageData(skill.name || "Skill");
+        activation.append(name);
+        if (skill.description) {
+            const description = document.createElement("p"); description.className = "skill-activation-description"; description.textContent = redactImageData(skill.description);
+            activation.append(description);
+        }
+        if (Array.isArray(skill.allowed_tools) && skill.allowed_tools.length) {
+            const tools = document.createElement("div"); tools.className = "skill-activation-tools";
+            tools.textContent = skill.allowed_tools.filter(name => typeof name === "string").map(redactImageData).join(" · "); activation.append(tools);
+        }
+        run.view.evidence.append(activation); scrollToBottom(false, run);
     }
     function createToolCard(run, event) {
         const slot = `slot:${event.round ?? 0}:${event.index ?? 0}`;
@@ -230,14 +310,15 @@
         const summary = document.createElement("summary");
         const glyph = document.createElement("span"); glyph.className = "tool-glyph"; glyph.append(icon(toolIcon(event.name)));
         const label = document.createElement("span"); label.className = "tool-name"; label.textContent = toolLabel(event.name);
+        const toolId = document.createElement("code"); toolId.className = "tool-id"; toolId.textContent = event.name || "";
         const status = document.createElement("span"); status.className = "tool-state"; status.textContent = "执行中";
-        summary.append(glyph, label, status);
+        summary.append(glyph, label, toolId, status);
         const body = document.createElement("div"); body.className = "tool-body";
         const args = document.createElement("details"); args.className = "tool-subdetail"; args.open = true;
         const argsSummary = document.createElement("summary"); argsSummary.textContent = "调用参数";
         const argsPre = document.createElement("pre"); args.append(argsSummary, argsPre); body.append(args);
         details.append(summary, body); run.view.evidence.append(details);
-        card = { details, glyph, label, status, argsPre, body, name: event.name || "" };
+        card = { details, glyph, label, toolId, status, argsPre, body, name: event.name || "" };
         run.toolCards.set(key, card); if (event.index != null || !callId) run.toolCards.set(slot, card);
         run.view.evidenceCount.textContent = `${run.view.evidence.querySelectorAll(".tool-card").length} 次工具调用`;
         markRunTool(run, event.name); refreshIcons(); scrollToBottom(false, run); return card;
@@ -245,7 +326,7 @@
     function parseResult(raw) { try { return JSON.parse(raw); } catch { return raw; } }
     function showToolResult(run, event) {
         const card = createToolCard(run, event);
-        const parsed = parseResult(event.content);
+        const parsed = parseResult(redactImageData(event.content));
         const failed = !!(parsed && typeof parsed === "object" && parsed.error);
         card.details.dataset.running = "false"; card.status.textContent = failed ? "未完成" : "已完成"; card.status.classList.toggle("fail", failed);
         const result = document.createElement("details"); result.className = "tool-subdetail";
@@ -255,9 +336,11 @@
         if (Array.isArray(event.images) && event.images.length) {
             const grid = document.createElement("div"); grid.className = "page-grid";
             for (const data of event.images) {
-                if (!/^data:image\/(png|jpe?g|webp);base64,/i.test(data.data_url || "")) continue;
+                let attachment;
+                try { attachment = new URL(data.url, window.location.href); } catch { continue; }
+                if (!/^https?:$/.test(attachment.protocol) || attachment.origin !== window.location.origin) continue;
                 const figure = document.createElement("figure"); figure.className = "page-figure";
-                const image = document.createElement("img"); image.src = data.data_url; image.alt = `${data.file_name || "PDF"} 第 ${data.page} 页`; image.loading = "lazy";
+                const image = document.createElement("img"); image.setAttribute("src", data.url); image.alt = `${data.file_name || "PDF"} 第 ${data.page} 页`; image.loading = "lazy";
                 const caption = document.createElement("figcaption"); caption.textContent = `${data.file_name || data.file_id || "PDF"} · 第 ${data.page} 页`;
                 figure.append(image, caption); grid.append(figure);
             }
@@ -424,7 +507,7 @@
                 if (max > 0) {
                     run.contextUsage = { ...event };
                     if (visible) {
-                        updateContextMeter(used, max, "当前请求");
+                        updateContextMeter(used, max, run.replaying ? "最近请求" : "当前请求");
                         els["workspace-note"].textContent = "根据本次发送的完整消息用本地 tokenizer 计数，并计入工具定义和输出预留；与模型服务端统计可能略有差异。";
                     }
                 }
@@ -432,36 +515,128 @@
             }
             case "context_compact": updateCompaction(run, event); break;
             case "thinking": appendThinking(run, event); setRunPhase(run, "正在分析文档与证据"); break;
-            case "token": run.answerText = (run.answerText || "") + (event.text || ""); run.view.answerNode.appendData(event.text || ""); setRunPhase(run, "正在整理回答"); scrollToBottom(false, run); break;
+            case "token": {
+                const text = redactImageData(event.text || "");
+                run.answerText = (run.answerText || "") + text;
+                run.view.answerNode.appendData(text);
+                setRunPhase(run, "正在整理回答"); scrollToBottom(false, run);
+                break;
+            }
             case "tool_call_delta": {
                 const card = createToolCard(run, { ...event, name: event.name_delta || "" });
-                if (event.name_delta) { card.name = (card.deltaName || "") + event.name_delta; card.deltaName = card.name; card.label.textContent = toolLabel(card.name); }
-                card.argsPre.textContent += event.arguments_delta || ""; break;
+                if (event.name_delta) { card.name = (card.deltaName || "") + event.name_delta; card.deltaName = card.name; card.label.textContent = toolLabel(card.name); card.toolId.textContent = card.name; }
+                card.argsPre.textContent += redactImageData(event.arguments_delta || ""); break;
             }
             case "tool_call": {
                 const card = createToolCard(run, event); if (event.tool_call_id) run.toolCards.set(event.tool_call_id, card);
-                card.label.textContent = toolLabel(event.name); card.glyph.replaceChildren(icon(toolIcon(event.name)));
-                card.details.title = event.name || ""; card.argsPre.textContent = JSON.stringify(event.arguments || {}, null, 2);
+                card.label.textContent = toolLabel(event.name); card.toolId.textContent = event.name || ""; card.glyph.replaceChildren(icon(toolIcon(event.name)));
+                card.details.title = event.name || ""; card.argsPre.textContent = JSON.stringify(sanitizeEventValue(event.arguments || {}), null, 2);
                 markRunTool(run, event.name); setRunPhase(run, `正在${toolLabel(event.name)}`); refreshIcons(); break;
             }
+            case "message": {
+                const role = event.role === "assistant" ? "assistant" : "user";
+                const text = redactImageData(event.text || "");
+                if (role === "user") {
+                    const { article } = createMessage("user", text);
+                    const files = renderMessageFileRefs(article, event.files || []);
+                    state.transcript.push({ role, text, files });
+                    run.question = text;
+                    if (!run.view) run.view = createAssistantMessage();
+                } else {
+                    const { bubble } = createMessage("assistant", text);
+                    bubble.classList.add("answer-text", "rendered");
+                    bubble.innerHTML = renderAnswer(text);
+                    if (event.outcome) {
+                        const outcome = document.createElement("div"); outcome.className = "saved-outcome";
+                        outcome.textContent = redactImageData(event.outcome); bubble.append(outcome);
+                    }
+                    state.transcript.push({ role, text, ...(event.outcome ? { outcome: redactImageData(event.outcome) } : {}) });
+                }
+                run.transcript = state.transcript.map(item => ({ ...item }));
+                break;
+            }
+            case "file_references": {
+                const files = snapshotFiles(event.files || event.file_ids || []);
+                if (files.length) {
+                    const snapshot = document.createElement("section"); snapshot.className = "timeline-file-reference";
+                    const heading = document.createElement("strong"); heading.textContent = "引用文档快照"; snapshot.append(heading);
+                    renderMessageFileRefs(snapshot, files);
+                    (run.view?.evidence || els["chat-inner"]).append(snapshot);
+                }
+                break;
+            }
+            case "context_usage": {
+                const usage = event.usage && typeof event.usage === "object" ? event.usage : event;
+                if (Number(usage.max_tokens) > 0) {
+                    run.contextUsage = { ...usage };
+                    if (visible) {
+                        updateContextMeter(usage.estimated_request_tokens ?? usage.estimated_tokens, usage.max_tokens, "最近请求");
+                        els["workspace-note"].textContent = usage.token_usage ? `上下文进度为本地估算；${tokenUsageSummary(usage.token_usage)}` : "上下文进度为本地 tokenizer 估算，服务端模型用量尚未记录。";
+                    }
+                }
+                break;
+            }
             case "tool_result": showToolResult(run, event); break;
+            case "skill_activated": appendSkillActivation(run, event.skill); break;
             case "retry": appendEvidenceNote(run, event.message || "正在重新连接模型"); break;
             case "history_state":
-                run.history = Array.isArray(event.messages) ? event.messages : run.history;
-                if (visible) state.history = run.history;
+            case "model_state":
+                break;
+            case "round_start": setRunPhase(run, `第 ${Number(event.round) || 1} 轮 · 正在研究`); break;
+            case "synthesis_start": setRunPhase(run, "正在整合已收集的证据"); break;
+            case "persistence_error":
+                run.terminal = true; clearPendingCompaction(run);
+                if (visible) setStatus("记录保存失败", "error");
+                setRunPhase(run, "研究记录未能保存"); showError(run, event.message); finishAnswer(run);
                 break;
             case "done":
                 appendTokenUsage(run, event.token_usage); run.terminal = true; run.completed = true;
                 clearPendingCompaction(run);
                 if (visible) setStatus("研究完成", "done");
                 setRunPhase(run, "研究完成 · 证据可展开查看"); run.view.answer.dataset.complete = "true"; finishAnswer(run);
+                recordReplayTranscript(run, "");
                 break;
             case "error":
                 appendTokenUsage(run, event.token_usage); run.terminal = true; clearPendingCompaction(run);
                 if (visible) setStatus("研究中断", "error");
                 setRunPhase(run, "研究暂时中断"); showError(run, event.message); finishAnswer(run);
+                recordReplayTranscript(run, "研究中断");
+                break;
+            case "cancelled":
+                run.terminal = true; run.stopped = true; clearPendingCompaction(run);
+                if (visible) setStatus("已停止");
+                setRunPhase(run, "研究已停止"); finishAnswer(run);
+                recordReplayTranscript(run, "研究已停止");
                 break;
         }
+    }
+    function recordReplayTranscript(run, outcome) {
+        if (!run.replaying || run.transcriptRecorded) return;
+        state.transcript.push({
+            role: "assistant", text: redactImageData(run.answerText || ""),
+            ...(outcome ? { outcome } : {}),
+        });
+        run.transcript = state.transcript.map(item => ({ ...item }));
+        run.transcriptRecorded = true;
+    }
+    function replayHistoryEvent(event, runs) {
+        if (!event || event.type === "model_state") return;
+        const turnId = String(event.turn_id || `legacy-${event.event_id || runs.size}`);
+        let run = runs.get(turnId);
+        if (!run) {
+            run = {
+                replaying: true, turnId, view: null, question: "", toolCards: new Map(), toolNames: new Set(),
+                startedAt: Date.now(), answerText: "", conversationId: state.conversationId,
+                title: state.conversationTitle, transcript: state.transcript, conversationFiles: state.conversationFiles,
+                hasStarted: true,
+            };
+            runs.set(turnId, run);
+        }
+        const payload = sanitizeEventValue(event.payload || {});
+        if (event.type !== "message" && event.type !== "file_references" && !run.view) run.view = createAssistantMessage();
+        state.currentRun = run;
+        state.renderedRun = run;
+        handleEvent(run, { ...payload, type: event.type });
     }
     async function consumeStream(run, response) {
         if (!response.body) throw new Error("未收到响应内容，请重新尝试");
@@ -486,17 +661,24 @@
     }
     async function submit(event) {
         event.preventDefault();
-        const question = els.question.value.trim();
+        const originalDraft = els.question.value;
+        const question = originalDraft.trim();
         if (!question || state.controller || state.conversationDetailLoading) return;
         if (!state.conversationFiles.length) { toast("先选择研究文档，问题会为你保留"); openPicker(); return; }
         const fileIds = state.conversationFiles.map(file => file.file_id);
-        state.followOutput = true; state.hasStarted = true; createMessage("user", question);
+        const transcriptBeforeRequest = state.transcript.map(item => ({ ...item }));
+        const hasStartedBeforeRequest = state.hasStarted;
+        state.followOutput = true; state.hasStarted = true;
+        const userMessage = createMessage("user", question);
+        const fileSnapshot = state.conversationFiles.map(file => ({ file_id: file.file_id, file_name: redactImageData(file.file_name || file.file_id) }));
+        renderMessageFileRefs(userMessage.article, fileSnapshot);
         const view = createAssistantMessage();
-        state.transcript.push({ role: "user", text: question });
+        state.transcript.push({ role: "user", text: redactImageData(question), files: fileSnapshot });
         const run = {
             view, question, toolCards: new Map(), toolNames: new Set(), startedAt: Date.now(), answerText: "",
+            userMessage, originalDraft, transcriptBeforeRequest, hasStartedBeforeRequest,
             conversationId: state.conversationId, title: state.conversationTitle,
-            transcript: state.transcript.map(item => ({ ...item })), history: state.history.slice(),
+            transcript: state.transcript.map(item => ({ ...item })),
             conversationFiles: state.conversationFiles.map(file => ({ ...file })), hasStarted: true,
         };
         state.currentRun = run; state.renderedRun = run; state.controller = new AbortController();
@@ -507,12 +689,13 @@
         try {
             const response = await fetch("/agent/stream", {
                 method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json", "X-Requested-With": "XMLHttpRequest" },
-                body: JSON.stringify({ file_ids: fileIds, question, history: state.history, ...(state.conversationId ? { conversation_id: state.conversationId } : {}) }), signal: controller.signal,
+                body: JSON.stringify({ ...(state.conversationId ? { conversation_id: state.conversationId } : {}), file_ids: fileIds, question }), signal: controller.signal,
             });
             if (run.discarded) return;
             if (!response.ok) {
                 let message = response.status === 401 ? "登录状态已失效，请返回工作台重新登录。" : `请求失败（${response.status}），请稍后重试。`;
                 try { const body = await response.json(); if (typeof body.detail === "string") message = body.detail; } catch {}
+                run.preflightFailure = true;
                 throw new Error(message);
             }
             await consumeStream(run, response);
@@ -523,6 +706,8 @@
                 appendEvidenceNote(run, "本次研究已停止，已生成的内容保留在下方");
                 if (isRunVisible(run)) setStatus("已停止", "idle");
                 setRunPhase(run, "研究已停止");
+            } else if (run.preflightFailure) {
+                if (isRunVisible(run)) { setStatus("请求失败", "error"); toast(error.message); }
             } else {
                 showError(run, error.message);
                 if (isRunVisible(run)) setStatus("研究中断", "error");
@@ -531,6 +716,23 @@
         } finally {
             clearInterval(timer);
             if (run.discarded) return;
+            if (run.preflightFailure) {
+                clearPendingCompaction(run);
+                userMessage.article.remove(); view.article.remove();
+                run.transcript = transcriptBeforeRequest;
+                run.hasStarted = hasStartedBeforeRequest;
+                if (isRunVisible(run)) {
+                    state.transcript = transcriptBeforeRequest.map(item => ({ ...item }));
+                    state.hasStarted = hasStartedBeforeRequest;
+                    els.question.value = originalDraft;
+                    resizeQuestion();
+                    els.welcome.classList.toggle("hidden", state.transcript.length > 0);
+                }
+                if (state.currentRun === run) { state.controller = null; state.currentRun = null; }
+                if (state.renderedRun === run) state.renderedRun = null;
+                syncComposer(); renderConversationList();
+                return;
+            }
             if (run.detached) {
                 clearPendingCompaction(run);
                 run.terminal = true;
@@ -572,7 +774,7 @@
         cacheRenderedRun();
         state.controller?.abort(); state.controller = null; state.currentRun = null;
         state.renderedRun = null;
-        state.history = []; state.transcript = []; state.conversationFiles = []; state.hasStarted = false; state.followOutput = true;
+        state.transcript = []; state.conversationFiles = []; state.hasStarted = false; state.followOutput = true;
         state.conversationId = null; setConversationTitle("文档研究"); setTitleEditor(false);
         els["chat-inner"].replaceChildren(els.welcome); els.welcome.classList.remove("hidden");
         els.question.value = ""; resizeQuestion();
@@ -669,7 +871,6 @@
         state.conversationTitle = run.title || "文档研究";
         state.conversationFiles = (run.conversationFiles || []).map(file => ({ ...file }));
         state.transcript = (run.transcript || []).map(item => ({ ...item }));
-        state.history = (run.history || []).slice();
         state.hasStarted = !!run.hasStarted;
         state.currentRun = run.finishedInBackground ? null : run;
         state.controller = run.finishedInBackground ? null : run.controller;
@@ -735,35 +936,39 @@
             cacheRenderedRun();
             state.conversationId = data.conversation_id;
             state.conversationLoadTarget = data.conversation_id;
-            state.conversationFiles = Array.isArray(data.files) ? data.files : (data.file_ids || []).map(file_id => ({ file_id, file_name: file_id, available: false }));
-            state.transcript = Array.isArray(data.messages) ? data.messages.map(item => ({
-                role: item.role, text: String(item.text || ""), ...(item.outcome ? { outcome: item.outcome } : {}),
-            })) : [];
-            state.history = state.transcript
-                .filter(item => (item.role === "user" || item.role === "assistant") && item.text.trim())
-                .map(item => ({ role: item.role, content: item.text }));
-            state.hasStarted = state.transcript.some(item => item.role === "user");
+            state.conversationFiles = Array.isArray(data.files) ? data.files : [];
+            state.transcript = [];
+            state.hasStarted = false;
             state.followOutput = true;
             setConversationTitle(data.title);
             setTitleEditor(false);
             els["chat-inner"].replaceChildren(els.welcome);
+            els.welcome.classList.remove("hidden");
+            els["tool-catalog"].querySelectorAll(".used").forEach(row => row.classList.remove("used"));
+            const events = Array.isArray(data.history) ? [...data.history].sort((a, b) => Number(a.event_id) - Number(b.event_id)) : [];
+            const replayRuns = new Map();
+            for (const item of events) replayHistoryEvent(item, replayRuns);
+            state.currentRun = null;
+            state.renderedRun = null;
+            state.controller = null;
+            state.hasStarted = state.transcript.some(item => item.role === "user");
             els.welcome.classList.toggle("hidden", state.transcript.length > 0);
-            for (const message of state.transcript) {
-                const { bubble } = createMessage(message.role, message.text);
-                if (message.role === "assistant") {
-                    bubble.classList.add("answer-text", "rendered");
-                    bubble.innerHTML = renderAnswer(message.text);
-                    if (message.outcome) {
-                        const outcome = document.createElement("div"); outcome.className = "saved-outcome";
-                        outcome.textContent = message.outcome; bubble.append(outcome);
-                    }
+            const latestTurnId = events.at(-1)?.turn_id;
+            const terminalEvent = [...events].reverse().find(item =>
+                item.turn_id === latestTurnId && (item.type === "done" || item.type === "error" || item.type === "cancelled")
+            );
+            if (terminalEvent?.type === "done") setStatus("研究完成", "done");
+            else if (terminalEvent?.type === "error") setStatus("研究中断", "error");
+            else if (terminalEvent?.type === "cancelled") setStatus("已停止");
+            else if (latestTurnId) {
+                setStatus("研究未完成");
+                const latestRun = replayRuns.get(String(latestTurnId));
+                if (latestRun?.view?.progress) {
+                    latestRun.view.progress.dataset.phase = "done";
+                    setRunPhase(latestRun, "研究未完成");
                 }
-            }
-            const usage = data.context_usage;
-            if (usage && Number(usage.max_tokens) > 0) {
-                updateContextMeter(usage.estimated_request_tokens ?? usage.estimated_tokens, usage.max_tokens, "最近请求");
-                els["workspace-note"].textContent = usage.token_usage ? `上下文进度为本地估算；${tokenUsageSummary(usage.token_usage)}` : "上下文进度为本地 tokenizer 估算，服务端模型用量尚未记录。";
-            } else {
+            } else setStatus("历史对话已载入");
+            if (![...replayRuns.values()].some(run => run.contextUsage && Number(run.contextUsage.max_tokens) > 0)) {
                 els["context-usage"].textContent = "暂无记录";
                 els["context-meter"].hidden = true;
                 els["context-meter"].removeAttribute("aria-valuenow");
@@ -774,7 +979,7 @@
             if (backgroundRunFor(data.conversation_id)) {
                 els["workspace-note"].textContent = "该对话仍在后台研究，完成后会自动载入回答。";
             }
-            renderReferences(); setStatus("历史对话已载入");
+            renderReferences();
             syncComposer(); renderConversationList(); toggleRail(false); scrollToBottom(true);
         } catch (error) {
             if (version === state.conversationLoadVersion) {
@@ -964,8 +1169,13 @@
     }
     function exportConversation() {
         if (state.controller || !state.transcript.length) return;
-        const refs = state.conversationFiles.map(file => `- ${file.file_name || file.file_id}（${file.file_id}）`).join("\n");
-        const messages = state.transcript.map(item => `## ${item.role === "user" ? "研究问题" : "析卷回答"}\n\n${item.text}${item.outcome ? `\n\n> ${item.outcome}` : ""}`).join("\n\n---\n\n");
+        const refs = state.conversationFiles.map(file => `- ${redactImageData(file.file_name || file.file_id)}（${redactImageData(file.file_id)}）`).join("\n");
+        const messages = state.transcript.map(item => {
+            const refs = Array.isArray(item.files) && item.files.length
+                ? `\n\n引用文档：${item.files.map(file => redactImageData(file.file_name || file.file_id)).join("、")}`
+                : "";
+            return `## ${item.role === "user" ? "研究问题" : "析卷回答"}\n\n${redactImageData(item.text)}${refs}${item.outcome ? `\n\n> ${redactImageData(item.outcome)}` : ""}`;
+        }).join("\n\n---\n\n");
         const blob = new Blob([`# 析卷 AI · 文档研究\n\n## 引用文档\n\n${refs}\n\n${messages}\n`], { type: "text/markdown;charset=utf-8" });
         const url = URL.createObjectURL(blob); const link = document.createElement("a"); link.href = url; link.download = "析卷-研究记录.md";
         document.body.append(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000); toast("研究记录已导出");
@@ -1029,5 +1239,5 @@
     }));
     els["export-chat"].addEventListener("click", exportConversation);
     renderCatalog(); renderReferences(); toggleRail(false); refreshIcons();
-    if (typeof window.fetch === "function") loadConversations();
+    if (typeof window.fetch === "function") { loadConversations(); loadSkillCatalog(); }
 })();
