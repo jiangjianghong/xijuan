@@ -537,5 +537,10 @@ async def run_init() -> None:
         await cleanup_orphan_pdfs(session)
         from service.retention_service import enforce_pdf_retention
         await enforce_pdf_retention(session)
+        from service.agent_conversation_retention_service import cleanup_expired_agent_conversations
+        try:
+            await cleanup_expired_agent_conversations(session)
+        except Exception as e:
+            logger.error("启动时智能体会话保留清理失败，将由后台周期任务重试: {}", e)
 
     logger.info("服务初始化完成")

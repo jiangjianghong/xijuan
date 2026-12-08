@@ -111,7 +111,13 @@ async def test_duplicate_legacy_ids_stop_migration_without_ddl():
 
 @pytest.mark.anyio
 async def test_startup_continues_when_milvus_is_unavailable(monkeypatch):
-    from service import analysis_task_store, init_service, invocation_log_service, retention_service
+    from service import (
+        agent_conversation_retention_service,
+        analysis_task_store,
+        init_service,
+        invocation_log_service,
+        retention_service,
+    )
 
     class FakeSessionContext:
         async def __aenter__(self):
@@ -131,9 +137,14 @@ async def test_startup_continues_when_milvus_is_unavailable(monkeypatch):
         return None
 
     cleanup_args = {}
+    agent_retention_calls = []
 
     async def capture_cleanup(session, *, milvus_client):
         cleanup_args["milvus_client"] = milvus_client
+
+    async def fail_agent_retention(_session):
+        agent_retention_calls.append(True)
+        raise RuntimeError("temporary retention failure")
 
     monkeypatch.setattr(init_service, "init_database", noop)
     monkeypatch.setattr(init_service, "MilvusClient", FailedMilvusClient)
@@ -141,6 +152,11 @@ async def test_startup_continues_when_milvus_is_unavailable(monkeypatch):
     monkeypatch.setattr(init_service, "recover_abnormal_status", noop)
     monkeypatch.setattr(init_service, "cleanup_garbage_data", capture_cleanup)
     monkeypatch.setattr(init_service, "cleanup_orphan_pdfs", noop)
+    monkeypatch.setattr(
+        agent_conversation_retention_service,
+        "cleanup_expired_agent_conversations",
+        fail_agent_retention,
+    )
     monkeypatch.setattr(analysis_task_store, "recover_interrupted_tasks", noop)
     monkeypatch.setattr(invocation_log_service, "recover_interrupted_logs", noop)
     monkeypatch.setattr(retention_service, "enforce_pdf_retention", noop)
@@ -148,6 +164,7 @@ async def test_startup_continues_when_milvus_is_unavailable(monkeypatch):
     await init_service.run_init()
 
     assert cleanup_args["milvus_client"] is None
+    assert agent_retention_calls == [True]
 
 
 @pytest.mark.anyio
