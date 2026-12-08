@@ -289,6 +289,16 @@ def _skill_snapshot(skill: LoadedSkill) -> dict[str, Any]:
     }
 
 
+def _history_state_event(
+    messages: list[dict[str, Any]], active_skills: list[LoadedSkill],
+) -> dict[str, Any]:
+    return {
+        "type": "history_state",
+        "messages": remove_image_messages(messages[1:]),
+        "enabled_skills": [_skill_snapshot(skill) for skill in active_skills],
+    }
+
+
 def _skill_context_message(skill: LoadedSkill) -> dict[str, str]:
     content = json.dumps(
         {
@@ -361,6 +371,7 @@ async def stream_agent(
         return
     yield _sse({"type": "status", "message": "正在读取文档检索上下文"})
     window: ContextWindow | None = None
+    messages: list[dict[str, Any]] | None = None
     try:
         async with get_session_factory()() as session:
             file_contexts: dict[str, AgentFileContext] = {}
@@ -415,7 +426,7 @@ async def stream_agent(
         references = "\n".join(
             f"- {item.file_name} (file_id: {item.file_id})" for item in file_contexts.values()
         )
-        messages: list[dict[str, Any]] = [
+        messages = [
             {"role": "system", "content": SYSTEM_PROMPT},
             *memory_messages,
             *skill_context_messages,
@@ -498,9 +509,11 @@ async def stream_agent(
                 else:
                     yield _sse(event)
             if turn_error:
+                yield _sse(_history_state_event(messages, active_skills))
                 yield _sse({"type": "error", "message": turn_error})
                 return
             if turn_message is None:
+                yield _sse(_history_state_event(messages, active_skills))
                 yield _sse({"type": "error", "message": "Agent 模型没有返回有效内容"})
                 return
             if turn_usage:
@@ -512,6 +525,16 @@ async def stream_agent(
 
             # 达到工具迭代上限后，再进行一次禁用工具的最终回答整理。
             if used_rounds >= config.max_rounds:
+                messages.append({**turn_message, "_agent_tool_round": used_rounds})
+                for call in calls:
+                    call_id = call.get("id") or f"call_limit_{len(messages)}"
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": json.dumps({"error": "已达到工具迭代上限"}, ensure_ascii=False),
+                        "_agent_tool_round": used_rounds,
+                    })
+                yield _sse(_history_state_event(messages, active_skills))
                 yield _sse({"type": "error", "message": "达到最大迭代次数后模型仍请求工具，已结束本次运行。"})
                 return
             used_rounds += 1
@@ -617,17 +640,14 @@ async def stream_agent(
         completed = await window.finish(messages)
         if completed:
             yield _sse(completed)
-        persistent_history = remove_image_messages(messages[1:])
-        yield _sse({
-            "type": "history_state",
-            "messages": persistent_history,
-            "enabled_skills": [_skill_snapshot(skill) for skill in active_skills],
-        })
+        yield _sse(_history_state_event(messages, active_skills))
         yield _sse({"type": "done", "rounds": used_rounds, "usage": turn_usage or last_usage})
     except asyncio.CancelledError:
         raise
     except Exception as exc:
         logger.exception("Agent 执行失败 file_ids={}", file_ids)
+        if messages is not None:
+            yield _sse(_history_state_event(messages, active_skills))
         yield _sse({"type": "error", "message": str(exc)[:1000]})
     finally:
         if window is not None:

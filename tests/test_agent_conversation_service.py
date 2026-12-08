@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import base64
+import json
 from datetime import datetime
+from types import SimpleNamespace
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
@@ -462,3 +465,272 @@ def test_agent_conversation_api_is_in_openapi():
     assert "/agent/conversations" in paths
     assert set(paths["/agent/conversations"]) == {"get"}
     assert set(paths["/agent/conversations/{conversation_id}"]) == {"get", "patch"}
+
+
+def test_agent_skill_and_attachment_routes_are_in_openapi():
+    from scripts.gen_openapi import build_app
+
+    paths = build_app().openapi()["paths"]
+    assert set(paths["/agent/skills"]) == {"get"}
+    assert set(paths["/agent/conversations/{conversation_id}/attachments/{attachment_id}"]) == {"get"}
+
+
+@pytest.mark.asyncio
+async def test_conversation_detail_and_title_patch_use_unified_history(conversation_db):
+    import importlib
+    from pydantic import ValidationError
+
+    from service import agent_conversation_service as store
+
+    router_module = importlib.import_module("xijuan_agent.router")
+    turn = await store.begin_turn(None, "查合同付款期限")
+    await store.append_event(
+        turn["conversation_id"], turn["turn_id"], "message",
+        {"role": "user", "text": "查合同付款期限", "files": [
+            {"file_id": "file-a", "file_name": "合同.pdf"},
+        ]},
+    )
+
+    detail = await router_module.get_agent_conversation(turn["conversation_id"])
+    assert "messages" not in detail and "file_ids" not in detail
+    assert detail["files"] == [{"file_id": "file-a", "file_name": "合同.pdf"}]
+    assert [item["type"] for item in detail["history"]] == ["message"]
+
+    updated = await router_module.update_agent_conversation(
+        turn["conversation_id"],
+        router_module.AgentConversationUpdateRequest(title="付款期限"),
+    )
+    assert updated["title"] == "付款期限"
+    with pytest.raises(ValidationError):
+        router_module.AgentConversationUpdateRequest(title="标题", messages=[])
+
+
+@pytest.mark.asyncio
+async def test_skill_catalog_and_attachment_route_are_conversation_scoped(conversation_db, monkeypatch):
+    import importlib
+
+    from service import agent_conversation_service as store
+    from xijuan_agent import skills
+
+    router_module = importlib.import_module("xijuan_agent.router")
+    turn = await store.begin_turn(None, "读 PDF 页图")
+    attachment = await store.append_attachment(
+        turn["conversation_id"], turn["turn_id"], "call-1", "file-a", 2,
+        "image/jpeg", b"jpeg-bytes",
+    )
+    monkeypatch.setattr(
+        skills, "discover_skills",
+        lambda: [SimpleNamespace(name="document-research", description="检索并引用文档证据")],
+    )
+
+    catalog = await router_module.list_agent_skills()
+    assert catalog == [{"name": "document-research", "description": "检索并引用文档证据"}]
+    response = await router_module.get_agent_attachment(
+        turn["conversation_id"], str(attachment["attachment_id"]),
+    )
+    assert response.body == b"jpeg-bytes"
+    assert response.media_type == "image/jpeg"
+    from fastapi import HTTPException
+    with pytest.raises(HTTPException) as exc_info:
+        await router_module.get_agent_attachment("other-conversation", str(attachment["attachment_id"]))
+    assert exc_info.value.status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("include_history_state", [True, False])
+async def test_agent_stream_restores_server_state_and_persists_public_events_before_yield(
+    conversation_db, monkeypatch, include_history_state,
+):
+    import importlib
+
+    from service import agent_conversation_service as store
+
+    router_module = importlib.import_module("xijuan_agent.router")
+    turn = await store.begin_turn(None, "首轮问题")
+    previous_messages = [{"role": "user", "content": "旧问题"}]
+    enabled_skills = [{
+        "name": "document-research", "description": "检索文档证据", "body": "先搜索再引用",
+        "allowed_tools": ["search_bm25"], "content_hash": "skill-hash",
+    }]
+    await store.append_event(
+        turn["conversation_id"], turn["turn_id"], "model_state",
+        {"messages": previous_messages, "enabled_skills": enabled_skills},
+    )
+
+    class FileResult:
+        def scalars(self):
+            return self
+
+        def all(self):
+            return [SimpleNamespace(file_id="file-a", file_name="合同.pdf", progress="complete")]
+
+    class FileSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def execute(self, _statement):
+            return FileResult()
+
+    monkeypatch.setattr(router_module, "get_session_factory", lambda: FileSession)
+    monkeypatch.setattr(router_module, "get_config", lambda: SimpleNamespace(
+        agent=SimpleNamespace(base_url="http://agent.test/v1", model="test-model"),
+    ))
+    captured = {}
+    image_data = base64.b64encode(b"jpeg-page-data").decode("ascii")
+
+    async def fake_stream(file_ids, question, history, skills):
+        captured.update(file_ids=file_ids, question=question, history=history, skills=skills)
+        events = [
+            {"type": "thinking", "text": "分析证据"},
+            {"type": "token", "text": "答案"},
+            {"type": "tool_call", "tool_call_id": "call-1", "name": "pdf_reader", "arguments": {"file_id": "file-a"}},
+            {"type": "skill_activated", "skill": enabled_skills[0]},
+            {"type": "tool_result", "tool_call_id": "call-1", "name": "pdf_reader", "content": "读取第 2 页", "images": [
+                {"file_id": "file-a", "file_name": "合同.pdf", "page": 2, "mime_type": "image/jpeg", "data_url": f"data:image/jpeg;base64,{image_data}"},
+            ]},
+            {"type": "context_window", "estimated_tokens": 20, "estimated_request_tokens": 30, "max_tokens": 1000},
+        ]
+        if include_history_state:
+            events.extend([
+                {"type": "history_state", "messages": [{"role": "assistant", "content": "答案"}], "enabled_skills": enabled_skills},
+                {"type": "done", "rounds": 1},
+            ])
+        else:
+            events.append({"type": "error", "message": "模型调用失败"})
+        for event in events:
+            yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+
+    monkeypatch.setattr(router_module, "stream_agent", fake_stream)
+    response = await router_module.run_agent_stream(router_module.AgentRunRequest(
+        file_ids=["file-a"], question="追问", conversation_id=turn["conversation_id"],
+    ))
+
+    output = []
+    async for chunk in response.body_iterator:
+        output.append(chunk)
+        event = router_module._parse_sse_event(chunk)
+        if event and event["type"] not in {"conversation", "conversation_title"}:
+            detail = await store.get_conversation(turn["conversation_id"])
+            assert any(item["type"] == event["type"] for item in detail["history"])
+
+    public_events = [router_module._parse_sse_event(chunk) for chunk in output]
+    public_events = [event for event in public_events if event]
+    assert captured["file_ids"] == ["file-a"]
+    assert captured["question"] == "追问"
+    assert captured["history"][-1]["content"] == "旧问题"
+    assert captured["skills"][0].metadata.name == "document-research"
+    assert not any(event["type"] == "history_state" for event in public_events)
+    result_event = next(event for event in public_events if event["type"] == "tool_result")
+    image = result_event["images"][0]
+    assert image["attachment_id"]
+    assert image["url"].endswith(
+        f"/agent/conversations/{turn['conversation_id']}/attachments/{image['attachment_id']}"
+    )
+    assert "data_url" not in image
+    detail = await store.get_conversation(turn["conversation_id"])
+    model_state = await store.get_model_state(turn["conversation_id"])
+    if include_history_state:
+        assert model_state["messages"][-1]["content"] == "答案"
+        terminal_type = "done"
+    else:
+        assert model_state["messages"][-1]["role"] == "user"
+        assert "追问" in model_state["messages"][-1]["content"]
+        terminal_type = "error"
+    terminal = next(event for event in public_events if event["type"] == terminal_type)
+    assert terminal["token_usage"]
+    assert all("image_bytes" not in event["payload"] for event in detail["history"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed_write", ["event", "attachment", "terminal"])
+async def test_agent_stream_persistence_failure_never_sends_successful_done(
+    conversation_db, monkeypatch, failed_write,
+):
+    import importlib
+
+    from service import agent_conversation_service as store
+
+    router_module = importlib.import_module("xijuan_agent.router")
+
+    class FileResult:
+        def scalars(self):
+            return self
+
+        def all(self):
+            return [SimpleNamespace(file_id="file-a", file_name="合同.pdf", progress="complete")]
+
+    class FileSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def execute(self, _statement):
+            return FileResult()
+
+    monkeypatch.setattr(router_module, "get_session_factory", lambda: FileSession)
+    monkeypatch.setattr(router_module, "get_config", lambda: SimpleNamespace(
+        agent=SimpleNamespace(base_url="http://agent.test/v1", model="test-model"),
+    ))
+
+    if failed_write == "event":
+        original_append_event = store.append_event
+
+        async def fake_stream(*_args):
+            yield 'data: {"type":"token","text":"not persisted"}\n\n'
+            yield 'data: {"type":"done"}\n\n'
+
+        async def fail_append_event(conversation_id, turn_id, event_type, event_payload):
+            if event_type == "token":
+                raise OSError("database unavailable")
+            return await original_append_event(conversation_id, turn_id, event_type, event_payload)
+
+        monkeypatch.setattr(store, "append_event", fail_append_event)
+    elif failed_write == "terminal":
+        original_append_event = store.append_event
+
+        async def fake_stream(*_args):
+            yield 'data: {"type":"token","text":"partial"}\n\n'
+            yield 'data: {"type":"done"}\n\n'
+
+        async def fail_append_terminal(conversation_id, turn_id, event_type, event_payload):
+            if event_type == "done":
+                raise OSError("database unavailable")
+            return await original_append_event(conversation_id, turn_id, event_type, event_payload)
+
+        monkeypatch.setattr(store, "append_event", fail_append_terminal)
+    else:
+        image_data = base64.b64encode(b"jpeg-bytes").decode("ascii")
+
+        async def fake_stream(*_args):
+            yield "data: " + json.dumps({
+                "type": "tool_result",
+                "tool_call_id": "call-1",
+                "name": "pdf_reader",
+                "content": "page image",
+                "images": [{
+                    "file_id": "file-a", "file_name": "contract.pdf", "page": 2,
+                    "mime_type": "image/jpeg",
+                    "data_url": f"data:image/jpeg;base64,{image_data}",
+                }],
+            }) + "\n\n"
+            yield 'data: {"type":"done"}\n\n'
+
+        async def fail_append_attachment(*_args, **_kwargs):
+            raise OSError("database unavailable")
+
+        monkeypatch.setattr(store, "append_attachment", fail_append_attachment)
+
+    monkeypatch.setattr(router_module, "stream_agent", fake_stream)
+    response = await router_module.run_agent_stream(router_module.AgentRunRequest(
+        file_ids=["file-a"], question="问题",
+    ))
+    chunks = [chunk async for chunk in response.body_iterator]
+    events = [router_module._parse_sse_event(chunk) for chunk in chunks]
+    events = [event for event in events if event]
+    assert not any(event.get("type") == "done" for event in events)
+    assert any(event.get("type") == "persistence_error" for event in events)

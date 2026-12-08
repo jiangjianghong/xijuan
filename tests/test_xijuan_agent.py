@@ -145,11 +145,18 @@ def test_agent_stream_route_is_registered():
     assert "/agent/files" in schema["paths"]
 
 
-def test_agent_request_accepts_multiple_references_and_legacy_file_id():
+def test_agent_request_accepts_only_server_owned_continuation_fields():
     from xijuan_agent.router import AgentRunRequest
 
     assert AgentRunRequest(file_ids=["a", "b", "a"], question="问题").file_ids == ["a", "b"]
-    assert AgentRunRequest(file_id="legacy", question="问题").file_ids == ["legacy"]
+    request = AgentRunRequest(
+        file_ids=["a"], question="问题", conversation_id="conversation-1",
+    )
+    assert set(request.model_dump()) == {"file_ids", "question", "conversation_id"}
+    with pytest.raises(ValueError):
+        AgentRunRequest(file_ids=["a"], question="问题", history=[])
+    with pytest.raises(ValueError):
+        AgentRunRequest(file_id="legacy", question="问题")
     with pytest.raises(ValueError):
         AgentRunRequest(question="缺文件")
 
@@ -472,6 +479,93 @@ async def test_inactive_skill_retrieval_tool_call_is_rejected_before_execution(m
     rejected = next(event for event in events if event["type"] == "tool_result")
     assert rejected["name"] == "search_context"
     assert json.loads(rejected["content"])["error"]
+
+
+@pytest.mark.asyncio
+async def test_failed_turn_emits_partial_model_state_with_completed_tool_evidence(monkeypatch):
+    skill = _loaded_skill("research-skill", ["search_context"], "检索文档中的证据。")
+    config = AgentConfig(max_rounds=3)
+    _patch_stream_dependencies(monkeypatch, config)
+    monkeypatch.setattr(agent, "discover_skills", lambda: [skill.metadata])
+    round_number = 0
+
+    async def fake_turn(_messages, _config, *, round_number, tool_schemas):
+        if round_number == 1:
+            yield {"type": "turn_complete", "message": {
+                "role": "assistant", "content": None, "tool_calls": [{
+                    "id": "call-search",
+                    "function": {
+                        "name": "search_context",
+                        "arguments": '{"file_ids":["file-1"],"keywords":["付款"]}',
+                    },
+                }],
+            }}
+        else:
+            yield {"type": "turn_error", "message": "模型连接失败"}
+
+    async def fake_execute(_name, _args, _context):
+        return ToolOutput("已检索到付款期限为 30 日的证据")
+
+    monkeypatch.setattr(agent, "_stream_turn", fake_turn)
+    monkeypatch.setattr(agent, "execute_tool", fake_execute)
+    events = [json.loads(item.split("\n", 1)[0][6:]) async for item in agent.stream_agent(
+        ["file-1"], "付款期限是什么？", [], [skill],
+    )]
+
+    state_index = next(index for index, event in enumerate(events) if event["type"] == "history_state")
+    error_index = next(index for index, event in enumerate(events) if event["type"] == "error")
+    state = events[state_index]
+    assert state_index < error_index
+    assert any(
+        message.get("role") == "tool"
+        and "付款期限为 30 日" in message.get("content", "")
+        for message in state["messages"]
+    )
+    assert state["enabled_skills"][0]["name"] == "research-skill"
+
+
+@pytest.mark.asyncio
+async def test_iteration_limit_history_keeps_assistant_tool_call_before_error_replies(monkeypatch):
+    config = AgentConfig(max_rounds=1)
+    _patch_stream_dependencies(monkeypatch, config)
+
+    async def fake_turn(_messages, _config, *, round_number, tool_schemas):
+        call_id = "call-first" if round_number == 1 else "call-at-limit"
+        yield {"type": "turn_complete", "message": {
+            "role": "assistant", "content": None, "tool_calls": [{
+                "id": call_id,
+                "function": {
+                    "name": "web_search",
+                    "arguments": '{"query":"contract terms"}',
+                },
+            }],
+        }}
+
+    async def fake_execute(_name, _args, _context):
+        return ToolOutput("已检索到付款证据")
+
+    monkeypatch.setattr(agent, "_stream_turn", fake_turn)
+    monkeypatch.setattr(agent, "execute_tool", fake_execute)
+    events = [json.loads(item.split("\n", 1)[0][6:]) async for item in agent.stream_agent(
+        ["file-1"], "Find the contract terms.", [], [],
+    )]
+    state = next(event for event in events if event["type"] == "history_state")
+    messages = state["messages"]
+    limit_call_index = next((
+        index for index, message in enumerate(messages)
+        if any(call.get("id") == "call-at-limit" for call in message.get("tool_calls", []))
+    ), None)
+    assert limit_call_index is not None, events
+    assert messages[limit_call_index + 1]["role"] == "tool"
+    assert messages[limit_call_index + 1]["tool_call_id"] == "call-at-limit"
+    assistant_call_ids = {
+        call["id"] for message in messages
+        for call in message.get("tool_calls", [])
+    }
+    tool_reply_ids = {
+        message["tool_call_id"] for message in messages if message.get("role") == "tool"
+    }
+    assert assistant_call_ids == tool_reply_ids
 
 
 def test_error_and_pdf_text_outputs_obey_the_same_final_character_limit():

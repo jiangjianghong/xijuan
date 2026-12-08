@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Response
 from fastapi.responses import FileResponse, StreamingResponse
 from loguru import logger
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import func, or_, select
 
 from model.database import get_session_factory
@@ -18,6 +19,8 @@ from model.tables import File as FileModel
 from utils.config import get_config
 from utils.token_usage import token_usage_scope
 from xijuan_agent.agent import stream_agent
+from xijuan_agent import skills
+from xijuan_agent.skills import LoadedSkill, SkillMetadata
 from service import agent_conversation_service as conversation_service
 
 
@@ -26,18 +29,15 @@ _PAGE = Path(__file__).resolve().parent / "ui" / "agent.html"
 
 
 class AgentRunRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     file_ids: list[str] = Field(default_factory=list, max_length=20)
-    # 兼容最初的单文件 Agent 客户端。
-    file_id: str | None = Field(default=None, max_length=64)
     question: str = Field(min_length=1, max_length=12000)
-    history: list[dict[str, Any]] = Field(default_factory=list, max_length=240)
     conversation_id: str | None = Field(default=None, min_length=1, max_length=36)
 
     @model_validator(mode="after")
     def normalize_references(self) -> "AgentRunRequest":
         ids = [str(value).strip() for value in self.file_ids if str(value).strip()]
-        if self.file_id and self.file_id.strip():
-            ids.insert(0, self.file_id.strip())
         self.file_ids = list(dict.fromkeys(ids))
         if not self.file_ids:
             raise ValueError("file_ids 至少需要一个已处理完成的文件")
@@ -49,23 +49,17 @@ class AgentRunRequest(BaseModel):
         return self
 
 
-class AgentConversationMessage(BaseModel):
-    role: Literal["user", "assistant"]
-    text: str = Field(max_length=200000)
-    outcome: str | None = Field(default=None, max_length=100)
-
-
 class AgentConversationUpdateRequest(BaseModel):
-    title: str | None = Field(default=None, min_length=1, max_length=200)
-    messages: list[AgentConversationMessage] | None = Field(default=None, max_length=500)
-    file_ids: list[str] | None = Field(default=None, max_length=20)
+    model_config = ConfigDict(extra="forbid")
+
+    title: str = Field(min_length=1, max_length=200)
 
     @field_validator("title")
     @classmethod
-    def validate_title(cls, value: str | None) -> str | None:
-        if value is not None and not value.strip():
+    def validate_title(cls, value: str) -> str:
+        if not value.strip():
             raise ValueError("title 不能为空")
-        return value.strip() if value is not None else value
+        return value.strip()
 
 
 def _parse_sse_event(chunk: str) -> dict[str, Any] | None:
@@ -79,6 +73,88 @@ def _parse_sse_event(chunk: str) -> dict[str, Any] | None:
     except json.JSONDecodeError:
         return None
     return value if isinstance(value, dict) else None
+
+
+def _sse(event: dict[str, Any]) -> str:
+    return f"data: {json.dumps(event, ensure_ascii=False, separators=(',', ':'))}\n\n"
+
+
+def _restore_enabled_skills(snapshots: list[Any]) -> list[LoadedSkill]:
+    restored = []
+    for snapshot in snapshots:
+        if not isinstance(snapshot, dict):
+            continue
+        name = snapshot.get("name")
+        description = snapshot.get("description")
+        body = snapshot.get("body")
+        content_hash = snapshot.get("content_hash")
+        allowed_tools = snapshot.get("allowed_tools")
+        if (
+            not isinstance(name, str)
+            or not isinstance(description, str)
+            or not isinstance(body, str)
+            or not isinstance(content_hash, str)
+            or not isinstance(allowed_tools, list)
+            or not all(isinstance(tool, str) for tool in allowed_tools)
+        ):
+            continue
+        restored.append(LoadedSkill(
+            metadata=SkillMetadata(name=name, description=description),
+            body=body,
+            allowed_tools=tuple(allowed_tools),
+            content_hash=content_hash,
+        ))
+    return restored
+
+
+async def _replace_image_data_urls(
+    conversation_id: str, turn_id: str, event: dict[str, Any],
+) -> dict[str, Any]:
+    images = event.get("images")
+    if not isinstance(images, list):
+        return event
+
+    public_images = []
+    for image in images:
+        if not isinstance(image, dict):
+            continue
+        data_url = image.get("data_url")
+        if not isinstance(data_url, str):
+            public_images.append({key: value for key, value in image.items() if key != "data_url"})
+            continue
+        header, separator, encoded = data_url.partition(",")
+        mime_type = image.get("mime_type")
+        if (
+            not separator
+            or header != f"data:{mime_type};base64"
+            or mime_type not in {"image/jpeg", "image/png", "image/webp"}
+        ):
+            raise ValueError("页图 data URL 格式无效")
+        image_bytes = base64.b64decode(encoded, validate=True)
+        file_id = image.get("file_id")
+        page_num = image.get("page")
+        if not isinstance(file_id, str) or not file_id:
+            raise ValueError("页图缺少来源文件 ID")
+        if not isinstance(page_num, int) or isinstance(page_num, bool):
+            page_num = None
+        attachment = await conversation_service.append_attachment(
+            conversation_id,
+            turn_id,
+            str(event.get("tool_call_id") or "unknown"),
+            file_id,
+            page_num,
+            mime_type,
+            image_bytes,
+        )
+        public_images.append({
+            **{key: value for key, value in image.items() if key != "data_url"},
+            "attachment_id": attachment["attachment_id"],
+            "url": (
+                f"/agent/conversations/{conversation_id}/attachments/"
+                f"{attachment['attachment_id']}"
+            ),
+        })
+    return {**event, "images": public_images}
 
 
 @router.get("", include_in_schema=False)
@@ -126,6 +202,28 @@ async def list_agent_files(
     }
 
 
+@router.get("/skills")
+async def list_agent_skills():
+    """返回当前可用的 Skill 元数据，不加载正文。"""
+    return [
+        {"name": skill.name, "description": skill.description}
+        for skill in skills.discover_skills()
+    ]
+
+
+@router.get("/conversations/{conversation_id}/attachments/{attachment_id}")
+async def get_agent_attachment(conversation_id: str, attachment_id: str):
+    """仅读取属于指定会话的页图附件。"""
+    attachment = await conversation_service.get_attachment(conversation_id, attachment_id)
+    if attachment is None:
+        raise HTTPException(status_code=404, detail="附件不存在")
+    return Response(
+        content=attachment["image_bytes"],
+        media_type=attachment["mime_type"],
+        headers={"Cache-Control": "private, max-age=3600", "X-Content-Type-Options": "nosniff"},
+    )
+
+
 @router.get("/conversations")
 async def list_agent_conversations(
     page: int = Query(default=1, ge=1),
@@ -137,29 +235,10 @@ async def list_agent_conversations(
 
 @router.get("/conversations/{conversation_id}")
 async def get_agent_conversation(conversation_id: str):
-    """读取会话标题、时间、问答记录及引用文件。"""
+    """读取会话元数据及按序排列的完整事件历史。"""
     detail = await conversation_service.get_conversation(conversation_id)
     if detail is None:
         raise HTTPException(status_code=404, detail="对话不存在")
-
-    file_ids = detail["file_ids"]
-    async with get_session_factory()() as session:
-        rows = (
-            await session.execute(
-                select(FileModel.file_id, FileModel.file_name, FileModel.progress)
-                .where(FileModel.file_id.in_(file_ids))
-            )
-        ).all() if file_ids else []
-    files_by_id = {row.file_id: row for row in rows}
-    detail["files"] = [
-        {
-            "file_id": file_id,
-            "file_name": files_by_id[file_id].file_name or file_id
-            if file_id in files_by_id else file_id,
-            "available": file_id in files_by_id and files_by_id[file_id].progress == "complete",
-        }
-        for file_id in file_ids
-    ]
     return detail
 
 
@@ -168,21 +247,11 @@ async def update_agent_conversation(
     conversation_id: str,
     payload: AgentConversationUpdateRequest,
 ):
-    """更新手动标题、问答记录或引用文件。"""
-    if "title" in payload.model_fields_set and payload.title is None:
-        raise HTTPException(status_code=422, detail="title 不能为空")
-    if "messages" in payload.model_fields_set and payload.messages is None:
-        raise HTTPException(status_code=422, detail="messages 不能为 null")
-    if "file_ids" in payload.model_fields_set and payload.file_ids is None:
-        raise HTTPException(status_code=422, detail="file_ids 不能为 null")
+    """仅更新手动标题。"""
     result = await conversation_service.update_conversation(
         conversation_id,
         title=payload.title,
-        title_was_provided="title" in payload.model_fields_set,
-        messages=[message.model_dump(exclude_none=True) for message in payload.messages or []],
-        messages_were_provided="messages" in payload.model_fields_set,
-        file_ids=payload.file_ids,
-        file_ids_were_provided="file_ids" in payload.model_fields_set,
+        title_was_provided=True,
     )
     if result is None:
         raise HTTPException(status_code=404, detail="对话不存在")
@@ -213,102 +282,176 @@ async def run_agent_stream(payload: AgentRunRequest):
         incomplete = [row.file_name or row.file_id for row in rows if row.progress != "complete"]
         if incomplete:
             raise HTTPException(status_code=409, detail=f"文件尚未处理完成：{', '.join(incomplete)}")
+        files = [
+            {"file_id": file_id, "file_name": by_id[file_id].file_name or file_id}
+            for file_id in file_ids
+        ]
 
     try:
-        conversation = await conversation_service.begin_turn(
-            payload.conversation_id, question, file_ids
-        )
+        conversation = await conversation_service.begin_turn(payload.conversation_id, question)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail="对话不存在") from exc
+    model_state = await conversation_service.get_model_state(conversation["conversation_id"])
+    messages = model_state["messages"] if model_state else []
+    enabled_skill_snapshots = list(model_state["enabled_skills"] if model_state else [])
+    enabled_skills = _restore_enabled_skills(enabled_skill_snapshots)
 
     async def event_stream():
         title_task = None
         title_value = None
-        answer_parts: list[str] = []
-        terminal_event = None
-        terminal_data = None
-        answer_outcome: str | None = "研究中断"
-        assistant_saved = False
-        last_context_usage = None
+        conversation_id = conversation["conversation_id"]
+        try:
+            await conversation_service.append_event(
+                conversation_id,
+                conversation["turn_id"],
+                "message",
+                {"role": "user", "text": question, "files": files},
+            )
+        except Exception as exc:
+            logger.warning("智能体用户消息持久化失败 conversation_id={} error={}", conversation_id, exc)
+            yield _sse({"type": "persistence_error", "message": "用户消息未能保存，请重试。"})
+            return
 
-        async def persist_answer() -> None:
-            nonlocal assistant_saved
-            try:
-                assistant_saved = await conversation_service.append_assistant_message(
-                    conversation["conversation_id"],
-                    "".join(answer_parts),
-                    outcome=answer_outcome,
+        yield _sse({
+            "type": "conversation",
+            "conversation_id": conversation_id,
+            "title": conversation["title"],
+            "title_generation_due": conversation["generate_title"],
+        })
+        if conversation["generate_title"]:
+            title_task = asyncio.create_task(
+                conversation_service.generate_title(
+                    conversation_id,
+                    conversation["question_count"],
+                    conversation["title_questions"],
                 )
-            except Exception as exc:
-                logger.warning(
-                    "智能体回答持久化失败 conversation_id={} error={}",
-                    conversation["conversation_id"],
-                    exc,
-                )
+            )
 
-        yield f"data: {json.dumps({'type': 'conversation', 'conversation_id': conversation['conversation_id'], 'title': conversation['title'], 'title_generation_due': conversation['generate_title']}, ensure_ascii=False)}\n\n"
-
+        terminal_event: dict[str, Any] | None = None
+        persistence_failure: Exception | None = None
+        state_persisted = False
         try:
             async with token_usage_scope("agent_run") as usage:
-                if conversation["generate_title"]:
-                    title_task = asyncio.create_task(
-                        conversation_service.generate_title(
-                            conversation["conversation_id"],
-                            conversation["question_count"],
-                            conversation["title_questions"],
-                        )
-                    )
-                async for chunk in stream_agent(file_ids, question, payload.history):
-                    event = _parse_sse_event(chunk)
-                    if event and event.get("type") == "token":
-                        answer_parts.append(str(event.get("text") or ""))
-                    if event and event.get("type") == "context_window":
-                        last_context_usage = event
+                try:
+                    async for chunk in stream_agent(file_ids, question, messages, enabled_skills):
+                        event = _parse_sse_event(chunk)
+                        if event is None or not isinstance(event.get("type"), str):
+                            continue
+                        event_type = event["type"]
+                        if event_type == "history_state":
+                            model_payload = {
+                                "messages": event.get("messages") if isinstance(event.get("messages"), list) else [],
+                                "enabled_skills": event.get("enabled_skills") if isinstance(event.get("enabled_skills"), list) else [],
+                            }
+                            try:
+                                await conversation_service.append_event(
+                                    conversation_id,
+                                    conversation["turn_id"],
+                                    "model_state",
+                                    model_payload,
+                                )
+                            except Exception as exc:
+                                persistence_failure = exc
+                                break
+                            state_persisted = True
+                            continue
+                        if event_type in {"done", "error"}:
+                            terminal_event = event
+                            continue
+
                         try:
-                            await conversation_service.save_context_usage(
-                                conversation["conversation_id"], event
+                            public_event = await _replace_image_data_urls(
+                                conversation_id, conversation["turn_id"], event,
+                            )
+                            await conversation_service.append_event(
+                                conversation_id,
+                                conversation["turn_id"],
+                                event_type,
+                                {key: value for key, value in public_event.items() if key != "type"},
                             )
                         except Exception as exc:
-                            logger.warning(
-                                "智能体上下文用量持久化失败 conversation_id={} error={}",
-                                conversation["conversation_id"],
-                                exc,
-                            )
-                    if event and event.get("type") in {"done", "error"}:
-                        terminal_data = event
-                        answer_outcome = "研究中断" if event["type"] == "error" else None
-                    else:
-                        yield chunk
+                            persistence_failure = exc
+                            break
+                        if event_type == "skill_activated":
+                            snapshot = event.get("skill")
+                            if isinstance(snapshot, dict) and not any(
+                                item.get("name") == snapshot.get("name")
+                                for item in enabled_skill_snapshots
+                                if isinstance(item, dict)
+                            ):
+                                enabled_skill_snapshots.append(snapshot)
+                        yield _sse(public_event)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.exception("智能体 SSE 流处理中断 conversation_id={}", conversation_id)
+                    terminal_event = {"type": "error", "message": str(exc)[:1000]}
 
-                if title_task is not None:
+                if persistence_failure is None and not state_persisted:
+                    references = "\n".join(
+                        f"- {item['file_name']} (file_id: {item['file_id']})"
+                        for item in files
+                    )
+                    fallback_messages = [
+                        *messages,
+                        {
+                            "role": "user",
+                            "content": f"当前对话引用文件：\n{references}\n\n用户问题：{question}",
+                        },
+                    ]
                     try:
-                        title_value = await title_task
-                    except Exception as exc:
-                        logger.warning("智能体标题任务失败 conversation_id={} error={}", conversation["conversation_id"], exc)
-                usage_snapshot = usage.snapshot()
-                if terminal_data is not None:
-                    terminal_data["token_usage"] = usage_snapshot
-                    terminal_event = f"data: {json.dumps(terminal_data, ensure_ascii=False, separators=(',', ':'))}\n\n"
-                if last_context_usage:
-                    try:
-                        await conversation_service.save_context_usage(
-                            conversation["conversation_id"],
-                            {**last_context_usage, "token_usage": usage_snapshot},
+                        await conversation_service.append_event(
+                            conversation_id,
+                            conversation["turn_id"],
+                            "model_state",
+                            {
+                                "messages": fallback_messages,
+                                "enabled_skills": enabled_skill_snapshots,
+                            },
                         )
                     except Exception as exc:
-                        logger.warning(
-                            "智能体 Token 用量持久化失败 conversation_id={} error={}",
-                            conversation["conversation_id"], exc,
-                        )
+                        persistence_failure = exc
 
+            if persistence_failure is not None:
+                logger.warning("智能体历史持久化失败 conversation_id={} error={}", conversation_id, persistence_failure)
+                if title_task is not None and not title_task.done():
+                    title_task.cancel()
+                yield _sse({"type": "persistence_error", "message": "研究记录未能完整保存，本轮已停止。"})
+                return
+
+            usage_snapshot = usage.snapshot()
+            if terminal_event is None:
+                terminal_event = {"type": "error", "message": "Agent 流结束时未返回终态事件。"}
+            terminal_event["token_usage"] = usage_snapshot
+
+            if title_task is not None:
+                try:
+                    title_value = await title_task
+                except Exception as exc:
+                    logger.warning("智能体标题任务失败 conversation_id={} error={}", conversation_id, exc)
             if title_value:
-                yield f"data: {json.dumps({'type': 'conversation_title', 'conversation_id': conversation['conversation_id'], 'title': title_value}, ensure_ascii=False)}\n\n"
-            await persist_answer()
-            if terminal_event:
-                yield terminal_event
-        finally:
-            if not assistant_saved:
-                await persist_answer()
+                yield _sse({
+                    "type": "conversation_title",
+                    "conversation_id": conversation_id,
+                    "title": title_value,
+                })
+
+            try:
+                await conversation_service.append_event(
+                    conversation_id,
+                    conversation["turn_id"],
+                    terminal_event["type"],
+                    {key: value for key, value in terminal_event.items() if key != "type"},
+                )
+            except Exception as exc:
+                logger.warning("智能体终态持久化失败 conversation_id={} error={}", conversation_id, exc)
+                yield _sse({"type": "persistence_error", "message": "研究终态未能保存，本轮不能标记为完成。"})
+                return
+            yield _sse(terminal_event)
+        except asyncio.CancelledError:
+            if title_task is not None and not title_task.done():
+                title_task.cancel()
+            raise
 
     return StreamingResponse(
         event_stream(),
