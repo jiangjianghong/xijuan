@@ -6,13 +6,16 @@ import asyncio
 import base64
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Awaitable, Callable
 
+import anyio
 from fastapi import APIRouter, HTTPException, Query, Response
 from fastapi.responses import FileResponse, StreamingResponse
 from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import func, or_, select
+from starlette.background import BackgroundTask
+from starlette.types import Send
 
 from model.database import get_session_factory
 from model.tables import File as FileModel
@@ -28,10 +31,30 @@ router = APIRouter(prefix="/agent", tags=["智能体工作台"])
 _PAGE = Path(__file__).resolve().parent / "ui" / "agent.html"
 
 
+class AgentStreamingResponse(StreamingResponse):
+    def __init__(self, *args: Any, finalize: Callable[[], Awaitable[None]], **kwargs: Any):
+        super().__init__(*args, **kwargs)
+        self._finalize = finalize
+
+    async def stream_response(self, send: Send) -> None:
+        try:
+            await super().stream_response(send)
+        except (OSError, asyncio.CancelledError):
+            with anyio.CancelScope(shield=True):
+                close = getattr(self.body_iterator, "aclose", None)
+                if close is not None:
+                    try:
+                        await close()
+                    except BaseException:
+                        pass
+                await self._finalize()
+            raise
+
+
 class AgentRunRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    file_ids: list[str] = Field(default_factory=list, max_length=20)
+    file_ids: list[str] = Field(min_length=1, max_length=20)
     question: str = Field(min_length=1, max_length=12000)
     conversation_id: str | None = Field(default=None, min_length=1, max_length=36)
 
@@ -211,7 +234,21 @@ async def list_agent_skills():
     ]
 
 
-@router.get("/conversations/{conversation_id}/attachments/{attachment_id}")
+@router.get(
+    "/conversations/{conversation_id}/attachments/{attachment_id}",
+    response_class=Response,
+    responses={
+        200: {
+            "description": "PDF 页图二进制内容",
+            "content": {
+                "image/jpeg": {"schema": {"type": "string", "format": "binary"}},
+                "image/png": {"schema": {"type": "string", "format": "binary"}},
+                "image/webp": {"schema": {"type": "string", "format": "binary"}},
+            },
+        },
+        404: {"description": "附件不存在或不属于该会话"},
+    },
+)
 async def get_agent_attachment(conversation_id: str, attachment_id: str):
     """仅读取属于指定会话的页图附件。"""
     attachment = await conversation_service.get_attachment(conversation_id, attachment_id)
@@ -261,7 +298,10 @@ async def update_agent_conversation(
 @router.post(
     "/stream",
     response_class=StreamingResponse,
-    responses={200: {"content": {"text/event-stream": {"schema": {"type": "string"}}}}},
+    responses={
+        200: {"content": {"text/event-stream": {"schema": {"type": "string"}}}},
+        409: {"description": "引用文件尚未处理完成，或该对话已有研究轮次正在运行"},
+    },
 )
 async def run_agent_stream(payload: AgentRunRequest):
     question = payload.question
@@ -287,27 +327,125 @@ async def run_agent_stream(payload: AgentRunRequest):
             for file_id in file_ids
         ]
 
-    try:
-        conversation = await conversation_service.begin_turn(payload.conversation_id, question)
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail="对话不存在") from exc
-    model_state = await conversation_service.get_model_state(conversation["conversation_id"])
-    messages = model_state["messages"] if model_state else []
-    enabled_skill_snapshots = list(model_state["enabled_skills"] if model_state else [])
-    enabled_skills = _restore_enabled_skills(enabled_skill_snapshots)
+    turn_lock = None
+    if payload.conversation_id:
+        turn_lock = await conversation_service.try_acquire_conversation_turn_lock(payload.conversation_id)
+        if turn_lock is None:
+            raise HTTPException(status_code=409, detail="该对话已有研究轮次正在运行")
 
-    async def event_stream():
+    turn_lock_released = False
+
+    def release_turn_lock():
+        nonlocal turn_lock_released
+        if turn_lock is not None and not turn_lock_released:
+            turn_lock.release()
+            turn_lock_released = True
+
+    try:
+        try:
+            conversation = await conversation_service.begin_turn(payload.conversation_id, question)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail="对话不存在") from exc
+        model_state = await conversation_service.get_model_state(conversation["conversation_id"])
+        messages = model_state["messages"] if model_state else []
+        enabled_skill_snapshots = list(model_state["enabled_skills"] if model_state else [])
+        prior_enabled_skill_snapshots = list(enabled_skill_snapshots)
+        enabled_skills = _restore_enabled_skills(enabled_skill_snapshots)
+    except BaseException:
+        release_turn_lock()
+        raise
+
+    safe_model_state = {
+        "messages": list(messages),
+        "enabled_skills": prior_enabled_skill_snapshots,
+    }
+    state_persisted = False
+    user_message_persisted = False
+    turn_terminal_persisted = False
+    cancelled_persisted = False
+    stream_aborted = False
+
+    async def persist_user_message() -> None:
+        nonlocal user_message_persisted
+        if user_message_persisted:
+            return
+        task = asyncio.create_task(conversation_service.append_event(
+            conversation["conversation_id"],
+            conversation["turn_id"],
+            "message",
+            {"role": "user", "text": question, "files": files},
+        ))
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            with anyio.CancelScope(shield=True):
+                result = (await asyncio.gather(task, return_exceptions=True))[0]
+            if not isinstance(result, BaseException):
+                user_message_persisted = True
+            raise
+        user_message_persisted = True
+
+    async def persist_cancelled_turn() -> None:
+        nonlocal state_persisted, cancelled_persisted
+        if (
+            turn_terminal_persisted
+            or cancelled_persisted
+            or stream_aborted
+        ):
+            return
+        if not user_message_persisted:
+            try:
+                await persist_user_message()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("智能体取消时用户消息保存失败 conversation_id={} error={}", conversation["conversation_id"], exc)
+        if not state_persisted:
+            references = "\n".join(
+                f"- {item['file_name']} (file_id: {item['file_id']})"
+                for item in files
+            )
+            cancel_model_state = {
+                "messages": [
+                    *messages,
+                    {
+                        "role": "user",
+                        "content": f"当前对话引用文件：\n{references}\n\n用户问题：{question}",
+                    },
+                ],
+                "enabled_skills": prior_enabled_skill_snapshots,
+            }
+            try:
+                await conversation_service.append_event(
+                    conversation["conversation_id"],
+                    conversation["turn_id"],
+                    "model_state",
+                    cancel_model_state,
+                )
+                state_persisted = True
+            except Exception as exc:
+                logger.warning("智能体取消时续聊状态保存失败 conversation_id={} error={}", conversation["conversation_id"], exc)
+        try:
+            await conversation_service.append_event(
+                conversation["conversation_id"],
+                conversation["turn_id"],
+                "cancelled",
+                {"message": "本次研究已停止"},
+            )
+            cancelled_persisted = True
+        except Exception as exc:
+            logger.warning("智能体取消终态保存失败 conversation_id={} error={}", conversation["conversation_id"], exc)
+
+    async def _event_stream():
+        nonlocal safe_model_state, state_persisted
+        nonlocal user_message_persisted, turn_terminal_persisted, stream_aborted
         title_task = None
         title_value = None
         conversation_id = conversation["conversation_id"]
         try:
-            await conversation_service.append_event(
-                conversation_id,
-                conversation["turn_id"],
-                "message",
-                {"role": "user", "text": question, "files": files},
-            )
+            await persist_user_message()
         except Exception as exc:
+            stream_aborted = True
             logger.warning("智能体用户消息持久化失败 conversation_id={} error={}", conversation_id, exc)
             yield _sse({"type": "persistence_error", "message": "用户消息未能保存，请重试。"})
             return
@@ -329,7 +467,6 @@ async def run_agent_stream(payload: AgentRunRequest):
 
         terminal_event: dict[str, Any] | None = None
         persistence_failure: Exception | None = None
-        state_persisted = False
         try:
             async with token_usage_scope("agent_run") as usage:
                 try:
@@ -353,6 +490,7 @@ async def run_agent_stream(payload: AgentRunRequest):
                             except Exception as exc:
                                 persistence_failure = exc
                                 break
+                            safe_model_state = model_payload
                             state_persisted = True
                             continue
                         if event_type in {"done", "error"}:
@@ -413,6 +551,7 @@ async def run_agent_stream(payload: AgentRunRequest):
                         persistence_failure = exc
 
             if persistence_failure is not None:
+                stream_aborted = True
                 logger.warning("智能体历史持久化失败 conversation_id={} error={}", conversation_id, persistence_failure)
                 if title_task is not None and not title_task.done():
                     title_task.cancel()
@@ -444,17 +583,42 @@ async def run_agent_stream(payload: AgentRunRequest):
                     {key: value for key, value in terminal_event.items() if key != "type"},
                 )
             except Exception as exc:
+                stream_aborted = True
                 logger.warning("智能体终态持久化失败 conversation_id={} error={}", conversation_id, exc)
                 yield _sse({"type": "persistence_error", "message": "研究终态未能保存，本轮不能标记为完成。"})
                 return
+            turn_terminal_persisted = True
             yield _sse(terminal_event)
         except asyncio.CancelledError:
             if title_task is not None and not title_task.done():
                 title_task.cancel()
             raise
 
-    return StreamingResponse(
+    async def event_stream():
+        source = _event_stream()
+        try:
+            async for chunk in source:
+                yield chunk
+        except asyncio.CancelledError:
+            with anyio.CancelScope(shield=True):
+                await persist_cancelled_turn()
+            raise
+        finally:
+            try:
+                await source.aclose()
+            finally:
+                release_turn_lock()
+
+    async def finalize_response() -> None:
+        try:
+            await persist_cancelled_turn()
+        finally:
+            release_turn_lock()
+
+    return AgentStreamingResponse(
         event_stream(),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
+        background=BackgroundTask(finalize_response),
+        finalize=finalize_response,
     )

@@ -1,6 +1,6 @@
 # 析卷智能体
 
-`xijuan_agent` 是接入现有 FastAPI 服务的文档研究工作台。每条消息可以引用多个已处理完成的文件，Agent 会使用同一个 OpenAI 兼容模型流式回答、发起工具调用，并可将原始 PDF 页图交给模型视觉分析。对话标题、问答记录和引用文件会保存在独立的 `agent_conversation` 表中；刷新后可以从最近对话恢复并继续提问。
+`xijuan_agent` 是接入现有 FastAPI 服务的文档研究工作台。每条消息可以引用多个已处理完成的文件，Agent 会使用同一个 OpenAI 兼容模型流式回答、按需激活 Skill、调用检索工具，并可将原始 PDF 页图交给模型视觉分析。完整事件时间线、页图附件和服务端模型续聊状态保存在 `agent_conversation` 及关联表中；刷新后可以无损恢复并继续提问，对话自最后活动起保留 30 天。
 
 ## 配置
 
@@ -19,11 +19,19 @@
 - `GET /agent`：独立工作台页面，复用现有管理员会话、API Key 或 IP 白名单鉴权。
 - `GET /agent/files?q=...`：只返回 `complete` 文件，供工作台搜索、多选并生成引用标签。
 - `GET /agent/conversations?page=1&page_size=30`：按最近更新时间倒序分页返回会话 ID、标题和时间。
-- `GET /agent/conversations/{conversation_id}`：读取可见问答、引用文件和标题状态。
-- `PATCH /agent/conversations/{conversation_id}`：更新标题，或保存前端问答记录与引用文件；提交 `title` 会将标题标记为用户手动编辑。
-- `POST /agent/stream`：SSE 智能体运行接口，请求体为 `{ "file_ids": ["..."], "question": "...", "history": [...], "conversation_id": "..." }`；首次请求可省略 `conversation_id`，旧客户端传单个 `file_id` 仍兼容。流开始时返回会话 ID 和规则标题，问答结束后自动保存消息。
+- `GET /agent/conversations/{conversation_id}`：读取标题状态、引用文件及按 `event_id` 排序的完整事件时间线；其中 `model_state` 供服务端续聊，工作台不展示或作为请求 history 回传。
+- `PATCH /agent/conversations/{conversation_id}`：仅更新标题；提交 `title` 会将标题标记为用户手动编辑。
+- `GET /agent/skills`：动态返回可用 Skill 的名称和描述，不返回正文。
+- `GET /agent/conversations/{conversation_id}/attachments/{attachment_id}`：读取仅属于该会话的 PDF 页图附件。
+- `POST /agent/stream`：SSE 智能体运行接口，请求体为 `{ "file_ids": ["..."], "question": "...", "conversation_id": "..." }`；首次请求可省略 `conversation_id`。服务端恢复模型状态并在 SSE 发送前持久化事件；文件尚未处理完成或同一会话已有运行轮次时返回 HTTP 409。
 - 自动标题使用首个问题的前缀作为初始标题，在第 1、3、5 个用户问题后异步总结；总结输入只包含用户问题。用户手动编辑标题后，后续自动生成会停止。
-- 事件包含 `conversation`、`conversation_title`、`status`、`context_ready`、`context_window`、`context_compact`、`token`、`tool_call_delta`、`tool_call`、`tool_result`、`history_state`、`done` 和 `error`。`context_window` 提供 `estimated_tokens`（消息）、`estimated_request_tokens`（含工具定义及输出预留）和 `max_tokens`（总预算）；`context_compact` 通过 `task_id` 与 `state=started/waiting/completed/skipped/cancelled` 更新同一条整理状态。客户端断开流即可中止当前运行；页面默认收起工具调用详情。
+- SSE 事件包含 `conversation`、`conversation_title`、`status`、`context_ready`、`context_window`、`context_compact`、`token`、`thinking`、`tool_call_delta`、`tool_call`、`skill_activated`、`tool_result`、`done`、`error` 和 `persistence_error`。客户端中止连接时，服务端将安全续聊快照和 `cancelled` 终态保存到事件历史；重新打开对话会显示为已停止。服务端内部的 `history_state` 用于保存模型续聊状态，不下发给客户端。`context_window` 提供消息估算、含工具定义及输出预留的请求估算与总预算；`context_compact` 通过 `task_id` 更新同一条整理状态。
+
+## Skills
+
+标准 Skill 位于 `xijuan_agent/skills/<skill-name>/SKILL.md`，运行时扫描直接子目录。前端目录由 `GET /agent/skills` 动态载入；模型初始只收到 Skill 名称与描述，通过 `activate_skill` 按需读取正文并启用其 `allowed-tools`。新增 Skill 无需改前端目录。
+
+`document-research` 包含文档检索、章节和表格工具；其 `allowed-tools` 精确列出 `search_context`、`search_rule`、`search_chunk_db`、`search_bm25`、`search_vector_db`、`search_page`、`list_sections`、`read_section`、`list_tables`、`read_table`。章节和表格读取不包含 `search_section` 或 `search_table`；`web_search`、`pdf_reader` 是不依赖 Skill 激活的共享工具。
 
 ## 工具
 

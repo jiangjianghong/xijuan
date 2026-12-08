@@ -8,6 +8,7 @@ import re
 from datetime import datetime
 from typing import Any
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 import httpx
 from loguru import logger
@@ -28,6 +29,21 @@ from utils.tokenizer import count_tokens, encoding_name_for
 
 TITLE_GENERATION_COUNTS = {1, 3, 5}
 FALLBACK_TITLE_LENGTH = 32
+_CONVERSATION_TURN_LOCKS: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+_CONVERSATION_TURN_LOCKS_GUARD = asyncio.Lock()
+
+
+async def try_acquire_conversation_turn_lock(conversation_id: str) -> asyncio.Lock | None:
+    """在单 worker 内拒绝同一会话的重叠轮次。"""
+    async with _CONVERSATION_TURN_LOCKS_GUARD:
+        lock = _CONVERSATION_TURN_LOCKS.get(conversation_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            _CONVERSATION_TURN_LOCKS[conversation_id] = lock
+        if lock.locked():
+            return None
+        await lock.acquire()
+        return lock
 
 
 async def migrate_legacy_agent_conversations(session: AsyncSession) -> int:

@@ -18,7 +18,7 @@ from sqlalchemy import (
     event,
     func,
 )
-from sqlalchemy.dialects.mysql import JSON, LONGTEXT, TINYINT
+from sqlalchemy.dialects.mysql import JSON, LONGTEXT, MEDIUMBLOB, TINYINT
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
 
@@ -100,7 +100,9 @@ class AgentConversationAttachment(Base):
     file_id: Mapped[str] = mapped_column(String(64), nullable=False)
     page_num: Mapped[int | None] = mapped_column(Integer, nullable=True)
     mime_type: Mapped[str] = mapped_column(String(100), nullable=False)
-    image_bytes: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    image_bytes: Mapped[bytes] = mapped_column(
+        LargeBinary().with_variant(MEDIUMBLOB(), "mysql"), nullable=False
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=func.now())
 
     __table_args__ = (

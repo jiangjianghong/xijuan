@@ -239,6 +239,8 @@ PDF 上传
   - [16.3 GET /agent/conversations/{conversation_id} 会话详情](#16-3-get-/agent/conversationsconversation_id-会话详情)
   - [16.4 PATCH /agent/conversations/{conversation_id} 更新会话](#16-4-patch-/agent/conversationsconversation_id-更新会话)
   - [16.5 POST /agent/stream 流式问答](#16-5-post-/agent/stream-流式问答)
+  - [16.6 GET /agent/skills 查询 Skill](#16-6-get-/agent/skills-查询-skill)
+  - [16.7 GET /agent/conversations/{conversation_id}/attachments/{attachment_id} 读取页图](#16-7-get-/agent/conversationsconversation_id/attachmentsattachment_id-读取页图)
 - [17. 健康检查、手册读取与服务页面](#17-健康检查-手册读取与服务页面)
   - [17.1 GET /health 存活检查](#17-1-get-/health-存活检查)
   - [17.2 GET /api-reference 读取总手册](#17-2-get-/api-reference-读取总手册)
@@ -555,6 +557,8 @@ curl -X POST 'http://localhost:5019/file/FILE_ID/retry/analyzing?mode=sync' \
 | GET | `/agent/conversations/{conversation_id}` | [16.3 GET /agent/conversations/{conversation_id} 会话详情](#16-3-get-/agent/conversationsconversation_id-会话详情) | 是 |
 | PATCH | `/agent/conversations/{conversation_id}` | [16.4 PATCH /agent/conversations/{conversation_id} 更新会话](#16-4-patch-/agent/conversationsconversation_id-更新会话) | 是 |
 | POST | `/agent/stream` | [16.5 POST /agent/stream 流式问答](#16-5-post-/agent/stream-流式问答) | 是 |
+| GET | `/agent/skills` | [16.6 GET /agent/skills 查询 Skill](#16-6-get-/agent/skills-查询-skill) | 是 |
+| GET | `/agent/conversations/{conversation_id}/attachments/{attachment_id}` | [16.7 GET /agent/conversations/{conversation_id}/attachments/{attachment_id} 读取页图](#16-7-get-/agent/conversationsconversation_id/attachmentsattachment_id-读取页图) | 是 |
 | GET | `/health` | [17.1 GET /health 存活检查](#17-1-get-/health-存活检查) | 否 |
 
 ## 3. 文件处理接口 `/file`
@@ -8564,7 +8568,7 @@ lookup_page_num 依据区间两端之前最近的锚返回页码字符串，如 
 
 ## 16. 文档智能体接口 `/agent`
 
-智能体基于已处理完成的文件检索、读取证据并回答问题，使用独立的 `agent` 模型组。工作台页面 `GET /agent` 返回 HTML（需统一鉴权，不出现在 OpenAPI）；业务接口如下。会话元数据、可见问答及引用文件保存在 `agent_conversation` 表；模型工具调用历史仍由当前页面内存维护，重新载入时用已保存的文本问答恢复上下文。
+智能体基于已处理完成的文件检索、读取证据并回答问题，使用独立的 `agent` 模型组。工作台页面 `GET /agent` 返回 HTML（需统一鉴权，不出现在 OpenAPI）；业务接口如下。完整有序事件和模型续聊状态保存在服务端，页图以会话附件保存；对话自最后活动起保留 30 天，过期后连同事件与附件一并清理。
 
 ### 16.1 `GET /agent/files` 搜索可引用文件
 
@@ -8606,53 +8610,40 @@ curl 'http://localhost:5019/agent/files?page=1&page_size=20' -H 'Authorization: 
 
 ### 16.3 `GET /agent/conversations/{conversation_id}` 会话详情
 
-读取单条会话；不存在时返回 404。详情含可见问答、当前引用文件和标题是否由用户手动编辑。文件可能已删除或不再处于 `complete` 状态，此时 `files[].available=false`。
+读取单条会话；不存在时返回 404。详情包含标题状态、引用文件，以及按 `event_id` 升序排列的完整事件历史。`model_state` 是服务端续聊所需的内部事件，工作台不会显示它，也不会作为请求 history 回传。
 
 ```json
-{"conversation_id":"<CONVERSATION_ID>","title":"付款期限核对","title_edited":false,"created_at":"2026-11-25T16:00:00","updated_at":"2026-11-25T16:04:00","messages":[{"role":"user","text":"合同的付款期限是多少？"},{"role":"assistant","text":"付款期限为 30 天。"}],"file_ids":["<FILE_ID>"],"files":[{"file_id":"<FILE_ID>","file_name":"contract.pdf","available":true}]}
+{"conversation_id":"<CONVERSATION_ID>","title":"付款期限核对","title_edited":false,"created_at":"2026-11-25T16:00:00","updated_at":"2026-11-25T16:04:00","history":[{"event_id":1,"turn_id":"turn-1","type":"message","created_at":"2026-11-25T16:00:01","payload":{"role":"user","text":"合同的付款期限是多少？","files":[{"file_id":"<FILE_ID>","file_name":"contract.pdf"}]}},{"event_id":2,"turn_id":"turn-1","type":"done","created_at":"2026-11-25T16:00:20","payload":{"rounds":1}},{"event_id":3,"turn_id":"turn-1","type":"model_state","created_at":"2026-11-25T16:00:20","payload":{"messages":[...]}}],"files":[{"file_id":"<FILE_ID>","file_name":"contract.pdf"}]}
 ```
 
-`messages[]` 的 `role` 为 `user/assistant`，`text` 为可见纯文本，`outcome` 可选，用于显示中断或停止状态。恢复后会由这些文本消息重建 Agent 输入历史，不含此前轮次的工具调用结果或 PDF 页图。
+`history[]` 每项包含 `event_id`、`turn_id`、`type`、`payload` 和 `created_at`；按 `event_id` 排序即可无损重建可见对话、思考、Skill 激活、工具调用与结果、上下文状态和终态。`model_state` 保存服务端续聊消息，工作台不渲染它。页图字节不内嵌在详情 JSON 中，工具结果只返回会话授权的附件 URL。
 
 ### 16.4 `PATCH /agent/conversations/{conversation_id}` 更新会话
 
-三个字段均可选；请求可只改标题，也可由工作台保存当前可见问答和引用文件。请求体：
+请求体只允许设置标题：
 
 | 字段 | 类型 | 约束 | 说明 |
 |---|---|---|---|
 | `title` | string | 1–200 字符，去首尾空白后不能为空 | 设置标题并标记为用户手动编辑；此后不再触发 AI 改名 |
-| `messages` | object[] | 最多 500 项；`role` 为 `user/assistant`，`text` 最长 200000 字符，`outcome` 可选且最长 100 字符 | 替换可见问答记录 |
-| `file_ids` | string[] | 最多 20 项 | 替换该会话引用文件范围 |
 
-记录新问题时服务端会先持久化用户问题与引用文件；回答增量在服务端流正常结束或中断时写入，工作台随后仍通过 PATCH 同步完整可见问答。手动标题一旦保存，自动标题任务会检查该标记，不会覆盖用户输入。
+问答、研究事件和文件引用由服务端在研究过程中自动持久化，不经此接口写入。手动标题保存后，自动标题任务不会覆盖用户输入。
 
 ### 16.5 `POST /agent/stream` 流式问答
 
-请求为 JSON，需要统一鉴权。每条消息最多引用 20 个已处理完成的文件。新会话可省略 `conversation_id`；服务端创建并持久化会话后，在 SSE 首事件返回 ID 与规则标题。后续问题提交同一 ID。工作台仍在页面内存中传递 `history_state.messages` 以保留完整工具调用上下文。
+请求为 JSON，需要统一鉴权。每条消息最多引用 20 个已处理完成的文件。新会话可省略 `conversation_id`；服务端创建会话并恢复已有模型状态，SSE 首事件返回会话 ID 与标题。浏览器不提交模型 history。引用文件尚未处理完成，或同一会话已有研究轮次运行时返回 HTTP 409；同一会话不会并行读取或覆盖续聊快照。
 
 | 参数 | 位置 | 类型 | 必填 | 默认 / 约束 | 说明 |
 |---|---|---|:--:|---|---|
-| `file_ids` | body | string[] | 条件必填 | `[]`，最多 20 项 | 去空白/空项并按首次出现去重；与 file_id 合并后至少 1 个、最多 20 个 |
-| `file_id` | body | string/null | 条件必填 | `null`，最长 64 | 单文件旧客户端兼容键；非空时插入 file_ids 之首 |
+| `file_ids` | body | string[] | 是 | 1–20 项 | 去空白/空项并按首次出现去重，文件必须已处理完成 |
 | `question` | body | string | 是 | 长度 1–12000 | 去首尾空白后不得为空 |
-| `history` | body | object[] | 否 | `[]`，最多 240 项 | 上轮返回的模型消息；接受 user/assistant/tool/system，过滤其它 role；system 仅保留 content 以 `[xijuan_agent_memory]` 开头的内容，其它 system 消息不使用 |
 | `conversation_id` | body | string/null | 否 | `null`，最长 36 | 省略或 null 时创建新会话；否则追加到已存在会话 |
 
-`history` 的常用消息字段如下；服务会清理历史并移除持久历史中的原始 PDF 图片（保留文字占位），建议直接回传上轮 `history_state.messages`，避免破坏工具调用与工具回复配对。模型连接、上下文和并发由服务器设置决定；请求级 `model_config/mode` 无处理逻辑，当前 Pydantic 模型会忽略未定义键。
-
-| history 消息字段 | 类型 | 处理规则 |
-|---|---|---|
-| `role` | string | `user/assistant/tool/system`，其它值的整条消息丢弃 |
-| `content` | string/array/null | 一般文字最多保留 60000 字符，tool 最多 200000；多模态数组转文字。带非空 tool_calls 的 assistant 保留字符串或 null，不套用上述截断 |
-| `tool_calls` | object[] | 仅 assistant 消息使用，最多保留 20 个；兼容 OpenAI function 调用结构，function.arguments 为 JSON 字符串 |
-| `tool_call_id` | string | 仅 tool 消息使用，存在且非空时转字符串并截至 160 字符 |
-
-记忆消息按前缀筛选，不验证是否由服务器签发。历史中的其它自定义键会被移除；建议直接回传服务器返回状态。
+续聊状态由服务端从会话事件恢复。模型连接、上下文预算和并发由服务端设置决定；请求体不接受 `history`、单文件 `file_id` 或请求级模型配置。
 
 ```bash
 curl -N 'http://localhost:5019/agent/stream' \
   -H 'Authorization: Bearer <API_KEY>' -H 'Content-Type: application/json' \
-  -d '{"file_ids":["<FILE_ID>"],"question":"请总结营业收入，并给出证据页码","history":[]}'
+  -d '{"file_ids":["<FILE_ID>"],"question":"请总结营业收入，并给出证据页码"}'
 ```
 
 **SSE 使用 `data: {"type":...}`，不带命名 `event:` 行**。每个 data 是一个 JSON 对象，由其 `type` 区分事件；不是六阶段管线事件。
@@ -8669,8 +8660,6 @@ data: {"type":"context_window","estimated_tokens":2200,"estimated_request_tokens
 data: {"type":"round_start","round":1,"max_rounds":25}
 
 data: {"type":"token","round":1,"text":"根据报告，营业收入为……"}
-
-data: {"type":"history_state","messages":[{"role":"user","content":"当前对话引用文件：……"},{"role":"assistant","content":"根据报告，营业收入为……"}]}
 
 data: {"type":"conversation_title","conversation_id":"<CONVERSATION_ID>","title":"合同付款期限核对"}
 
@@ -8691,21 +8680,25 @@ data: {"type":"done","rounds":0,"usage":{"prompt_tokens":7000,"completion_tokens
 | `thinking` / `token` | `round,text` | integer/string，推理增量或回答文本增量 |
 | `tool_call_delta` | `round,index,id,name_delta,arguments_delta` | integer/integer/string/string/string，按 index 聚合；name_delta/arguments_delta 为追加增量，id 已是当前累计 ID，应以最新值覆盖 |
 | `tool_call` | `round,index,tool_call_id,name,arguments` | integer/integer/string/string/object，一次完整工具调用 |
-| `tool_result` | `round,tool_call_id,name,content,images` | integer/string/string/string/object[]；content 为工具文字（常是 JSON 字符串），images 无图时为空数组，页图结构见下表 |
+| `skill_activated` | `skill` | object，已启用 Skill 的名称、描述和工具快照 |
+| `tool_result` | `round,tool_call_id,name,content,images` | integer/string/string/string/object[]；页图只返回附件 ID 和会话内 URL，不含 Base64 |
 | `retry` | `round,attempt,message` | integer/integer/string，模型连接重试 |
 | `synthesis_start` | `round` | integer，达到工具迭代上限后整理证据 |
-| `history_state` | `messages` | object[]，下一轮应传回的历史 |
 | `done` | `rounds,usage` | integer/object或null，正常结束；usage 为最后可用模型轮的供应商用量对象，不保证整次运行累计 |
 | `error` | `message` | string，流内错误并结束；不能假定随后一定有 done |
+| `persistence_error` | `message` | string，事件无法完整保存时停止本轮；不能将其视为成功完成 |
 
-`tool_result.images[]` 当前由 `pdf_reader` 生成，结构如下。它直接携带图片数据，客户端无需另找图片下载接口。
+`history_state` 是服务端内部保存续聊状态用的事件，不通过 SSE 下发。`tool_result.images[]` 当前由 `pdf_reader` 生成，结构如下；客户端应使用会话附件 URL 读取页图。
+
+客户端停止或断开 SSE 时，服务端保存最近一次安全模型状态；如果本轮尚未生成安全快照，则以此前状态加上当前问题作为续聊基线，并追加 `cancelled` 历史终态（payload 含 `message`）。该终态写入会话详情历史，不会发送到已经断开的 SSE 连接。
 
 | 图片字段 | 类型 | 说明 |
 |---|---|---|
 | `file_id/file_name` | string | 来源文件 ID 和名称 |
 | `page` | integer | 从 1 开始的原始 PDF 页码 |
 | `mime_type` | string | 当前为 `image/jpeg` |
-| `data_url` | string | `data:image/jpeg;base64,...`，页图的完整内嵌内容 |
+| `attachment_id` | string | 当前会话内保存的页图附件 ID |
+| `url` | string | `/agent/conversations/{conversation_id}/attachments/{attachment_id}` |
 
 以下为一次工具读取的事件片段（前置 status/context_ready、后续 history_state/done 与上例相同；图片 Base64 省略）：
 
@@ -8714,7 +8707,7 @@ data: {"type":"tool_call_delta","round":1,"index":0,"id":"call_pdf_1","name_delt
 
 data: {"type":"tool_call","round":1,"index":0,"tool_call_id":"call_pdf_1","name":"pdf_reader","arguments":{"file_id":"<FILE_ID>","start_page":1,"end_page":1}}
 
-data: {"type":"tool_result","round":1,"tool_call_id":"call_pdf_1","name":"pdf_reader","content":"已读取文件 report.pdf（file_id=<FILE_ID>）PDF 第 1-1 页（共 10 页）。页图已附加给视觉模型分析。","images":[{"file_id":"<FILE_ID>","file_name":"report.pdf","page":1,"mime_type":"image/jpeg","data_url":"data:image/jpeg;base64,<BASE64>"}]}
+data: {"type":"tool_result","round":1,"tool_call_id":"call_pdf_1","name":"pdf_reader","content":"已读取文件 report.pdf（file_id=<FILE_ID>）PDF 第 1-1 页（共 10 页）。页图已附加给视觉模型分析。","images":[{"file_id":"<FILE_ID>","file_name":"report.pdf","page":1,"mime_type":"image/jpeg","attachment_id":"42","url":"/agent/conversations/<CONVERSATION_ID>/attachments/42"}]}
 
 data: {"type":"round_start","round":2,"max_rounds":25}
 
@@ -8739,7 +8732,21 @@ data: {"type":"retry","round":1,"attempt":1,"message":"模型连接失败，正�
 data: {"type":"error","message":"Agent 模型返回了无法解析的流式数据"}
 ```
 
-建流前：`agent.base_url/model` 未配置返回 HTTP 503；任一文件不存在 404；任一文件不是 complete 返回 409；结构不合法 422。开始推送后发生异常使用 `type=error`，HTTP 状态已是 200。
+建流前：`agent.base_url/model` 未配置返回 HTTP 503；任一文件不存在 404；任一文件不是 complete，或同一对话已有研究轮次运行，返回 409；结构不合法 422。开始推送后发生异常使用 `type=error`，HTTP 状态已是 200。
+
+### 16.6 `GET /agent/skills` 查询 Skill
+
+返回当前有效 Skill 的元数据数组，不返回 Skill 正文。Skill 按标准目录 `xijuan_agent/skills/<skill-name>/SKILL.md` 动态发现；模型初始收到名称和描述，调用 `activate_skill` 后才读取正文并启用对应工具。
+
+当前 `document-research` 的 `allowed-tools` 为 `search_context search_rule search_chunk_db search_bm25 search_vector_db search_page list_sections read_section list_tables read_table`。其中包含 `list_sections/read_section`，不包含 `search_section` 或 `search_table`。`web_search` 和 `pdf_reader` 是共享工具，无需激活该 Skill。
+
+```json
+[{"name":"document-research","description":"按需检索文档证据，并精读章节或表格。"}]
+```
+
+### 16.7 `GET /agent/conversations/{conversation_id}/attachments/{attachment_id}` 读取页图
+
+返回指定会话拥有的 PDF 页图原始字节，`Content-Type` 为 `image/jpeg`、`image/png` 或 `image/webp`。附件 ID 同时按会话 ID 限定；附件不存在或不属于该会话时返回 404。页图不以内嵌 Base64 形式放入事件历史或会话详情 JSON。
 
 ---
 

@@ -1000,15 +1000,15 @@ ENRICHMENTS: Dict[str, Dict[str, Dict[str, Any]]] = {
         "get": {
             "summary": "查询智能体会话详情",
             "description": (
-                "返回标题、标题编辑状态、可见问答记录、引用文件 ID 与文件可用状态。"
-                "会话不存在时返回 HTTP 404；历史工具结果不在详情中。"
+                "返回标题、标题编辑状态、引用文件及按 event_id 升序排列的完整事件历史。"
+                "历史含服务端续聊所需的 model_state；工作台不展示该内部事件，也不将其作为请求 history 回传。"
+                "会话不存在时返回 HTTP 404。"
             ),
         },
         "patch": {
             "summary": "更新智能体会话",
             "description": (
-                "可更新标题、可见问答和引用文件。提交 title 会标记为手动编辑，"
-                "此后第 1/3/5 轮自动标题任务不会覆盖该值。"
+                "仅更新手动标题。请求体只接受 title；提交后自动标题任务不会覆盖该值。"
             ),
         },
     },
@@ -1019,8 +1019,23 @@ ENRICHMENTS: Dict[str, Dict[str, Dict[str, Any]]] = {
                 "为当前消息加载一个或多个已处理文件，使用配置中的 Agent 模型自主迭代调用检索工具，"
                 "并通过 SSE 推送 token、工具调用、工具结果、PDF 页图和上下文状态。省略 conversation_id 会先创建并持久化新会话，"
                 "流首事件返回会话 ID 和规则标题；标题在第 1/3/5 个用户问题后由 Agent 模型只根据用户问题总结。"
-                "对话问答与引用文件保存在 agent_conversation；完整工具调用 history 仍由浏览器内存维护，刷新后以可见问答继续。"
+                "请求体只接收当前问题、文件 ID 和 conversation_id；完整事件与模型续聊状态由服务端持久化并恢复。"
+                "引用文件尚未处理完成，或同一会话已有研究轮次运行时，返回 HTTP 409。"
+                "事件在发送到 SSE 前先保存；客户端中止连接时保存安全续聊快照及 cancelled 终态。"
+                "持久化失败时本轮停止并返回 persistence_error。"
             ),
+        },
+    },
+    "/agent/skills": {
+        "get": {
+            "summary": "列出可用智能体 Skills",
+            "description": "动态返回当前可用的标准 Skill 名称与描述，不返回 Skill 正文。",
+        },
+    },
+    "/agent/conversations/{conversation_id}/attachments/{attachment_id}": {
+        "get": {
+            "summary": "读取智能体页图附件",
+            "description": "返回指定会话拥有的 PDF 页图二进制内容；附件不属于该会话或不存在时返回 HTTP 404。",
         },
     },
 }

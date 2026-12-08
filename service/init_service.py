@@ -123,6 +123,26 @@ async def _ensure_config_identity_unique_index(
     logger.info("已为旧表 {}.{} 添加唯一索引 {}", table_name, column_name, index_name)
 
 
+async def _ensure_agent_attachment_mediumblob(conn) -> None:
+    result = await conn.execute(
+        text(
+            "SELECT DATA_TYPE FROM information_schema.COLUMNS "
+            "WHERE TABLE_SCHEMA = DATABASE() "
+            "AND TABLE_NAME = 'agent_conversation_attachment' "
+            "AND COLUMN_NAME = 'image_bytes'"
+        )
+    )
+    data_type = (result.scalar() or "").lower()
+    if data_type in {"tinyblob", "blob"}:
+        await conn.execute(
+            text(
+                "ALTER TABLE `agent_conversation_attachment` "
+                "MODIFY COLUMN `image_bytes` MEDIUMBLOB NOT NULL"
+            )
+        )
+        logger.info("已扩展智能体页图附件容量为 MEDIUMBLOB")
+
+
 async def init_database() -> None:
     """检查并创建所有数据库表。"""
     # 先确保数据库存在
@@ -145,6 +165,7 @@ async def init_database() -> None:
             )
 
         await conn.run_sync(Base.metadata.create_all)
+        await _ensure_agent_attachment_mediumblob(conn)
 
         # 自动补充新列（仅当列不存在时添加）
         migrations = [

@@ -41,6 +41,19 @@ class FakeConnection:
         return FakeResult()
 
 
+class FakeAttachmentBlobConnection:
+    def __init__(self, data_type):
+        self.data_type = data_type
+        self.statements = []
+
+    async def execute(self, statement, _params=None):
+        sql = str(statement)
+        self.statements.append(sql)
+        if "information_schema.COLUMNS" in sql:
+            return FakeResult(scalar=self.data_type)
+        return FakeResult()
+
+
 @pytest.mark.anyio
 async def test_new_database_skips_legacy_index_migration():
     conn = FakeConnection(table_exists=False)
@@ -89,6 +102,33 @@ async def test_existing_single_column_unique_index_is_preserved():
     )
 
     assert not any("CREATE UNIQUE INDEX" in statement for statement in conn.statements)
+
+
+@pytest.mark.anyio
+async def test_legacy_agent_attachment_blob_is_upgraded_to_mediumblob():
+    from service import init_service
+
+    ensure = getattr(init_service, "_ensure_agent_attachment_mediumblob", None)
+    assert callable(ensure)
+    conn = FakeAttachmentBlobConnection("blob")
+
+    await ensure(conn)
+
+    assert any(
+        "MODIFY COLUMN `image_bytes` MEDIUMBLOB NOT NULL" in statement
+        for statement in conn.statements
+    )
+
+
+@pytest.mark.anyio
+async def test_agent_attachment_mediumblob_is_not_altered_again():
+    from service.init_service import _ensure_agent_attachment_mediumblob
+
+    conn = FakeAttachmentBlobConnection("mediumblob")
+
+    await _ensure_agent_attachment_mediumblob(conn)
+
+    assert not any("ALTER TABLE" in statement for statement in conn.statements)
 
 
 @pytest.mark.anyio

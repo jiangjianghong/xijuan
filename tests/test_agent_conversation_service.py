@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 from datetime import datetime
@@ -17,6 +18,14 @@ from model.tables import (
     AgentConversationAttachment,
     AgentConversationEvent,
 )
+
+
+def test_attachment_bytes_use_mediumblob_on_mysql():
+    from sqlalchemy.dialects import mysql
+    from sqlalchemy.schema import CreateTable
+
+    ddl = str(CreateTable(AgentConversationAttachment.__table__).compile(dialect=mysql.dialect()))
+    assert "image_bytes MEDIUMBLOB NOT NULL" in ddl
 
 
 @pytest.fixture
@@ -268,6 +277,22 @@ async def test_get_model_state_returns_newest_snapshot(conversation_db):
 
 
 @pytest.mark.asyncio
+async def test_conversation_turn_lock_rejects_overlap_and_releases():
+    from service import agent_conversation_service as store
+
+    acquire = getattr(store, "try_acquire_conversation_turn_lock", None)
+    assert callable(acquire)
+    first = await acquire("serialized-conversation")
+    assert first is not None
+    assert await acquire("serialized-conversation") is None
+
+    first.release()
+    second = await acquire("serialized-conversation")
+    assert second is first
+    second.release()
+
+
+@pytest.mark.asyncio
 async def test_attachment_reads_are_scoped_to_the_owning_conversation(conversation_db):
     from service import agent_conversation_service as store
 
@@ -475,6 +500,40 @@ def test_agent_skill_and_attachment_routes_are_in_openapi():
     assert set(paths["/agent/conversations/{conversation_id}/attachments/{attachment_id}"]) == {"get"}
 
 
+def test_agent_openapi_documents_server_owned_history_contract():
+    from scripts.gen_openapi import build_app
+    from utils.openapi_enrich import enrich
+
+    schema = enrich(build_app().openapi())
+    paths = schema["paths"]
+    components = schema["components"]["schemas"]
+    stream = paths["/agent/stream"]["post"]
+    stream_ref = stream["requestBody"]["content"]["application/json"]["schema"]["$ref"]
+    stream_request = components[stream_ref.rsplit("/", 1)[-1]]
+    assert set(stream_request["properties"]) == {"file_ids", "question", "conversation_id"}
+    assert "file_ids" in stream_request["required"]
+    assert stream_request["properties"]["file_ids"]["minItems"] == 1
+    assert "409" in stream["responses"]
+    assert "文件尚未处理完成" in stream["responses"]["409"]["description"]
+    assert "已有研究轮次" in stream["responses"]["409"]["description"]
+    assert "服务端持久化" in paths["/agent/stream"]["post"]["description"]
+    assert "浏览器内存维护" not in paths["/agent/stream"]["post"]["description"]
+
+    update = paths["/agent/conversations/{conversation_id}"]["patch"]
+    update_ref = update["requestBody"]["content"]["application/json"]["schema"]["$ref"]
+    update_request = components[update_ref.rsplit("/", 1)[-1]]
+    assert set(update_request["properties"]) == {"title"}
+    assert "仅更新手动标题" in update["description"]
+    assert "完整事件历史" in paths["/agent/conversations/{conversation_id}"]["get"]["description"]
+    assert "动态返回" in paths["/agent/skills"]["get"]["description"]
+    attachment_path = "/agent/conversations/{conversation_id}/attachments/{attachment_id}"
+    assert "二进制内容" in paths[attachment_path]["get"]["description"]
+    attachment_response = paths[attachment_path]["get"]["responses"]["200"]["content"]
+    assert "application/json" not in attachment_response
+    for media_type in ("image/jpeg", "image/png", "image/webp"):
+        assert attachment_response[media_type]["schema"] == {"type": "string", "format": "binary"}
+
+
 @pytest.mark.asyncio
 async def test_conversation_detail_and_title_patch_use_unified_history(conversation_db):
     import importlib
@@ -642,6 +701,246 @@ async def test_agent_stream_restores_server_state_and_persists_public_events_bef
     terminal = next(event for event in public_events if event["type"] == terminal_type)
     assert terminal["token_usage"]
     assert all("image_bytes" not in event["payload"] for event in detail["history"])
+
+
+@pytest.mark.asyncio
+async def test_agent_stream_rejects_overlapping_turn_for_same_conversation(conversation_db, monkeypatch):
+    import importlib
+
+    from fastapi import HTTPException
+    from service import agent_conversation_service as store
+
+    router_module = importlib.import_module("xijuan_agent.router")
+    turn = await store.begin_turn(None, "已有问题")
+
+    class FileResult:
+        def scalars(self):
+            return self
+
+        def all(self):
+            return [SimpleNamespace(file_id="file-a", file_name="合同.pdf", progress="complete")]
+
+    class FileSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def execute(self, _statement):
+            return FileResult()
+
+    async def fake_stream(*_args):
+        yield 'data: {"type":"history_state","messages":[],"enabled_skills":[]}\n\n'
+        yield 'data: {"type":"done","rounds":0}\n\n'
+
+    monkeypatch.setattr(router_module, "get_session_factory", lambda: FileSession)
+    monkeypatch.setattr(router_module, "get_config", lambda: SimpleNamespace(
+        agent=SimpleNamespace(base_url="http://agent.test/v1", model="test-model"),
+    ))
+    monkeypatch.setattr(router_module, "stream_agent", fake_stream)
+    payload = router_module.AgentRunRequest(
+        file_ids=["file-a"], question="追问", conversation_id=turn["conversation_id"],
+    )
+
+    response = await router_module.run_agent_stream(payload)
+    with pytest.raises(HTTPException) as exc_info:
+        await router_module.run_agent_stream(payload)
+    assert exc_info.value.status_code == 409
+
+    _ = [chunk async for chunk in response.body_iterator]
+    next_response = await router_module.run_agent_stream(payload)
+    _ = [chunk async for chunk in next_response.body_iterator]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_safe_snapshot", [False, True])
+async def test_agent_stream_persists_cancelled_terminal_and_safe_model_state(
+    conversation_db, monkeypatch, has_safe_snapshot,
+):
+    import importlib
+
+    from service import agent_conversation_service as store
+
+    router_module = importlib.import_module("xijuan_agent.router")
+    turn = await store.begin_turn(None, "已有问题")
+
+    class FileResult:
+        def scalars(self):
+            return self
+
+        def all(self):
+            return [SimpleNamespace(file_id="file-a", file_name="合同.pdf", progress="complete")]
+
+    class FileSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def execute(self, _statement):
+            return FileResult()
+
+    stream_entered = asyncio.Event()
+    never_finish = asyncio.Event()
+
+    async def fake_stream(*_args):
+        if has_safe_snapshot:
+            yield "data: " + json.dumps({
+                "type": "history_state",
+                "messages": [{"role": "user", "content": "SAFE_CHECKPOINT\n用户问题：追问"}],
+                "enabled_skills": [],
+            }) + "\n\n"
+        yield 'data: {"type":"token","text":"部分回答"}\n\n'
+        stream_entered.set()
+        await never_finish.wait()
+
+    monkeypatch.setattr(router_module, "get_session_factory", lambda: FileSession)
+    monkeypatch.setattr(router_module, "get_config", lambda: SimpleNamespace(
+        agent=SimpleNamespace(base_url="http://agent.test/v1", model="test-model"),
+    ))
+    monkeypatch.setattr(router_module, "stream_agent", fake_stream)
+    response = await router_module.run_agent_stream(router_module.AgentRunRequest(
+        file_ids=["file-a"], question="追问", conversation_id=turn["conversation_id"],
+    ))
+
+    async def consume():
+        return [chunk async for chunk in response.body_iterator]
+
+    consumer = asyncio.create_task(consume())
+    await stream_entered.wait()
+    consumer.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await consumer
+
+    detail = await store.get_conversation(turn["conversation_id"])
+    cancelled = [event for event in detail["history"] if event["type"] == "cancelled"]
+    assert len(cancelled) == 1
+    assert cancelled[0]["turn_id"] != turn["turn_id"]
+    safe_snapshots = [
+        event for event in detail["history"]
+        if event["turn_id"] == cancelled[0]["turn_id"] and event["type"] == "model_state"
+    ]
+    assert len(safe_snapshots) == 1
+    model_state = await store.get_model_state(turn["conversation_id"])
+    assert len(model_state["messages"]) == 1
+    assert "用户问题：追问" in model_state["messages"][0]["content"]
+    assert ("SAFE_CHECKPOINT" in model_state["messages"][0]["content"]) is has_safe_snapshot
+    assert "tool_calls" not in model_state["messages"][0]
+
+    captured = {}
+
+    async def followup_stream(file_ids, question, history, skills):
+        captured.update(file_ids=file_ids, question=question, history=history, skills=skills)
+        yield "data: " + json.dumps({
+            "type": "history_state", "messages": history, "enabled_skills": [],
+        }) + "\n\n"
+        yield 'data: {"type":"done","rounds":0}\n\n'
+
+    monkeypatch.setattr(router_module, "stream_agent", followup_stream)
+    followup = await router_module.run_agent_stream(router_module.AgentRunRequest(
+        file_ids=["file-a"], question="继续追问", conversation_id=turn["conversation_id"],
+    ))
+    _ = [chunk async for chunk in followup.body_iterator]
+    assert "用户问题：追问" in captured["history"][0]["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("spec_version", "disconnect_at_start"),
+    [("2.3", False), ("2.4", False), ("2.4", True)],
+)
+async def test_agent_stream_disconnect_persists_cancelled_turn(
+    conversation_db, monkeypatch, spec_version, disconnect_at_start,
+):
+    import importlib
+
+    from starlette.requests import ClientDisconnect
+    from service import agent_conversation_service as store
+
+    router_module = importlib.import_module("xijuan_agent.router")
+    turn = await store.begin_turn(None, "已有问题")
+
+    class FileResult:
+        def scalars(self):
+            return self
+
+        def all(self):
+            return [SimpleNamespace(file_id="file-a", file_name="合同.pdf", progress="complete")]
+
+    class FileSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def execute(self, _statement):
+            return FileResult()
+
+    stream_started = False
+
+    async def fake_stream(*_args):
+        nonlocal stream_started
+        stream_started = True
+        yield "data: " + json.dumps({
+            "type": "history_state",
+            "messages": [{"role": "user", "content": "用户问题：追问"}],
+            "enabled_skills": [],
+        }) + "\n\n"
+        yield 'data: {"type":"token","text":"部分回答"}\n\n'
+        if spec_version == "2.3":
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(router_module, "get_session_factory", lambda: FileSession)
+    monkeypatch.setattr(router_module, "get_config", lambda: SimpleNamespace(
+        agent=SimpleNamespace(base_url="http://agent.test/v1", model="test-model"),
+    ))
+    monkeypatch.setattr(router_module, "stream_agent", fake_stream)
+    response = await router_module.run_agent_stream(router_module.AgentRunRequest(
+        file_ids=["file-a"], question="追问", conversation_id=turn["conversation_id"],
+    ))
+
+    disconnect = asyncio.Event()
+
+    async def receive():
+        await disconnect.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        if message["type"] == "http.response.start" and disconnect_at_start:
+            raise OSError("client disconnected before response body")
+        if message["type"] == "http.response.body" and b'"type":"token"' in message["body"]:
+            if spec_version == "2.3":
+                disconnect.set()
+            else:
+                raise OSError("client disconnected")
+
+    scope = {"type": "http", "asgi": {"spec_version": spec_version}, "method": "POST", "path": "/agent/stream", "headers": []}
+    try:
+        if spec_version == "2.4":
+            with pytest.raises(ClientDisconnect):
+                await response(scope, receive, send)
+        else:
+            await response(scope, receive, send)
+    finally:
+        await response.body_iterator.aclose()
+
+    assert stream_started is not disconnect_at_start
+    lock = await store.try_acquire_conversation_turn_lock(turn["conversation_id"])
+    assert lock is not None
+    lock.release()
+    detail = await store.get_conversation(turn["conversation_id"])
+    terminal_types = ["done", "error", "cancelled"]
+    turn_events = [event for event in detail["history"] if event["turn_id"] != turn["turn_id"]]
+    assert [event["type"] for event in turn_events if event["type"] in terminal_types] == ["cancelled"]
+    assert any(
+        event["type"] == "message" and event["payload"].get("text") == "追问"
+        for event in turn_events
+    )
+    model_state = await store.get_model_state(turn["conversation_id"])
+    assert "用户问题：追问" in model_state["messages"][0]["content"]
 
 
 @pytest.mark.asyncio

@@ -5938,6 +5938,110 @@
         ]
       }
     },
+    "/agent/skills": {
+      "get": {
+        "tags": [
+          "智能体工作台"
+        ],
+        "summary": "列出可用智能体 Skills",
+        "description": "动态返回当前可用的标准 Skill 名称与描述，不返回 Skill 正文。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。",
+        "operationId": "list_agent_skills_agent_skills_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "AdminSession": []
+          },
+          {
+            "APIKey": []
+          }
+        ]
+      }
+    },
+    "/agent/conversations/{conversation_id}/attachments/{attachment_id}": {
+      "get": {
+        "tags": [
+          "智能体工作台"
+        ],
+        "summary": "读取智能体页图附件",
+        "description": "返回指定会话拥有的 PDF 页图二进制内容；附件不属于该会话或不存在时返回 HTTP 404。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。",
+        "operationId": "get_agent_attachment_agent_conversations__conversation_id__attachments__attachment_id__get",
+        "parameters": [
+          {
+            "name": "conversation_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Conversation Id"
+            }
+          },
+          {
+            "name": "attachment_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Attachment Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "PDF 页图二进制内容",
+            "content": {
+              "image/jpeg": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/png": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/webp": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "附件不存在或不属于该会话"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "AdminSession": []
+          },
+          {
+            "APIKey": []
+          }
+        ]
+      }
+    },
     "/agent/conversations": {
       "get": {
         "tags": [
@@ -6009,7 +6113,7 @@
           "智能体工作台"
         ],
         "summary": "查询智能体会话详情",
-        "description": "返回标题、标题编辑状态、可见问答记录、引用文件 ID 与文件可用状态。会话不存在时返回 HTTP 404；历史工具结果不在详情中。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。",
+        "description": "返回标题、标题编辑状态、引用文件及按 event_id 升序排列的完整事件历史。历史含服务端续聊所需的 model_state；工作台不展示该内部事件，也不将其作为请求 history 回传。会话不存在时返回 HTTP 404。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。",
         "operationId": "get_agent_conversation_agent_conversations__conversation_id__get",
         "parameters": [
           {
@@ -6056,7 +6160,7 @@
           "智能体工作台"
         ],
         "summary": "更新智能体会话",
-        "description": "可更新标题、可见问答和引用文件。提交 title 会标记为手动编辑，此后第 1/3/5 轮自动标题任务不会覆盖该值。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。 登录请求及使用 Cookie 的写请求必须携带 `X-Requested-With: XMLHttpRequest`。",
+        "description": "仅更新手动标题。请求体只接受 title；提交后自动标题任务不会覆盖该值。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。 登录请求及使用 Cookie 的写请求必须携带 `X-Requested-With: XMLHttpRequest`。",
         "operationId": "update_agent_conversation_agent_conversations__conversation_id__patch",
         "parameters": [
           {
@@ -6147,6 +6251,9 @@
               }
             }
           },
+          "409": {
+            "description": "引用文件尚未处理完成，或该对话已有研究轮次正在运行"
+          },
           "422": {
             "description": "Validation Error",
             "content": {
@@ -6158,7 +6265,7 @@
             }
           }
         },
-        "description": "为当前消息加载一个或多个已处理文件，使用配置中的 Agent 模型自主迭代调用检索工具，并通过 SSE 推送 token、工具调用、工具结果、PDF 页图和浏览器内存上下文状态。`file_ids` 只作用于当前消息；`history` 由浏览器保存的多轮模型消息组成，刷新页面后丢失。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。 登录请求及使用 Cookie 的写请求必须携带 `X-Requested-With: XMLHttpRequest`。",
+        "description": "为当前消息加载一个或多个已处理文件，使用配置中的 Agent 模型自主迭代调用检索工具，并通过 SSE 推送 token、工具调用、工具结果、PDF 页图和上下文状态。省略 conversation_id 会先创建并持久化新会话，流首事件返回会话 ID 和规则标题；标题在第 1/3/5 个用户问题后由 Agent 模型只根据用户问题总结。请求体只接收当前问题、文件 ID 和 conversation_id；完整事件与模型续聊状态由服务端持久化并恢复。引用文件尚未处理完成，或同一会话已有研究轮次运行时，返回 HTTP 409。事件在发送到 SSE 前先保存；客户端中止连接时保存安全续聊快照及 cancelled 终态。持久化失败时本轮停止并返回 persistence_error。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。 登录请求及使用 Cookie 的写请求必须携带 `X-Requested-With: XMLHttpRequest`。",
         "security": [
           {
             "AdminSession": []
@@ -6176,7 +6283,7 @@
               "type": "string",
               "default": "XMLHttpRequest"
             },
-            "description": "为当前消息加载一个或多个已处理文件，使用配置中的 Agent 模型自主迭代调用检索工具，并通过 SSE 推送 token、工具调用、工具结果、PDF 页图和上下文状态。省略 conversation_id 会先创建并持久化新会话，流首事件返回会话 ID 和规则标题；标题在第 1/3/5 个用户问题后由 Agent 模型只根据用户问题总结。对话问答与引用文件保存在 agent_conversation；完整工具调用 history 仍由浏览器内存维护，刷新后以可见问答继续。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。 登录请求及使用 Cookie 的写请求必须携带 `X-Requested-With: XMLHttpRequest`。"
+            "description": "管理员登录/会话写请求必填；程序以 API Key 或 IP 白名单调用时可省略。"
           }
         ]
       }
@@ -6184,63 +6291,6 @@
   },
   "components": {
     "schemas": {
-      "AgentRunRequest": {
-        "properties": {
-          "file_ids": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array",
-            "maxItems": 20,
-            "title": "File Ids"
-          },
-          "file_id": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 64
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "File Id"
-          },
-          "question": {
-            "type": "string",
-            "maxLength": 12000,
-            "minLength": 1,
-            "title": "Question"
-          },
-          "history": {
-            "items": {
-              "additionalProperties": true,
-              "type": "object"
-            },
-            "type": "array",
-            "maxItems": 240,
-            "title": "History"
-          },
-          "conversation_id": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 36,
-                "minLength": 1
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Conversation Id"
-          }
-        },
-        "type": "object",
-        "required": [
-          "question"
-        ],
-        "title": "AgentRunRequest"
-      },
       "AllowCreate": {
         "properties": {
           "base_version": {
@@ -6344,8 +6394,8 @@
           },
           "is_formatted": {
             "type": "integer",
-            "maximum": 1.0,
-            "minimum": 0.0,
+            "maximum": 1,
+            "minimum": 0,
             "title": "Is Formatted",
             "default": 0,
             "description": "[custom] 格式化输出开关（0/1，默认 0）。0=模型返回纯文本 `value`；1=按 `output_schema` 返回结构化 JSON 字符串。仅 `custom` 生效。"
@@ -7344,7 +7394,7 @@
             "anyOf": [
               {
                 "type": "integer",
-                "minimum": 1.0
+                "minimum": 1
               },
               {
                 "type": "null"
@@ -7354,8 +7404,8 @@
           },
           "enable_embedding": {
             "type": "integer",
-            "maximum": 1.0,
-            "minimum": 0.0,
+            "maximum": 1,
+            "minimum": 0,
             "title": "Enable Embedding",
             "default": 1
           },
@@ -7456,8 +7506,8 @@
           },
           "empty_retry_count": {
             "type": "integer",
-            "maximum": 10.0,
-            "minimum": 1.0,
+            "maximum": 10,
+            "minimum": 1,
             "title": "Empty Retry Count",
             "default": 2
           },
@@ -7914,8 +7964,8 @@
           },
           "empty_retry_count": {
             "type": "integer",
-            "maximum": 10.0,
-            "minimum": 1.0,
+            "maximum": 10,
+            "minimum": 1,
             "title": "Empty Retry Count",
             "default": 2
           },
@@ -8267,13 +8317,13 @@
           },
           "context_before": {
             "type": "integer",
-            "minimum": 0.0,
+            "minimum": 0,
             "title": "Context Before",
             "default": 200
           },
           "context_after": {
             "type": "integer",
-            "minimum": 0.0,
+            "minimum": 0,
             "title": "Context After",
             "default": 200
           },
@@ -8737,8 +8787,8 @@
           },
           "required": {
             "type": "integer",
-            "maximum": 1.0,
-            "minimum": 0.0,
+            "maximum": 1,
+            "minimum": 0,
             "title": "Required",
             "default": 0
           },
@@ -9368,7 +9418,7 @@
             "description": "所有文件字节数之和"
           },
           "success_rate": {
-            "default": 0.0,
+            "default": 0,
             "title": "Success Rate",
             "type": "number",
             "description": "成功率百分比（completed/total×100，保留 2 位）"
@@ -9417,25 +9467,25 @@
             "description": "参与统计的文件数"
           },
           "avg_seconds": {
-            "default": 0.0,
+            "default": 0,
             "title": "Avg Seconds",
             "type": "number",
             "description": "平均耗时（秒）"
           },
           "min_seconds": {
-            "default": 0.0,
+            "default": 0,
             "title": "Min Seconds",
             "type": "number",
             "description": "最短耗时（秒）"
           },
           "max_seconds": {
-            "default": 0.0,
+            "default": 0,
             "title": "Max Seconds",
             "type": "number",
             "description": "最长耗时（秒）"
           },
           "total_seconds": {
-            "default": 0.0,
+            "default": 0,
             "title": "Total Seconds",
             "type": "number",
             "description": "累计耗时（秒）"
@@ -11034,89 +11084,60 @@
         "type": "object",
         "description": "向量检索命中项。"
       },
-      "AgentConversationMessage": {
-        "properties": {
-          "role": {
-            "type": "string",
-            "enum": [
-              "user",
-              "assistant"
-            ],
-            "title": "Role"
-          },
-          "text": {
-            "type": "string",
-            "maxLength": 200000,
-            "title": "Text"
-          },
-          "outcome": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 100
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Outcome"
-          }
-        },
-        "type": "object",
-        "required": [
-          "role",
-          "text"
-        ],
-        "title": "AgentConversationMessage"
-      },
       "AgentConversationUpdateRequest": {
         "properties": {
           "title": {
+            "type": "string",
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Title"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "title"
+        ],
+        "title": "AgentConversationUpdateRequest"
+      },
+      "AgentRunRequest": {
+        "properties": {
+          "file_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "maxItems": 20,
+            "minItems": 1,
+            "title": "File Ids"
+          },
+          "question": {
+            "type": "string",
+            "maxLength": 12000,
+            "minLength": 1,
+            "title": "Question"
+          },
+          "conversation_id": {
             "anyOf": [
               {
                 "type": "string",
-                "maxLength": 200,
+                "maxLength": 36,
                 "minLength": 1
               },
               {
                 "type": "null"
               }
             ],
-            "title": "Title"
-          },
-          "messages": {
-            "anyOf": [
-              {
-                "items": {
-                  "$ref": "#/components/schemas/AgentConversationMessage"
-                },
-                "type": "array",
-                "maxItems": 500
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Messages"
-          },
-          "file_ids": {
-            "anyOf": [
-              {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array",
-                "maxItems": 20
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "File Ids"
+            "title": "Conversation Id"
           }
         },
+        "additionalProperties": false,
         "type": "object",
-        "title": "AgentConversationUpdateRequest"
+        "required": [
+          "file_ids",
+          "question"
+        ],
+        "title": "AgentRunRequest"
       }
     },
     "securitySchemes": {
