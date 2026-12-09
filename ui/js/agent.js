@@ -9,6 +9,9 @@
         ["web_search", "联网搜索", "globe-2"], ["pdf_reader", "PDF 视觉阅读", "scan-eye"],
         ["calculator", "计算器", "calculator"],
     ];
+    const SYSTEM_TOOLS = [
+        ["activate_skill", "激活技能", "sparkles"],
+    ];
     const ids = ["tool-catalog", "skill-catalog", "skill-total", "reference-summary", "reference-count", "source-caption", "workspace-note", "context-usage", "context-meter", "context-fill", "conversation", "conversation-status", "conversation-title", "edit-title", "title-input", "save-title", "cancel-title", "conversation-list", "conversation-total", "load-more-conversations", "chat-scroll", "chat-inner", "welcome", "composer", "composer-files", "composer-guidance", "question", "attach-files", "send-button", "stop-button", "new-chat", "file-picker", "close-picker", "cancel-picker", "add-picker", "file-search", "file-list", "picker-count", "picker-total", "rail-add-files", "welcome-add-files", "toggle-rail", "close-rail", "rail-backdrop", "reference-panel", "jump-latest", "export-chat", "new-chat-dialog", "cancel-new-chat", "confirm-new-chat", "toast"];
     const els = Object.fromEntries(ids.map(id => [id, document.getElementById(id)]));
     const state = {
@@ -33,7 +36,7 @@
             .filter(([key]) => key !== "data_url")
             .map(([key, item]) => [key, sanitizeEventValue(item)]));
     }
-    const toolInfo = name => TOOLS.find(item => item[0] === name);
+    const toolInfo = name => TOOLS.find(item => item[0] === name) || SYSTEM_TOOLS.find(item => item[0] === name);
     const toolIcon = name => toolInfo(name)?.[2] || "wrench";
     const toolLabel = name => toolInfo(name)?.[1] || name || "准备调用工具";
     const reducedMotion = () => window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
@@ -307,8 +310,11 @@
             activation.append(description);
         }
         if (Array.isArray(skill.allowed_tools) && skill.allowed_tools.length) {
+            const rawNames = skill.allowed_tools.filter(name => typeof name === "string").map(redactImageData);
             const tools = document.createElement("div"); tools.className = "skill-activation-tools";
-            tools.textContent = skill.allowed_tools.filter(name => typeof name === "string").map(redactImageData).join(" · "); activation.append(tools);
+            tools.textContent = `已启用工具：${rawNames.map(toolLabel).join(" · ")}`;
+            tools.title = rawNames.join(" · ");
+            activation.append(tools);
         }
         run.view.evidence.append(activation); scrollToBottom(false, run);
     }
@@ -343,7 +349,8 @@
         const failed = !!(parsed && typeof parsed === "object" && parsed.error);
         card.details.dataset.running = "false"; card.status.textContent = failed ? "未完成" : "已完成"; card.status.classList.toggle("fail", failed);
         const result = document.createElement("details"); result.className = "tool-subdetail";
-        const summary = document.createElement("summary"); summary.textContent = "检索结果";
+        const summary = document.createElement("summary");
+        summary.textContent = event.name === "activate_skill" || event.name === "calculator" ? "执行结果" : "检索结果";
         const pre = document.createElement("pre"); pre.textContent = typeof parsed === "string" ? parsed : JSON.stringify(parsed, null, 2);
         result.append(summary, pre); card.body.append(result);
         if (Array.isArray(event.images) && event.images.length) {
@@ -655,19 +662,23 @@
                 if (visible) setStatus("记录保存失败", "error");
                 setRunPhase(run, "研究记录未能保存"); showError(run, event.message); finishAnswer(run);
                 break;
-            case "done":
-                appendTokenUsage(run, event.token_usage); run.terminal = true; run.completed = true;
+            case "done": {
+                const durationMs = resolveDurationMs(run, event);
+                appendTokenUsage(run, event.token_usage, durationMs); run.terminal = true; run.completed = true;
                 clearPendingCompaction(run);
                 if (visible) setStatus("研究完成", "done");
                 setRunPhase(run, "研究完成 · 证据可展开查看"); run.view.answer.dataset.complete = "true"; finishAnswer(run);
                 recordReplayTranscript(run, "");
                 break;
-            case "error":
-                appendTokenUsage(run, event.token_usage); run.terminal = true; clearPendingCompaction(run);
+            }
+            case "error": {
+                const durationMs = resolveDurationMs(run, event);
+                appendTokenUsage(run, event.token_usage, durationMs); run.terminal = true; clearPendingCompaction(run);
                 if (visible) setStatus("研究中断", "error");
                 setRunPhase(run, "研究暂时中断"); showError(run, event.message); finishAnswer(run);
                 recordReplayTranscript(run, "研究中断");
                 break;
+            }
             case "cancelled":
                 run.terminal = true; run.stopped = true; clearPendingCompaction(run);
                 if (visible) setStatus("已停止");
@@ -698,11 +709,13 @@
             };
             runs.set(turnId, run);
         }
+        const eventTime = event.created_at ? Date.parse(event.created_at) : NaN;
+        if (Number.isFinite(eventTime) && run.firstEventAt == null) run.firstEventAt = eventTime;
         const payload = sanitizeEventValue(event.payload || {});
         if (event.type !== "message" && event.type !== "file_references" && !run.view) run.view = createAssistantMessage();
         state.currentRun = run;
         state.renderedRun = run;
-        handleEvent(run, { ...payload, type: event.type });
+        handleEvent(run, { ...payload, type: event.type, ...(Number.isFinite(eventTime) ? { _createdAt: eventTime } : {}) });
     }
     async function consumeStream(run, response) {
         if (!response.body) throw new Error("未收到响应内容，请重新尝试");
@@ -751,7 +764,7 @@
         const controller = state.controller;
         run.controller = controller;
         els.question.value = ""; resizeQuestion(); renderReferences(); setStatus("正在研究", "running");
-        const timer = setInterval(() => { view.elapsed.textContent = `${Math.floor((Date.now() - run.startedAt) / 1000)} 秒`; }, 1000);
+        const timer = setInterval(() => { view.elapsed.textContent = formatDuration(Math.floor((Date.now() - run.startedAt) / 1000) * 1000); }, 1000);
         try {
             const response = await fetch("/agent/stream", {
                 method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json", "X-Requested-With": "XMLHttpRequest" },
@@ -803,7 +816,7 @@
                 clearPendingCompaction(run);
                 run.terminal = true;
                 finishAnswer(run);
-                view.elapsed.textContent = `${Math.max(1, Math.round((Date.now() - run.startedAt) / 1000))} 秒`;
+                view.elapsed.textContent = formatDuration(run.durationMs ?? Math.max(0, Date.now() - run.startedAt));
                 if (!run.transcriptRecorded) {
                     run.transcript ||= [];
                     run.transcript.push({ role: "assistant", text: run.answerText || "", outcome: run.failed ? "研究中断" : run.stopped ? "研究已停止" : "" });
@@ -819,7 +832,7 @@
                 return;
             }
             clearPendingCompaction(run); finishAnswer(run);
-            view.elapsed.textContent = `${Math.max(1, Math.round((Date.now() - run.startedAt) / 1000))} 秒`;
+            view.elapsed.textContent = formatDuration(run.durationMs ?? Math.max(0, Date.now() - run.startedAt));
             if (!run.transcriptRecorded) {
                 const assistantMessage = { role: "assistant", text: run.answerText || "", outcome: run.failed ? "研究中断" : run.stopped ? "研究已停止" : "" };
                 state.transcript.push(assistantMessage);
@@ -1074,21 +1087,85 @@
         els["context-meter"].setAttribute("aria-valuetext", `本地 tokenizer 计算 ${used.toLocaleString()} / ${max.toLocaleString()} tokens`);
         els["context-fill"].style.transform = `scaleX(${percent / 100})`;
     }
-    function tokenUsageSummary(usage) {
+    function formatDuration(durationMs) {
+        const ms = Number(durationMs);
+        if (!Number.isFinite(ms) || ms < 0) return "";
+        const totalSeconds = ms / 1000;
+        if (totalSeconds < 10) {
+            const fixed = Number(totalSeconds.toFixed(1));
+            return `${fixed} s`;
+        }
+        const rounded = Math.round(totalSeconds);
+        if (rounded < 60) return `${rounded} s`;
+        if (rounded < 3600) {
+            const minutes = Math.floor(rounded / 60);
+            const seconds = rounded % 60;
+            return seconds ? `${minutes} min ${seconds} s` : `${minutes} min`;
+        }
+        const hours = Math.floor(rounded / 3600);
+        const minutes = Math.floor((rounded % 3600) / 60);
+        const seconds = rounded % 60;
+        return [hours ? `${hours} h` : "", minutes ? `${minutes} min` : "", seconds ? `${seconds} s` : ""].filter(Boolean).join(" ");
+    }
+    function resolveDurationMs(run, event) {
+        const explicit = Number(event?.duration_ms);
+        if (Number.isFinite(explicit) && explicit >= 0) return explicit;
+        if (run?.replaying) {
+            if (Number.isFinite(event?._createdAt) && Number.isFinite(run.firstEventAt)) {
+                return Math.max(0, event._createdAt - run.firstEventAt);
+            }
+            return null;
+        }
+        if (Number.isFinite(run?.startedAt)) return Math.max(0, Date.now() - run.startedAt);
+        return null;
+    }
+    function formatUsageDetails(bucket, calls) {
+        const details = [];
+        const hasBreakdown = bucket && (bucket.prompt_tokens != null || bucket.completion_tokens != null);
+        if (hasBreakdown) {
+            details.push(`输入 ${Number(bucket.prompt_tokens || 0).toLocaleString()}`);
+            details.push(`输出 ${Number(bucket.completion_tokens || 0).toLocaleString()}`);
+        }
+        details.push(`${calls} 次调用`);
+        return details.join(" · ");
+    }
+    function tokenUsageSummary(usage, durationMs = null) {
         if (!usage) return "模型用量未采集";
         const actualCalls = Number(usage.actual_calls) || 0;
         const estimatedCalls = Number(usage.estimated_calls) || 0;
         if (!actualCalls && !estimatedCalls) return "本轮没有模型请求";
         const actualKnown = Number(usage.actual_total_known_calls) || 0;
         const estimatedKnown = Number(usage.estimated_total_known_calls) || 0;
-        const actual = actualCalls ? (actualKnown ? `${Number(usage.actual?.total_tokens || 0).toLocaleString()} 实际 tokens` : `服务端 usage ${actualCalls} 次（未返回总量）`) : "0 实际 tokens";
-        const estimated = estimatedCalls ? (estimatedKnown ? `${Number(usage.estimated?.total_tokens || 0).toLocaleString()} 估算 tokens` : `本地估算 ${estimatedCalls} 次（总量不可用）`) : "0 估算 tokens";
-        return `${actual} · ${estimated}`;
+        const parts = [];
+        if (actualCalls) {
+            if (actualKnown) {
+                const label = estimatedCalls ? "实际 tokens" : "tokens";
+                parts.push(`共 ${Number(usage.actual?.total_tokens || 0).toLocaleString()} ${label}（${formatUsageDetails(usage.actual, actualCalls)}）`);
+            } else {
+                parts.push(`服务端 usage ${actualCalls} 次（未返回总量）`);
+            }
+        }
+        if (estimatedCalls) {
+            if (estimatedKnown) {
+                const prefix = actualCalls ? "含" : "约";
+                parts.push(`${prefix} ${Number(usage.estimated?.total_tokens || 0).toLocaleString()} 估算 tokens（${formatUsageDetails(usage.estimated, estimatedCalls)}）`);
+            } else {
+                parts.push(`本地估算 ${estimatedCalls} 次（总量不可用）`);
+            }
+        }
+        const duration = formatDuration(durationMs);
+        if (duration) parts.push(`耗时 ${duration}`);
+        return parts.join(" · ");
     }
-    function appendTokenUsage(run, usage) {
+    function appendTokenUsage(run, usage, durationMs = null) {
+        if (durationMs != null) {
+            run.durationMs = durationMs;
+            const formatted = formatDuration(durationMs);
+            if (formatted && run.view?.elapsed) run.view.elapsed.textContent = formatted;
+        }
         if (!usage || run.view.bubble.querySelector(".agent-token-usage")) return;
         const summary = document.createElement("div"); summary.className = "agent-token-usage";
-        summary.textContent = tokenUsageSummary(usage); run.view.bubble.append(summary);
+        summary.textContent = tokenUsageSummary(usage, durationMs); run.view.bubble.append(summary);
     }
     function cancelTitleWatch(conversationId) {
         const watcher = state.titleWatchers.get(conversationId);

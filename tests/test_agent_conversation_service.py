@@ -700,6 +700,7 @@ async def test_agent_stream_restores_server_state_and_persists_public_events_bef
         terminal_type = "error"
     terminal = next(event for event in public_events if event["type"] == terminal_type)
     assert terminal["token_usage"]
+    assert isinstance(terminal["duration_ms"], int) and terminal["duration_ms"] >= 0
     assert all("image_bytes" not in event["payload"] for event in detail["history"])
 
 

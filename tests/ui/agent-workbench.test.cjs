@@ -14,7 +14,7 @@ function setup() {
   w.matchMedia = () => ({ matches: false, addEventListener() {} });
   w.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
   w.HTMLDialogElement.prototype.close = function () { this.open = false; this.dispatchEvent(new w.Event('close')); };
-  w.eval(script.replace(/\}\)\(\);\s*$/, 'window.agentTest = { state, els, handleEvent, createAssistantMessage, renderReferences, renderAnswer, submit, clearConversation, consumeStream, loadFiles, loadConversations, loadConversation, loadSkillCatalog, saveConversationTitle, watchConversationTitle, renderConversationList, addSelectedFiles, syncComposer, removeFile }; })();'));
+  w.eval(script.replace(/\}\)\(\);\s*$/, 'window.agentTest = { state, els, handleEvent, createAssistantMessage, renderReferences, renderAnswer, formatDuration, tokenUsageSummary, submit, clearConversation, consumeStream, loadFiles, loadConversations, loadConversation, loadSkillCatalog, saveConversationTitle, watchConversationTitle, renderConversationList, addSelectedFiles, syncComposer, removeFile }; })();'));
   return { dom, w, ...w.agentTest };
 }
 const file = (id, name = `研究文档${id}.pdf`) => ({ file_id: id, file_name: name, create_time: '2026-11-17T10:00:00' });
@@ -76,7 +76,7 @@ test('SSE 分块解析保留中文、工具结果、历史和最终 Markdown', a
     assert.equal(x.els['chat-inner'].querySelector('.tool-name').textContent, '表格精读');
     assert.equal(x.els['chat-inner'].querySelector('.tool-id').textContent, 'read_table');
     assert.equal(x.els['chat-inner'].querySelectorAll('.answer-text table td').length, 2);
-    assert.match(x.els['chat-inner'].querySelector('.agent-token-usage').textContent, /100 实际 tokens · 90 估算 tokens/);
+    assert.match(x.els['chat-inner'].querySelector('.agent-token-usage').textContent, /共 100 实际 tokens（1 次调用） · 含 90 估算 tokens（1 次调用） · 耗时 /);
     assert.equal(x.els['context-usage'].textContent, '当前请求 · 约 50%');
     assert.equal(Object.hasOwn(JSON.parse(requests[0].body), 'history'), false);
     assert.equal(x.state.controller, null);
@@ -190,10 +190,10 @@ test('时间线按 event_id 回放 Skill、工具、文件快照、思考和附�
             estimated_tokens: 200, estimated_request_tokens: 250, max_tokens: 1000,
           } },
           { event_id: 7, turn_id: 'turn-1', type: 'token', payload: { text: '付款期限为 30 日。' } },
-          { event_id: 8, turn_id: 'turn-1', type: 'done', payload: { token_usage: {
-            actual: { total_tokens: 44 }, estimated: { total_tokens: 40 },
-            actual_calls: 1, estimated_calls: 1,
-            actual_total_known_calls: 1, estimated_total_known_calls: 1,
+          { event_id: 8, turn_id: 'turn-1', type: 'done', created_at: '2026-12-01T10:01:24', payload: { duration_ms: 84000, token_usage: {
+            actual: { prompt_tokens: 40, completion_tokens: 4, total_tokens: 44 }, estimated: { total_tokens: 0 },
+            actual_calls: 2, estimated_calls: 0,
+            actual_total_known_calls: 2, estimated_total_known_calls: 0,
           } } },
           { event_id: 9, turn_id: 'turn-1', type: 'model_state', payload: {
             messages: [{ role: 'assistant', content: 'must stay server-side' }], enabled_skills: [],
@@ -215,7 +215,7 @@ test('时间线按 event_id 回放 Skill、工具、文件快照、思考和附�
     assert.equal(chat.querySelector('.page-figure img').getAttribute('src'), attachmentUrl);
     assert.doesNotMatch(chat.textContent, /must stay server-side/);
     assert.match(chat.querySelector('.answer-text').textContent, /付款期限为 30 日/);
-    assert.match(chat.querySelector('.agent-token-usage').textContent, /44 实际 tokens/);
+    assert.equal(chat.querySelector('.agent-token-usage').textContent, '共 44 tokens（输入 40 · 输出 4 · 2 次调用） · 耗时 1 min 24 s');
     assert.equal(x.els['context-usage'].textContent, '最近请求 · 约 25%');
     assert.equal(x.els['conversation-status'].textContent, '研究完成');
   } finally { x.dom.window.close(); }
@@ -764,6 +764,9 @@ test('研究过程默认折叠且出错时自动展开，工具调用前旁白�
     const thinking = x.els['chat-inner'].querySelector('.thinking-body');
     const answer = x.els['chat-inner'].querySelector('.answer-text');
     assert.equal(evidence.open, false);
+    assert.equal(evidence.querySelector('.tool-name').textContent, '激活技能');
+    assert.equal(evidence.querySelector('.tool-id').textContent, 'activate_skill');
+    assert.equal(evidence.querySelector('.skill-activation-tools').textContent, '已启用工具：章节目录');
     assert.match(thinking.textContent, /我会先激活文档研究技能/);
     assert.doesNotMatch(answer.textContent, /我会先激活文档研究技能/);
     assert.deepEqual([...answer.querySelectorAll('h3')].map(node => node.textContent), ['一、文档范围说明', '二、结论']);
@@ -791,5 +794,37 @@ test('Markdown 水平分隔线渲染为 hr，不影响表格分隔线与代码�
     assert.equal(holder.querySelectorAll('hr').length, 3);
     assert.equal(holder.querySelector('pre code').textContent, '---');
     assert.equal(holder.querySelectorAll('table tbody td').length, 2);
+  } finally { x.dom.window.close(); }
+});
+
+test('Token 用量与耗时格式化支持输入输出明细及 s / min / h 单位', () => {
+  const x = setup();
+  try {
+    assert.equal(x.formatDuration(650), '0.7 s');
+    assert.equal(x.formatDuration(4200), '4.2 s');
+    assert.equal(x.formatDuration(18400), '18 s');
+    assert.equal(x.formatDuration(60000), '1 min');
+    assert.equal(x.formatDuration(84000), '1 min 24 s');
+    assert.equal(x.formatDuration(3600000), '1 h');
+    assert.equal(x.formatDuration(3912000), '1 h 5 min 12 s');
+
+    assert.equal(
+      x.tokenUsageSummary({
+        actual: { prompt_tokens: 295120, completion_tokens: 11904, total_tokens: 307024 },
+        estimated: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+        actual_calls: 9, estimated_calls: 0,
+        actual_total_known_calls: 9, estimated_total_known_calls: 0,
+      }, 84000),
+      '共 307,024 tokens（输入 295,120 · 输出 11,904 · 9 次调用） · 耗时 1 min 24 s',
+    );
+    assert.equal(
+      x.tokenUsageSummary({
+        actual: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+        estimated: { prompt_tokens: 1000, completion_tokens: 200, total_tokens: 1200 },
+        actual_calls: 0, estimated_calls: 2,
+        actual_total_known_calls: 0, estimated_total_known_calls: 2,
+      }, 4500),
+      '约 1,200 估算 tokens（输入 1,000 · 输出 200 · 2 次调用） · 耗时 4.5 s',
+    );
   } finally { x.dom.window.close(); }
 });

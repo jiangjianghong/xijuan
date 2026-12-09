@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -439,6 +440,7 @@ async def run_agent_stream(payload: AgentRunRequest):
     async def _event_stream():
         nonlocal safe_model_state, state_persisted
         nonlocal user_message_persisted, turn_terminal_persisted, stream_aborted
+        started_at = time.monotonic()
         title_task = None
         title_value = None
         conversation_id = conversation["conversation_id"]
@@ -562,6 +564,7 @@ async def run_agent_stream(payload: AgentRunRequest):
             if terminal_event is None:
                 terminal_event = {"type": "error", "message": "Agent 流结束时未返回终态事件。"}
             terminal_event["token_usage"] = usage_snapshot
+            terminal_event["duration_ms"] = max(0, round((time.monotonic() - started_at) * 1000))
 
             if title_task is not None:
                 try:

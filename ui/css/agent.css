@@ -228,7 +228,7 @@ pre { margin: 8px 0 0; max-height: 260px; overflow: auto; padding: 12px; border-
 .skill-activation { margin: 0 0 10px; padding: 10px 12px; border-left: 2px solid var(--accent); background: var(--accent-soft); }
 .skill-activation-name { display: block; font-size: 12px; font-weight: 600; overflow-wrap: anywhere; }
 .skill-activation-description { margin: 3px 0 0; color: var(--muted); font-size: 11px; }
-.skill-activation-tools { margin-top: 5px; color: var(--muted); font: 10px/1.5 Consolas, monospace; overflow-wrap: anywhere; }
+.skill-activation-tools { margin-top: 5px; color: var(--muted); font-size: 11px; line-height: 1.6; overflow-wrap: anywhere; }
 .error-note { padding: 12px 15px; background: var(--danger-soft); border-radius: 8px; color: var(--danger); font-size: 12px; }
 .error-note .quiet-button { color: var(--danger); margin-left: 6px; }
 .composer-wrap { padding: 8px 40px 20px; background: var(--paper); }
