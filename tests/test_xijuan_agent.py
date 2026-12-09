@@ -352,7 +352,7 @@ def test_initial_tool_schema_exposes_only_activation_and_shared_tools():
     shared_names = tools.SHARED_TOOL_NAMES
     registered_names = set(tools.TOOL_DEFINITIONS_BY_NAME)
 
-    assert shared_names == {"web_search", "pdf_reader"}
+    assert shared_names == {"web_search", "pdf_reader", "calculator"}
     assert registered_names == {item["function"]["name"] for item in TOOL_DEFINITIONS}
     assert set(names) == {"activate_skill", *shared_names}
     assert not (set(names) & (registered_names - shared_names))
@@ -426,10 +426,10 @@ async def test_skill_activation_accumulates_allowlists_and_snapshots(monkeypatch
         ["file-1"], "付款条件是什么？", [], []
     )]
 
-    assert set(requests[0][0]) == {"activate_skill", "web_search", "pdf_reader"}
-    assert set(requests[1][0]) == {"activate_skill", "web_search", "pdf_reader", "search_context"}
+    assert set(requests[0][0]) == {"activate_skill", "web_search", "pdf_reader", "calculator"}
+    assert set(requests[1][0]) == {"activate_skill", "web_search", "pdf_reader", "calculator", "search_context"}
     assert set(requests[2][0]) == {
-        "activate_skill", "web_search", "pdf_reader", "search_context", "list_tables",
+        "activate_skill", "web_search", "pdf_reader", "calculator", "search_context", "list_tables",
     }
     assert execute_calls == ["search_context"]
     snapshots = [event["skill"] for event in events if event["type"] == "skill_activated"]
@@ -791,3 +791,111 @@ async def test_stream_turn_emits_text_and_reconstructs_tool_calls(monkeypatch):
     assert call["function"]["name"] == "search_context"
     assert json.loads(call["function"]["arguments"]) == {"file_ids": ["file-1"], "keywords": ["付款"]}
     assert complete["usage"]["total_tokens"] == 12
+
+
+@pytest.mark.asyncio
+async def test_calculator_tool_evaluates_decimal_and_math_functions():
+    context = AgentToolContext()
+
+    exact = json.loads((await execute_tool("calculator", {"expression": "0.1 + 0.2"}, context)).content)
+    assert exact["result"] == "0.3"
+    assert exact["numeric"] == 0.3
+
+    fullwidth = json.loads(
+        (await execute_tool("calculator", {"expression": "（1250000 − 980000） ÷ 980000 × 100", "precision": 2}, context)).content
+    )
+    assert fullwidth["result"] == "27.55"
+    assert fullwidth["precision"] == 2
+    assert fullwidth["exact_result"].startswith("27.551020408")
+
+    aggregated = json.loads(
+        (await execute_tool("calculator", {"expression": "sum(10.1, 20.2, 30.3) + avg([10, 20, 30])"}, context)).content
+    )
+    assert aggregated["result"] == "80.6"
+
+    funcs = json.loads(
+        (await execute_tool("calculator", {"expression": "round(sqrt(2) ** 2 + abs(-3.5) + floor(2.9) + ceil(2.1) + min(4, 1) + max(2, 5), 2)"}, context)).content
+    )
+    assert funcs["result"] == "16.5"
+
+    sci = json.loads(
+        (await execute_tool("calculator", {"expression": "log10(1000) + ln(e) + sin(0) + cos(0)", "precision": 4}, context)).content
+    )
+    assert sci["result"] == "5.0000"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"expression": ""},
+        {"expression": "1 / 0"},
+        {"expression": "10 // 0"},
+        {"expression": "10 % 0"},
+        {"expression": "1,234 + 5"},
+        {"expression": "2 ^ 3"},
+        {"expression": "2 ** 1001"},
+        {"expression": "(-4) ** 0.5"},
+        {"expression": "sqrt(-1)"},
+        {"expression": "__import__('os').system('echo 1')"},
+        {"expression": "(1).__class__"},
+        {"expression": "round(1.23, ndigits=1)"},
+        {"expression": "1 + 2", "precision": -1},
+        {"expression": "1 + 2", "precision": 13},
+        {"expression": "1 + 2", "precision": True},
+    ],
+)
+async def test_calculator_tool_rejects_unsafe_and_invalid_expressions(args):
+    context = AgentToolContext()
+    with pytest.raises(ValueError):
+        await execute_tool("calculator", args, context)
+
+
+@pytest.mark.asyncio
+async def test_stream_agent_allows_calculator_without_activating_any_skill(monkeypatch):
+    config = AgentConfig(max_rounds=3)
+    _patch_stream_dependencies(monkeypatch, config)
+
+    turn = 0
+
+    async def fake_turn(_messages, _turn_config, *, round_number, tool_schemas):
+        nonlocal turn
+        turn += 1
+        names = {schema["function"]["name"] for schema in tool_schemas}
+        assert "calculator" in names
+        assert "search_context" not in names
+        if turn == 1:
+            yield {
+                "type": "turn_complete",
+                "round": round_number,
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{
+                        "id": "call_calc",
+                        "type": "function",
+                        "function": {
+                            "name": "calculator",
+                            "arguments": '{"expression": "(120.45 + 79.55) * 0.13", "precision": 2}',
+                        },
+                    }],
+                },
+            }
+        else:
+            yield {
+                "type": "turn_complete",
+                "round": round_number,
+                "message": {"role": "assistant", "content": "税额为 26.00。"},
+            }
+
+    monkeypatch.setattr(agent, "_stream_turn", fake_turn)
+    events = [
+        json.loads(item.split("\n", 1)[0][6:])
+        async for item in agent.stream_agent(["file-1"], "计算税额", [], [])
+    ]
+
+    tool_result = next(event for event in events if event["type"] == "tool_result")
+    assert tool_result["name"] == "calculator"
+    payload = json.loads(tool_result["content"])
+    assert payload["result"] == "26.00"
+    assert events[-1]["type"] == "done"

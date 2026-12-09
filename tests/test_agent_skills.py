@@ -180,5 +180,6 @@ def test_production_skill_matches_required_document_research_contract():
     assert set(tools.TOOL_DEFINITIONS_BY_NAME) == {
         item["function"]["name"] for item in tools.TOOL_DEFINITIONS
     }
-    assert tools.SHARED_TOOL_NAMES == {"web_search", "pdf_reader"}
+    assert tools.SHARED_TOOL_NAMES == {"web_search", "pdf_reader", "calculator"}
+    assert "calculator" not in load_skill("document-research").allowed_tools
     assert set(EXPECTED_TOOLS) <= set(tools.TOOL_DEFINITIONS_BY_NAME)

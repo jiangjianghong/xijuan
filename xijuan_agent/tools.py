@@ -24,6 +24,7 @@ from utils.config import get_config
 from utils.tokenizer import count_tokens
 from utils.vl_client import pdf_path, render_pages_to_b64
 from utils.web_search import bocha_web_search
+from xijuan_agent.calculator import evaluate_expression
 
 
 DEFAULT_RESULT_MAX_CHARS = 20000
@@ -199,12 +200,31 @@ TOOL_DEFINITIONS = [
         {"file_id": {"type": "string", "minLength": 1, "description": "当前消息引用范围内需要查看页图的文件 ID。"}, "start_page": {"type": "integer", "minimum": 1, "description": "起始页码，包含该页。"}, "end_page": {"type": "integer", "minimum": 1, "description": "结束页码，包含该页；须不小于 start_page，且与起始页合计不超过 8 页。"}},
         ["file_id", "start_page", "end_page"],
     ),
+    _tool(
+        "calculator",
+        "执行高精度十进制数学计算，适合金额加总、差额、占比、同比/环比、复利与统计核验。支持 + - * / // % **、括号、常量 pi/e，以及 sum/avg/mean/min/max/abs/round/floor/ceil/sqrt/pow/ln/log/log10/exp/sin/cos/tan。数字不要带千位逗号，乘方使用 **，百分比请写成小数或 /100。",
+        {
+            "expression": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 2000,
+                "description": "要计算的数学表达式，例如 (1250000 - 980000) / 980000 * 100 或 sum(120.5, 340.25)。",
+            },
+            "precision": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 12,
+                "description": "可选结果保留小数位数（四舍五入）；省略时返回精确结果。",
+            },
+        },
+        ["expression"],
+    ),
 ]
 
 TOOL_DEFINITIONS_BY_NAME = {
     item["function"]["name"]: item for item in TOOL_DEFINITIONS
 }
-SHARED_TOOL_NAMES = frozenset({"web_search", "pdf_reader"})
+SHARED_TOOL_NAMES = frozenset({"web_search", "pdf_reader", "calculator"})
 
 
 def _bounded_int(value: Any, name: str, default: int, minimum: int = 1, maximum: int = 20) -> int:
@@ -436,6 +456,9 @@ async def execute_tool(name: str, args: dict[str, Any], context: AgentToolContex
             value, context.tool_result_max_chars, context.tool_result_max_tokens,
             encoding_name=context.encoding_name,
         )
+
+    if name == "calculator":
+        return ToolOutput(result_json(evaluate_expression(args.get("expression"), args.get("precision"))))
 
     available_files = context.iter_files()
     if not available_files:

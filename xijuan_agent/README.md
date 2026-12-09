@@ -31,14 +31,14 @@
 
 标准 Skill 位于 `xijuan_agent/skills/<skill-name>/SKILL.md`，运行时扫描直接子目录。前端目录由 `GET /agent/skills` 动态载入；模型初始只收到 Skill 名称与描述，通过 `activate_skill` 按需读取正文并启用其 `allowed-tools`。新增 Skill 无需改前端目录。
 
-`document-research` 包含文档检索、章节和表格工具；其 `allowed-tools` 精确列出 `search_context`、`search_rule`、`search_chunk_db`、`search_bm25`、`search_vector_db`、`search_page`、`list_sections`、`read_section`、`list_tables`、`read_table`。章节和表格读取不包含 `search_section` 或 `search_table`；`web_search`、`pdf_reader` 是不依赖 Skill 激活的共享工具。
+`document-research` 包含文档检索、章节和表格工具；其 `allowed-tools` 精确列出 `search_context`、`search_rule`、`search_chunk_db`、`search_bm25`、`search_vector_db`、`search_page`、`list_sections`、`read_section`、`list_tables`、`read_table`。章节和表格读取不包含 `search_section` 或 `search_table`；`web_search`、`pdf_reader`、`calculator` 是不依赖 Skill 激活的共享工具。
 
 ## 工具
 
 - 文本检索：`search_context`、`search_rule`、`search_chunk_db`、`search_bm25`、`search_vector_db`、`search_page`。
 - 章节：`list_sections` 列出标题和层级，`read_section` 按章节索引读取完整章节。
 - 表格：`list_tables` 列出表名和索引，`read_table` 按索引读取内容，不运行表名匹配模式。
-- 外部与视觉：`web_search` 调用已配置的博查搜索；`pdf_reader` 按页码范围渲染页图，并将图像放回同一 Agent 模型上下文。
+- 外部、视觉与计算：`web_search` 调用已配置的博查搜索；`pdf_reader` 按页码范围渲染页图，并将图像放回同一 Agent 模型上下文；`calculator` 执行高精度十进制数学与统计计算。
 
 文档在当前对话中持续引用，无需每条消息重新添加；新对话会清空文件范围。每次文档工具调用都会显式携带文件范围：批量检索、章节/表格列表传 `file_ids`（默认传入当前对话已添加的全部文件，结果标注 `file_id/file_name`）；章节、表格和 `pdf_reader` 精读传单个 `file_id`。服务端会拒绝不属于当前对话引用范围的 ID。章节和表格先列索引，再用 `file_id + index` 精确读取。各工具的参数、边界和结果语义定义在 `tools.py` 的 OpenAI function schemas 中。
 

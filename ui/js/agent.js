@@ -7,6 +7,7 @@
         ["list_sections", "章节目录", "list-tree"], ["read_section", "章节精读", "book-open-text"],
         ["list_tables", "表格目录", "table-2"], ["read_table", "表格精读", "table-properties"],
         ["web_search", "联网搜索", "globe-2"], ["pdf_reader", "PDF 视觉阅读", "scan-eye"],
+        ["calculator", "计算器", "calculator"],
     ];
     const ids = ["tool-catalog", "skill-catalog", "skill-total", "reference-summary", "reference-count", "source-caption", "workspace-note", "context-usage", "context-meter", "context-fill", "conversation", "conversation-status", "conversation-title", "edit-title", "title-input", "save-title", "cancel-title", "conversation-list", "conversation-total", "load-more-conversations", "chat-scroll", "chat-inner", "welcome", "composer", "composer-files", "composer-guidance", "question", "attach-files", "send-button", "stop-button", "new-chat", "file-picker", "close-picker", "cancel-picker", "add-picker", "file-search", "file-list", "picker-count", "picker-total", "rail-add-files", "welcome-add-files", "toggle-rail", "close-rail", "rail-backdrop", "reference-panel", "jump-latest", "export-chat", "new-chat-dialog", "cancel-new-chat", "confirm-new-chat", "toast"];
     const els = Object.fromEntries(ids.map(id => [id, document.getElementById(id)]));
@@ -168,6 +169,8 @@
     }
     function renderReferences() { renderReferenceSummary(); renderComposerFiles(); syncComposer(); refreshIcons(); }
     function renderCatalog() {
+        const toolTotal = document.getElementById("tool-total");
+        if (toolTotal) toolTotal.textContent = String(TOOLS.length);
         for (const [name, label, iconName] of TOOLS) {
             const row = document.createElement("div"); row.className = "catalog-row"; row.dataset.tool = name; row.title = name;
             const text = document.createElement("span"); text.textContent = label;
