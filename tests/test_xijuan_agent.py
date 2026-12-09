@@ -670,7 +670,7 @@ async def test_stream_agent_places_pdf_images_after_all_tool_replies(monkeypatch
     )]
 
     roles = [message["role"] for message in captured_messages]
-    assert roles == ["system", "user", "assistant", "tool", "tool", "user"]
+    assert roles == ["system", "system", "user", "assistant", "tool", "tool", "user"]
     assert [message["tool_call_id"] for message in captured_messages if message["role"] == "tool"] == ["call_pdf", "call_search"]
     assert any(event["type"] == "tool_result" and event["images"] for event in events)
     assert events[-1]["type"] == "done"
