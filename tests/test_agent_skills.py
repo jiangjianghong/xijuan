@@ -12,6 +12,11 @@ from xijuan_agent.skills import (
 EXPECTED_DESCRIPTION = (
     "根据证据需求选择检索工具，搜索、比较、核验并读取引用 PDF 的正文、章节和表格证据。"
 )
+EXPECTED_WORKFLOW_ADVISOR_DESCRIPTION = (
+    "基于对当前引用 PDF 的现场检索测试，为同类文档推荐可落地的字段抽取与逻辑分析工作流配置"
+    "（包含来源类型、检索/匹配方式、关键词与正则、上下文字数/停用词/阈值等参数、占位符、提示词及多文档泛化建议）。"
+    "当用户希望设计、推荐、优化或排查文档抽取配置、分析规则或整套同类文件工作流时使用。"
+)
 EXPECTED_TOOLS = (
     "search_context",
     "search_rule",
@@ -174,7 +179,11 @@ def test_production_skill_matches_required_document_research_contract():
         SkillMetadata(
             name="document-research",
             description=EXPECTED_DESCRIPTION,
-        )
+        ),
+        SkillMetadata(
+            name="workflow-config-advisor",
+            description=EXPECTED_WORKFLOW_ADVISOR_DESCRIPTION,
+        ),
     ]
     assert load_skill("document-research").allowed_tools == EXPECTED_TOOLS
     assert set(tools.TOOL_DEFINITIONS_BY_NAME) == {
@@ -183,3 +192,52 @@ def test_production_skill_matches_required_document_research_contract():
     assert tools.SHARED_TOOL_NAMES == {"web_search", "pdf_reader", "calculator"}
     assert "calculator" not in load_skill("document-research").allowed_tools
     assert set(EXPECTED_TOOLS) <= set(tools.TOOL_DEFINITIONS_BY_NAME)
+
+
+def test_production_workflow_config_advisor_skill_contract_and_budget():
+    from utils.config import AgentConfig
+    from xijuan_agent import agent, tools
+
+    loaded = load_skill("workflow-config-advisor")
+    assert loaded.metadata == SkillMetadata(
+        name="workflow-config-advisor",
+        description=EXPECTED_WORKFLOW_ADVISOR_DESCRIPTION,
+    )
+    assert loaded.allowed_tools == EXPECTED_TOOLS
+    assert not (set(loaded.allowed_tools) & tools.SHARED_TOOL_NAMES)
+
+    for required_topic in (
+        "list_sections",
+        "read_section",
+        "section_pattern",
+        "list_tables",
+        "read_table",
+        "table_match_keywords",
+        "context_before",
+        "context_after",
+        "stop_words",
+        "search_bm25",
+        "search_vector_db",
+        "page_content",
+        "hybrid",
+        "混合检索结果",
+        "vl_locate",
+        "is_advanced",
+        "AnalysisRule",
+        "<field_result>",
+        "<param>",
+        "泛化",
+    ):
+        assert required_topic in loaded.body, f"Skill 正文缺少关键主题: {required_topic}"
+
+    config = AgentConfig()
+    schemas = agent._tool_schemas([loaded], discover_skills())
+    fixed_messages = [
+        {"role": "system", "content": agent.SYSTEM_PROMPT},
+        agent._skill_context_message(loaded),
+    ]
+    total_fixed = (
+        agent.estimate_tokens(fixed_messages, "o200k_base")
+        + agent._request_overhead(config, schemas, "o200k_base")
+    )
+    assert config.context_max_tokens - total_fixed >= 9000

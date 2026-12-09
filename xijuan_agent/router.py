@@ -86,6 +86,22 @@ class AgentConversationUpdateRequest(BaseModel):
         return value.strip()
 
 
+class AgentSuggestionsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    turn_id: str | None = Field(default=None, min_length=1, max_length=100)
+
+    @field_validator("turn_id")
+    @classmethod
+    def validate_turn_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("turn_id 不能为空")
+        return cleaned
+
+
 def _parse_sse_event(chunk: str) -> dict[str, Any] | None:
     data = "\n".join(
         line[5:].strip() for line in chunk.splitlines() if line.startswith("data:")
@@ -290,6 +306,21 @@ async def update_agent_conversation(
         conversation_id,
         title=payload.title,
         title_was_provided=True,
+    )
+    if result is None:
+        raise HTTPException(status_code=404, detail="对话不存在")
+    return result
+
+
+@router.post("/conversations/{conversation_id}/suggestions")
+async def generate_agent_conversation_suggestions(
+    conversation_id: str,
+    payload: AgentSuggestionsRequest | None = None,
+):
+    """基于已完成轮次的问答内容生成并持久化推荐追问。"""
+    result = await conversation_service.generate_follow_up_questions(
+        conversation_id,
+        turn_id=payload.turn_id if payload else None,
     )
     if result is None:
         raise HTTPException(status_code=404, detail="对话不存在")
@@ -563,6 +594,7 @@ async def run_agent_stream(payload: AgentRunRequest):
             usage_snapshot = usage.snapshot()
             if terminal_event is None:
                 terminal_event = {"type": "error", "message": "Agent 流结束时未返回终态事件。"}
+            terminal_event["turn_id"] = conversation["turn_id"]
             terminal_event["token_usage"] = usage_snapshot
             terminal_event["duration_ms"] = max(0, round((time.monotonic() - started_at) * 1000))
 

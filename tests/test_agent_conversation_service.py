@@ -1034,3 +1034,226 @@ async def test_agent_stream_persistence_failure_never_sends_successful_done(
     events = [event for event in events if event]
     assert not any(event.get("type") == "done" for event in events)
     assert any(event.get("type") == "persistence_error" for event in events)
+
+
+def test_parse_follow_up_questions_variants_and_filters():
+    from service import agent_conversation_service as store
+
+    raw_json = """<think>先想几个追问方向</think>
+```json
+["核对两份合同的违约金比例差异？", "查看验收条款所在原始页图", "核对两份合同的违约金比例差异？", "与原问题完全一致", "补充第四条应被截断"]
+```"""
+    parsed = store._parse_follow_up_questions(raw_json, last_question="与原问题完全一致")
+    assert parsed == [
+        "核对两份合同的违约金比例差异？",
+        "查看验收条款所在原始页图",
+        "补充第四条应被截断",
+    ]
+
+    obj_raw = '{"questions": ["1. 检查付款节点", "- 核对签章页是否齐全"]}'
+    assert store._parse_follow_up_questions(obj_raw) == [
+        "检查付款节点",
+        "核对签章页是否齐全",
+    ]
+
+    line_raw = "1. 对比近三年营收变化\n2. 核实关联交易披露情况\n3. 抽查附注原页"
+    assert store._parse_follow_up_questions(line_raw) == [
+        "对比近三年营收变化",
+        "核实关联交易披露情况",
+        "抽查附注原页",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_follow_up_suggestions_endpoint_persists_caches_and_handles_edge_cases(
+    conversation_db, monkeypatch,
+):
+    import importlib
+    from fastapi import HTTPException
+    from service import agent_conversation_service as store
+
+    router_module = importlib.import_module("xijuan_agent.router")
+    turn = await store.begin_turn(None, "核对合同的付款期限与违约条款")
+    cid = turn["conversation_id"]
+    tid = turn["turn_id"]
+    await store.append_event(
+        cid, tid, "message",
+        {"role": "user", "text": "核对合同的付款期限与违约条款", "files": [{"file_id": "f1", "file_name": "采购合同.pdf"}]},
+    )
+    await store.append_event(cid, tid, "token", {"round": 1, "text": "先检索合同正文。"})
+    await store.append_event(cid, tid, "tool_call", {"round": 1, "tool_call_id": "c1", "name": "search_bm25", "arguments": {}})
+    await store.append_event(cid, tid, "token", {"round": 2, "text": "付款期限为验收后 30 日，逾期按每日万分之五计违约金。"})
+
+    # 未完成轮次不应调用 LLM，直接返回空推荐
+    llm_calls = []
+
+    async def fake_request_suggestions(question, answer, file_names, active_skills):
+        llm_calls.append({
+            "question": question,
+            "answer": answer,
+            "file_names": file_names,
+            "active_skills": active_skills,
+        })
+        return [
+            "违约金是否存在上限约定？",
+            "验收标准和验收周期分别是什么？",
+            "查看违约条款所在的原始 PDF 页图",
+        ]
+
+    monkeypatch.setattr(store, "_request_follow_up_questions", fake_request_suggestions)
+
+    incomplete = await router_module.generate_agent_conversation_suggestions(cid, router_module.AgentSuggestionsRequest(turn_id=tid))
+    assert incomplete == {"turn_id": tid, "questions": []}
+    assert llm_calls == []
+
+    # 标记 done 后首次请求生成并持久化
+    await store.append_event(cid, tid, "done", {"turn_id": tid, "rounds": 2})
+    first = await router_module.generate_agent_conversation_suggestions(cid, router_module.AgentSuggestionsRequest())
+    assert first["turn_id"] == tid
+    assert len(first["questions"]) == 3
+    assert len(llm_calls) == 1
+    assert llm_calls[0]["question"] == "核对合同的付款期限与违约条款"
+    assert "先检索合同正文" not in llm_calls[0]["answer"]
+    assert "验收后 30 日" in llm_calls[0]["answer"]
+    assert llm_calls[0]["file_names"] == ["采购合同.pdf"]
+
+    # 二次请求直接走历史缓存，不再调用模型
+    second = await router_module.generate_agent_conversation_suggestions(cid, router_module.AgentSuggestionsRequest(turn_id=tid))
+    assert second == first
+    assert len(llm_calls) == 1
+
+    # 会话详情时间线包含持久化后的 suggested_questions 事件
+    detail = await store.get_conversation(cid)
+    suggestion_events = [item for item in detail["history"] if item["type"] == "suggested_questions"]
+    assert len(suggestion_events) == 1
+    assert suggestion_events[0]["turn_id"] == tid
+    assert suggestion_events[0]["payload"]["questions"] == first["questions"]
+
+    # 不存在的会话返回 404
+    with pytest.raises(HTTPException) as exc_info:
+        await router_module.generate_agent_conversation_suggestions("missing-conv", router_module.AgentSuggestionsRequest())
+    assert exc_info.value.status_code == 404
+
+    # 确认 OpenAPI 文档已包含推荐追问接口
+    from app import app
+    schema = app.openapi()
+    assert "post" in schema["paths"]["/agent/conversations/{conversation_id}/suggestions"]
+
+
+@pytest.mark.asyncio
+async def test_agent_stream_done_event_includes_turn_id(conversation_db, monkeypatch):
+    import importlib
+
+    router_module = importlib.import_module("xijuan_agent.router")
+
+    class FileResult:
+        def scalars(self):
+            return self
+
+        def all(self):
+            return [SimpleNamespace(file_id="file-a", file_name="合同.pdf", progress="complete")]
+
+    class FileSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def execute(self, _statement):
+            return FileResult()
+
+    async def fake_stream(*_args):
+        yield 'data: {"type":"token","text":"完成。"}\n\n'
+        yield 'data: {"type":"done","rounds":1}\n\n'
+
+    monkeypatch.setattr(router_module, "get_session_factory", lambda: FileSession)
+    monkeypatch.setattr(router_module, "get_config", lambda: SimpleNamespace(
+        agent=SimpleNamespace(base_url="http://agent.test/v1", model="test-model"),
+    ))
+    monkeypatch.setattr(router_module, "stream_agent", fake_stream)
+    response = await router_module.run_agent_stream(router_module.AgentRunRequest(
+        file_ids=["file-a"], question="测试 turn_id",
+    ))
+    events = [router_module._parse_sse_event(chunk) for chunk in [c async for c in response.body_iterator]]
+    done_events = [e for e in events if e and e.get("type") == "done"]
+    assert len(done_events) == 1
+    assert isinstance(done_events[0].get("turn_id"), str) and done_events[0]["turn_id"]
+
+
+@pytest.mark.asyncio
+async def test_lightweight_title_and_suggestion_requests_disable_thinking_when_supported(monkeypatch):
+    from service import agent_conversation_service as store
+
+    assert store._clean_title("<think>思考一下</think>\n《文档核心观点归纳》") == "文档核心观点归纳"
+
+    captured_payloads = []
+
+    class FakeResponse:
+        def __init__(self, body):
+            self._body = body
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._body
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def post(self, _url, json=None, headers=None):
+            captured_payloads.append(json)
+            if len(captured_payloads) == 1:
+                return FakeResponse({"choices": [{"finish_reason": "stop", "message": {"content": "核心观点归纳"}}]})
+            if len(captured_payloads) == 2:
+                return FakeResponse({"choices": [{"finish_reason": "stop", "message": {"content": '["追问一？","追问二？"]'}}]})
+            return FakeResponse({
+                "choices": [{"finish_reason": "length", "message": {"content": "", "reasoning_content": "截断思考"}}]
+            })
+
+    monkeypatch.setattr(store.httpx, "AsyncClient", FakeClient)
+    monkeypatch.setattr(store, "get_config", lambda: SimpleNamespace(
+        agent=SimpleNamespace(
+            base_url="http://agent.test/v1",
+            model="deepseek-v4.1-flash",
+            api_key="test-key",
+            timeout=180,
+            extra_params={"enable_thinking": True},
+        ),
+        concurrency=SimpleNamespace(global_llm=10),
+    ))
+
+    title = await store._request_title(["请梳理文档核心观点"])
+    assert title == "核心观点归纳"
+    assert captured_payloads[0]["enable_thinking"] is False
+    assert captured_payloads[0]["max_tokens"] >= 512
+
+    suggestions = await store._request_follow_up_questions("问题", "回答内容", ["a.pdf"], [])
+    assert suggestions == ["追问一？", "追问二？"]
+    assert captured_payloads[1]["enable_thinking"] is False
+    assert captured_payloads[1]["max_tokens"] >= 1024
+
+    # 未在 extra_params 配置思考开关时不注入私有字段，空正文返回 None
+    monkeypatch.setattr(store, "get_config", lambda: SimpleNamespace(
+        agent=SimpleNamespace(
+            base_url="http://agent.test/v1",
+            model="gpt-4o-mini",
+            api_key="test-key",
+            timeout=180,
+            extra_params={},
+        ),
+        concurrency=SimpleNamespace(global_llm=10),
+    ))
+    empty_title = await store._request_title(["请梳理文档核心观点"])
+    assert empty_title is None
+    assert "enable_thinking" not in captured_payloads[2]
+
+

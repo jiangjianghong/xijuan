@@ -22,8 +22,12 @@
         pickerFiles: new Map(), pickerSelection: new Set(), pickerPage: 1, pickerTotal: 0,
         pickerLoading: false, pickerVersion: 0, pickerController: null,
         controller: null, currentRun: null, backgroundRuns: new Map(), titleWatchers: new Map(), searchTimer: null, toastTimer: null,
+        suggestionsController: null, suggestionsVersion: 0,
         followOutput: true, scrollFrame: null, hasStarted: false,
     };
+    const COPY_ICON_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
+    const CHECK_ICON_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>';
+    const FOLLOW_UP_ARROW_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 7h10v10"/><path d="M7 17 17 7"/></svg>';
     const icon = name => { const node = document.createElement("i"); node.setAttribute("data-lucide", name); return node; };
     const refreshIcons = () => window.lucide?.createIcons({ attrs: { "stroke-width": 1.6, "aria-hidden": "true" } });
     const escapeHtml = value => String(value ?? "").replace(/[&<>"']/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]));
@@ -121,6 +125,7 @@
         els["composer-guidance"].textContent = running ? "正在查阅资料；你可以随时停止研究" : backgroundRun ? "该对话仍在后台研究；完成后会自动载入回答" : loadingConversation ? "正在载入历史对话" : state.conversationFiles.length ? `已引用 ${state.conversationFiles.length} 份文档，可继续追问` : "添加文档后，即可开始有据可循的研究";
         els["send-button"].title = !hasQuestion ? "请输入研究问题" : !state.conversationFiles.length ? "先选择研究文档" : "发送问题（Ctrl / ⌘ + Enter）";
         els["edit-title"].disabled = busy || loadingConversation || !state.conversationId;
+        els["chat-inner"].querySelectorAll(".follow-up-item").forEach(button => { button.disabled = busy || loadingConversation; });
     }
     function resizeQuestion() {
         els.question.style.height = "auto";
@@ -446,9 +451,10 @@
             if (source.endsWith("|") && result.at(-1) === "") result.pop();
             return result;
         };
+        const codeBlock = linesList => `<div class="code-block"><button type="button" class="code-copy-button" aria-label="复制代码" title="复制代码">${COPY_ICON_SVG}<span>复制</span></button><pre><code>${escapeHtml(linesList.join("\n"))}</code></pre></div>`;
         for (let i = 0; i < lines.length; i++) {
             const line = lines[i];
-            if (/^\s*```/.test(line)) { flush(); if (fence) { html.push(`<pre><code>${escapeHtml(fence.join("\n"))}</code></pre>`); fence = null; } else fence = []; continue; }
+            if (/^\s*```/.test(line)) { flush(); if (fence) { html.push(codeBlock(fence)); fence = null; } else fence = []; continue; }
             if (fence) { fence.push(line); continue; }
             if (!line.trim()) { flush(); continue; }
             if (line.includes("|") && i + 1 < lines.length && /^\s*\|?\s*:?-{3,}:?\s*\|/.test(lines[i + 1])) {
@@ -481,7 +487,7 @@
             if (line.startsWith("> ")) { flush(); html.push(`<blockquote>${inline(line.slice(2))}</blockquote>`); continue; }
             if (list.length) flush(); paragraph.push(line);
         }
-        flush(); if (fence) html.push(`<pre><code>${escapeHtml(fence.join("\n"))}</code></pre>`);
+        flush(); if (fence) html.push(codeBlock(fence));
         return html.join("");
     }
     function renderStreamingAnswer(run, { final = false } = {}) {
@@ -512,9 +518,151 @@
         if (typeof queueMicrotask === "function") queueMicrotask(flush);
         else Promise.resolve().then(flush);
     }
+    async function writeClipboardText(text) {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+            try {
+                await navigator.clipboard.writeText(text);
+                return;
+            } catch {}
+        }
+        const textarea = document.createElement("textarea");
+        textarea.value = text;
+        textarea.setAttribute("readonly", "");
+        textarea.style.position = "fixed";
+        textarea.style.top = "-9999px";
+        textarea.style.opacity = "0";
+        document.body.append(textarea);
+        textarea.select();
+        const ok = typeof document.execCommand === "function" && document.execCommand("copy");
+        textarea.remove();
+        if (!ok) throw new Error("Clipboard unavailable");
+    }
     async function copyAnswer(text) {
-        try { await navigator.clipboard.writeText(text); toast("回答已复制"); }
+        try { await writeClipboardText(text); toast("回答已复制"); }
         catch { toast("无法访问剪贴板，请选中回答后复制"); }
+    }
+    async function copyCodeBlock(text, button) {
+        try {
+            await writeClipboardText(text);
+            if (button) {
+                clearTimeout(button._copyTimer);
+                button.dataset.copied = "true";
+                button.setAttribute("aria-label", "已复制代码");
+                button.innerHTML = `${CHECK_ICON_SVG}<span>已复制</span>`;
+                button._copyTimer = setTimeout(() => {
+                    delete button.dataset.copied;
+                    button.setAttribute("aria-label", "复制代码");
+                    button.innerHTML = `${COPY_ICON_SVG}<span>复制</span>`;
+                }, 1800);
+            }
+            toast("代码已复制");
+        } catch {
+            toast("无法访问剪贴板，请选中代码后复制");
+        }
+    }
+    function sanitizeFollowUpQuestions(items) {
+        if (!Array.isArray(items)) return [];
+        const seen = new Set();
+        const result = [];
+        for (const item of items) {
+            if (typeof item !== "string") continue;
+            const text = redactImageData(item).replace(/\s+/g, " ").trim();
+            if (!text || seen.has(text)) continue;
+            seen.add(text);
+            result.push(text);
+            if (result.length >= 3) break;
+        }
+        return result;
+    }
+    function cancelFollowUpSuggestions() {
+        state.suggestionsVersion += 1;
+        state.suggestionsController?.abort();
+        state.suggestionsController = null;
+    }
+    function removeFollowUpSection(run) {
+        run?.view?.followUpSection?.remove();
+        if (run?.view) run.view.followUpSection = null;
+    }
+    function renderFollowUpLoading(run) {
+        if (!run?.view?.bubble || run.discarded) return;
+        removeFollowUpSection(run);
+        const section = document.createElement("section");
+        section.className = "follow-up-section is-loading";
+        section.setAttribute("aria-label", "推荐追问");
+        const status = document.createElement("div");
+        status.className = "follow-up-loading";
+        status.textContent = "正在生成推荐追问…";
+        section.append(status);
+        run.view.bubble.append(section);
+        run.view.followUpSection = section;
+        scrollToBottom(false, run);
+    }
+    function renderFollowUpQuestions(run, questions) {
+        if (!run?.view?.bubble || run.discarded) return;
+        const list = sanitizeFollowUpQuestions(questions);
+        removeFollowUpSection(run);
+        if (!list.length) return;
+        run.suggestedQuestions = list;
+        const section = document.createElement("section");
+        section.className = "follow-up-section";
+        section.setAttribute("aria-label", "推荐追问");
+        const heading = document.createElement("div");
+        heading.className = "follow-up-heading";
+        heading.append(icon("corner-down-right"), document.createTextNode("继续追问"));
+        const group = document.createElement("div");
+        group.className = "follow-up-list";
+        const disabled = isCurrentConversationBusy() || state.conversationDetailLoading;
+        for (const question of list) {
+            const button = document.createElement("button");
+            button.type = "button";
+            button.className = "follow-up-item";
+            button.dataset.question = question;
+            button.disabled = disabled;
+            const label = document.createElement("span");
+            label.textContent = question;
+            const arrow = document.createElement("span");
+            arrow.className = "follow-up-arrow";
+            arrow.innerHTML = FOLLOW_UP_ARROW_SVG;
+            button.append(label, arrow);
+            group.append(button);
+        }
+        section.append(heading, group);
+        run.view.bubble.append(section);
+        run.view.followUpSection = section;
+        refreshIcons();
+        scrollToBottom(false, run);
+    }
+    async function loadFollowUpSuggestions(run) {
+        if (!run || run.replaying || run.discarded || !run.completed || !isRunVisible(run)) return;
+        if (!run.conversationId || !(run.answerText || "").trim()) return;
+        if (typeof window.fetch !== "function") return;
+        cancelFollowUpSuggestions();
+        const version = state.suggestionsVersion;
+        const controller = new AbortController();
+        state.suggestionsController = controller;
+        const conversationId = run.conversationId;
+        renderFollowUpLoading(run);
+        try {
+            const response = await fetch(`/agent/conversations/${encodeURIComponent(conversationId)}/suggestions`, {
+                method: "POST",
+                credentials: "same-origin",
+                headers: { "Content-Type": "application/json", "X-Requested-With": "XMLHttpRequest" },
+                body: JSON.stringify(run.turnId ? { turn_id: run.turnId } : {}),
+                signal: controller.signal,
+            });
+            if (!response.ok) { removeFollowUpSection(run); return; }
+            const data = await response.json();
+            if (run.discarded || version !== state.suggestionsVersion) { removeFollowUpSection(run); return; }
+            if (state.conversationId !== conversationId) { removeFollowUpSection(run); return; }
+            if (state.currentRun && state.currentRun !== run) { removeFollowUpSection(run); return; }
+            const questions = sanitizeFollowUpQuestions(data?.questions);
+            if (questions.length) renderFollowUpQuestions(run, questions);
+            else removeFollowUpSection(run);
+        } catch {
+            removeFollowUpSection(run);
+        } finally {
+            if (state.suggestionsController === controller) state.suggestionsController = null;
+        }
     }
     function finishAnswer(run) {
         if (run.finalized) return;
@@ -537,7 +685,8 @@
     }
     function handleEvent(run, event) {
         // 已放弃的请求不能覆盖新对话的状态，也不能写入新对话的 history。
-        if (run.discarded || run.terminal) return;
+        if (run.discarded) return;
+        if (run.terminal && event.type !== "suggested_questions") return;
         const visible = isRunVisible(run);
         switch (event.type) {
             case "conversation":
@@ -662,13 +811,23 @@
                 if (visible) setStatus("记录保存失败", "error");
                 setRunPhase(run, "研究记录未能保存"); showError(run, event.message); finishAnswer(run);
                 break;
+            case "suggested_questions": {
+                const questions = sanitizeFollowUpQuestions(event.questions);
+                if (questions.length) run.suggestedQuestions = questions;
+                if (!run.replaying && run.finalized && visible && questions.length) renderFollowUpQuestions(run, questions);
+                break;
+            }
             case "done": {
                 const durationMs = resolveDurationMs(run, event);
+                if (event.turn_id) run.turnId = String(event.turn_id);
                 appendTokenUsage(run, event.token_usage, durationMs); run.terminal = true; run.completed = true;
                 clearPendingCompaction(run);
                 if (visible) setStatus("研究完成", "done");
                 setRunPhase(run, "研究完成 · 证据可展开查看"); run.view.answer.dataset.complete = "true"; finishAnswer(run);
                 recordReplayTranscript(run, "");
+                if (!run.replaying && visible && run.conversationId && (run.answerText || "").trim()) {
+                    loadFollowUpSuggestions(run);
+                }
                 break;
             }
             case "error": {
@@ -744,6 +903,9 @@
         const question = originalDraft.trim();
         if (!question || state.controller || state.conversationDetailLoading) return;
         if (!state.conversationFiles.length) { toast("先选择研究文档，问题会为你保留"); openPicker(); return; }
+        cancelFollowUpSuggestions();
+        const previousFollowUps = [...els["chat-inner"].querySelectorAll(".follow-up-section")];
+        previousFollowUps.forEach(section => section.classList.add("hidden"));
         const fileIds = state.conversationFiles.map(file => file.file_id);
         const transcriptBeforeRequest = state.transcript.map(item => ({ ...item }));
         const hasStartedBeforeRequest = state.hasStarted;
@@ -777,6 +939,7 @@
                 run.preflightFailure = true;
                 throw new Error(message);
             }
+            previousFollowUps.forEach(section => section.remove());
             await consumeStream(run, response);
         } catch (error) {
             if (run.discarded) return;
@@ -798,6 +961,7 @@
             if (run.preflightFailure) {
                 clearPendingCompaction(run);
                 userMessage.article.remove(); view.article.remove();
+                previousFollowUps.forEach(section => section.classList.remove("hidden"));
                 run.transcript = transcriptBeforeRequest;
                 run.hasStarted = hasStartedBeforeRequest;
                 if (isRunVisible(run)) {
@@ -846,6 +1010,7 @@
         }
     }
     function clearConversation() {
+        cancelFollowUpSuggestions();
         state.conversationLoadVersion += 1;
         state.conversationDetailLoading = false;
         state.conversationLoadTarget = null;
@@ -989,6 +1154,7 @@
     }
     async function loadConversation(conversationId, force = false) {
         if (!force && conversationId === state.conversationId && !state.conversationDetailLoading) return;
+        cancelFollowUpSuggestions();
         state.conversationLoadTarget = conversationId;
         const version = ++state.conversationLoadVersion;
         detachCurrentRun();
@@ -1039,7 +1205,11 @@
             const terminalEvent = [...events].reverse().find(item =>
                 item.turn_id === latestTurnId && (item.type === "done" || item.type === "error" || item.type === "cancelled")
             );
-            if (terminalEvent?.type === "done") setStatus("研究完成", "done");
+            if (terminalEvent?.type === "done") {
+                setStatus("研究完成", "done");
+                const latestRun = replayRuns.get(String(latestTurnId));
+                if (latestRun?.suggestedQuestions?.length) renderFollowUpQuestions(latestRun, latestRun.suggestedQuestions);
+            }
             else if (terminalEvent?.type === "error") setStatus("研究中断", "error");
             else if (terminalEvent?.type === "cancelled") setStatus("已停止");
             else if (latestTurnId) {
@@ -1384,6 +1554,24 @@
         if (!state.conversationFiles.length) openPicker();
     }));
     els["export-chat"].addEventListener("click", exportConversation);
+    els["chat-inner"].addEventListener("click", event => {
+        const copyButton = event.target?.closest?.(".code-copy-button");
+        if (copyButton) {
+            const code = copyButton.closest(".code-block")?.querySelector("pre code");
+            if (code) copyCodeBlock(code.textContent || "", copyButton);
+            return;
+        }
+        const followUpButton = event.target?.closest?.(".follow-up-item");
+        if (followUpButton) {
+            if (followUpButton.disabled || isCurrentConversationBusy() || state.conversationDetailLoading) return;
+            const question = (followUpButton.dataset.question || "").trim();
+            if (!question) return;
+            els.question.value = question;
+            resizeQuestion();
+            syncComposer();
+            submit({ preventDefault() {} });
+        }
+    });
     renderCatalog(); renderReferences(); toggleRail(false); refreshIcons();
     if (typeof window.fetch === "function") { loadConversations(); loadSkillCatalog(); }
 })();

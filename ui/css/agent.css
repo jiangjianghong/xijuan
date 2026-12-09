@@ -184,6 +184,17 @@ summary::-webkit-details-marker { display: none; }
 .answer-text hr { margin: 20px 0; border: 0; border-top: 1px solid var(--line); }
 .answer-text strong { font-weight: 700; }
 .answer-text code { padding: 2px 5px; border-radius: 4px; background: var(--raised); font-size: 12px; }
+.answer-text .code-block { position: relative; margin: 14px 0; }
+.answer-text .code-block pre { margin: 0; max-height: 420px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 8px; }
+.answer-text pre code { padding: 0; border-radius: 0; background: transparent; font-size: inherit; }
+.code-copy-button { position: absolute; top: 8px; right: 8px; z-index: 2; display: inline-flex; align-items: center; gap: 5px; min-height: 28px; padding: 4px 9px; border: 1px solid var(--line); border-radius: 6px; background: rgba(255, 255, 255, .92); color: var(--muted); font: 500 11px/1 var(--font); box-shadow: 0 2px 8px rgba(36, 56, 46, .06); opacity: 0; pointer-events: none; transform: translateY(-2px); transition: opacity 160ms var(--ease), transform 160ms var(--ease), color 160ms, background-color 160ms, border-color 160ms; }
+.code-copy-button svg { width: 13px; height: 13px; }
+.code-block:hover .code-copy-button, .code-block:focus-within .code-copy-button, .code-copy-button[data-copied="true"] { opacity: 1; pointer-events: auto; transform: none; }
+.code-copy-button:hover { color: var(--ink); background: var(--surface); border-color: var(--control); }
+.code-copy-button[data-copied="true"] { color: var(--accent); background: var(--accent-soft); border-color: #b7ceb7; }
+@media (hover: none) {
+  .code-copy-button { opacity: 1; pointer-events: auto; transform: none; }
+}
 .answer-text .answer-table { max-width: 100%; overflow-x: auto; margin: 18px 0; }
 .answer-text table { width: 100%; border-collapse: collapse; font-size: 12px; line-height: 1.75; }
 .answer-text th, .answer-text td { padding: 10px 12px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
@@ -191,6 +202,18 @@ summary::-webkit-details-marker { display: none; }
 .answer-actions { display: flex; gap: 5px; margin-top: 14px; }
 .agent-token-usage { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--line); color: var(--muted); font-size: 11px; line-height: 1.5; }
 .answer-actions .quiet-button { min-height: 30px; padding: 4px 8px; font-size: 11px; }
+.follow-up-section { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
+.follow-up-heading { display: flex; align-items: center; gap: 6px; margin-bottom: 10px; color: var(--muted); font-size: 12px; font-weight: 600; }
+.follow-up-heading svg { width: 14px; height: 14px; color: var(--accent); }
+.follow-up-list { display: flex; flex-direction: column; gap: 8px; }
+.follow-up-item { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; padding: 10px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--raised); color: var(--ink); font-size: 13px; line-height: 1.55; text-align: left; }
+.follow-up-item > span:first-child { min-width: 0; flex: 1; overflow-wrap: anywhere; }
+.follow-up-arrow { display: inline-flex; align-items: center; flex: none; color: var(--muted); transition: transform 220ms var(--ease), color 180ms; }
+.follow-up-arrow svg { width: 14px; height: 14px; }
+.follow-up-item:hover:not(:disabled) { border-color: var(--control); background: var(--accent-soft); color: var(--accent-dark); }
+.follow-up-item:hover:not(:disabled) .follow-up-arrow { color: var(--accent); transform: translate(2px, -2px); }
+.follow-up-item:disabled { opacity: .6; }
+.follow-up-loading { color: var(--muted); font-size: 12px; }
 .evidence { display: grid; gap: 8px; margin-bottom: 18px; }
 .evidence:empty { display: none; }
 .research-evidence { margin-bottom: 18px; }
@@ -312,6 +335,7 @@ dialog::backdrop { background: rgba(31,48,35,.24); }
   .welcome-description, .welcome-start { animation: settle-in 720ms 70ms var(--ease) both; }
   .prompt-section { animation: settle-in 760ms 140ms var(--ease) both; }
   .message, .ref-item, .pending-chip { animation: settle-in 420ms var(--ease) both; }
+  .follow-up-section { animation: settle-in 320ms var(--ease) both; }
   .tool-card { animation: evidence-in 420ms var(--ease) both; }
   .tool-card[open] > .tool-body, .thinking-details[open] > .thinking-body, .tool-section[open] > .tool-catalog { animation: settle-in 280ms var(--ease) both; }
   .research-evidence[open] > .evidence { animation: evidence-in 320ms var(--ease) both; }

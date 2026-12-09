@@ -1038,6 +1038,15 @@ ENRICHMENTS: Dict[str, Dict[str, Dict[str, Any]]] = {
             "description": "返回指定会话拥有的 PDF 页图二进制内容；附件不属于该会话或不存在时返回 HTTP 404。",
         },
     },
+    "/agent/conversations/{conversation_id}/suggestions": {
+        "post": {
+            "summary": "生成智能体推荐追问",
+            "description": (
+                "根据已完成轮次的问答内容、引用文档与已启用技能生成最多 3 条推荐追问，"
+                "并持久化为 suggested_questions 事件；同一轮次重复调用直接返回已保存结果。"
+            ),
+        },
+    },
 }
 
 

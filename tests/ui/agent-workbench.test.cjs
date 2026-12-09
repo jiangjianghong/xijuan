@@ -828,3 +828,177 @@ test('Token 用量与耗时格式化支持输入输出明细及 s / min / h 单�
     );
   } finally { x.dom.window.close(); }
 });
+
+test('围栏代码块渲染右上角复制按钮，点击复制原始代码并展示已复制反馈', async () => {
+  const x = setup();
+  try {
+    let copiedText = null;
+    Object.defineProperty(x.w.navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: async text => { copiedText = text; } },
+    });
+    const view = x.createAssistantMessage();
+    view.answer.innerHTML = x.renderAnswer('说明文字\n\n```json\n{"key": "<div>value</div>"}\n```\n\n结尾');
+    const codeBlock = view.answer.querySelector('.code-block');
+    assert.ok(codeBlock);
+    const copyButton = codeBlock.querySelector('.code-copy-button');
+    assert.ok(copyButton);
+    assert.equal(codeBlock.querySelector('pre code').textContent, '{"key": "<div>value</div>"}');
+
+    copyButton.click();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(copiedText, '{"key": "<div>value</div>"}');
+    assert.equal(copyButton.dataset.copied, 'true');
+    assert.match(copyButton.textContent, /已复制/);
+    assert.equal(x.els.toast.textContent, '代码已复制');
+  } finally { x.dom.window.close(); }
+});
+
+test('问题完成后自动加载推荐追问，点击可直接追问并移除旧推荐', async () => {
+  const x = setup();
+  try {
+    x.state.conversationFiles = [file('a', '采购合同.pdf')];
+    x.els.question.value = '核对付款条款';
+    const calls = [];
+    let streamCount = 0;
+    x.w.fetch = async (url, options = {}) => {
+      calls.push({ url, method: options.method || 'GET', headers: options.headers || {}, body: options.body || null });
+      if (url === '/agent/stream') {
+        streamCount += 1;
+        if (streamCount === 1) {
+          return stream([
+            { type: 'conversation', conversation_id: 'conv-sug', title: '核对付款条款', title_generation_due: false },
+            { type: 'token', text: '付款期限为 30 日。' },
+            { type: 'done', turn_id: 'turn-1' },
+          ]);
+        }
+        return stream([
+          { type: 'conversation', conversation_id: 'conv-sug', title: '核对付款条款', title_generation_due: false },
+          { type: 'token', text: '违约金上限为合同总额的 10%。' },
+          { type: 'done', turn_id: 'turn-2' },
+        ]);
+      }
+      if (url === '/agent/conversations/conv-sug/suggestions') {
+        const body = JSON.parse(options.body || '{}');
+        if (body.turn_id === 'turn-1') {
+          return Response.json({ turn_id: 'turn-1', questions: ['违约金是否存在上限约定？', '查看违约条款原始页图'] });
+        }
+        return Response.json({ turn_id: 'turn-2', questions: ['是否约定免责条款？'] });
+      }
+      return Response.json({ items: [], total: 0, page: 1, page_size: 30 });
+    };
+
+    await x.submit({ preventDefault() {} });
+    await new Promise(resolve => setImmediate(resolve));
+
+    const sugCall = calls.find(c => c.url === '/agent/conversations/conv-sug/suggestions');
+    assert.ok(sugCall);
+    assert.equal(sugCall.method, 'POST');
+    assert.equal(sugCall.headers['X-Requested-With'], 'XMLHttpRequest');
+    assert.deepEqual(JSON.parse(sugCall.body), { turn_id: 'turn-1' });
+
+    const items = [...x.els['chat-inner'].querySelectorAll('.follow-up-item')];
+    assert.deepEqual(items.map(btn => btn.dataset.question), ['违约金是否存在上限约定？', '查看违约条款原始页图']);
+    assert.equal(items[0].disabled, false);
+
+    // 点击推荐问题直接发起下一轮追问
+    items[0].click();
+    await new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => setImmediate(resolve));
+
+    const streamCalls = calls.filter(c => c.url === '/agent/stream');
+    assert.equal(streamCalls.length, 2);
+    assert.equal(JSON.parse(streamCalls[1].body).question, '违约金是否存在上限约定？');
+    // 旧推荐区已移除，仅保留新一轮推荐
+    const sections = x.els['chat-inner'].querySelectorAll('.follow-up-section');
+    assert.equal(sections.length, 1);
+    assert.deepEqual([...sections[0].querySelectorAll('.follow-up-item')].map(btn => btn.dataset.question), ['是否约定免责条款？']);
+  } finally { x.dom.window.close(); }
+});
+
+test('清空对话时取消在途推荐追问请求，且 409 回滚会恢复原推荐区', async () => {
+  const x = setup();
+  try {
+    const pendingSuggestions = deferred();
+    let aborted = false;
+    x.state.conversationFiles = [file('a')];
+    x.els.question.value = '首问';
+    x.w.fetch = async (url, options = {}) => {
+      if (url === '/agent/stream') {
+        return stream([
+          { type: 'conversation', conversation_id: 'conv-abort', title: '首问', title_generation_due: false },
+          { type: 'token', text: '回答内容。' },
+          { type: 'done', turn_id: 'turn-1' },
+        ]);
+      }
+      if (url === '/agent/conversations/conv-abort/suggestions') {
+        options.signal?.addEventListener('abort', () => { aborted = true; });
+        return pendingSuggestions.promise;
+      }
+      return Response.json({ items: [], total: 0, page: 1, page_size: 30 });
+    };
+
+    await x.submit({ preventDefault() {} });
+    assert.equal(x.els['chat-inner'].querySelectorAll('.follow-up-section.is-loading').length, 1);
+    x.clearConversation();
+    assert.equal(aborted, true);
+    pendingSuggestions.resolve(Response.json({ turn_id: 'turn-1', questions: ['迟到的推荐'] }));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(x.els['chat-inner'].querySelectorAll('.follow-up-section').length, 0);
+
+    // 409 预检失败回滚时恢复原本显示的推荐区
+    x.w.fetch = async url => {
+      if (url === '/agent/conversations/conv-409') {
+        return Response.json({
+          conversation_id: 'conv-409', title: '已存在对话', title_edited: false, files: [file('a')],
+          history: [
+            { event_id: 1, turn_id: 'turn-1', type: 'message', payload: { role: 'user', text: '问题1', files: [file('a')] } },
+            { event_id: 2, turn_id: 'turn-1', type: 'token', payload: { text: '回答1' } },
+            { event_id: 3, turn_id: 'turn-1', type: 'done', payload: { turn_id: 'turn-1' } },
+            { event_id: 4, turn_id: 'turn-1', type: 'suggested_questions', payload: { questions: ['继续核对A？'] } },
+          ],
+        });
+      }
+      if (url === '/agent/stream') return Response.json({ detail: '并发冲突' }, { status: 409 });
+      return Response.json({ items: [], total: 0, page: 1, page_size: 30 });
+    };
+    await x.loadConversation('conv-409');
+    const section = x.els['chat-inner'].querySelector('.follow-up-section');
+    assert.ok(section);
+    x.els.question.value = '手动追问';
+    await x.submit({ preventDefault() {} });
+    assert.equal(section.classList.contains('hidden'), false);
+    assert.equal(x.els['chat-inner'].querySelectorAll('.follow-up-item').length, 1);
+  } finally { x.dom.window.close(); }
+});
+
+test('历史对话回放仅在最新完成轮次展示已持久化的推荐追问', async () => {
+  const x = setup();
+  try {
+    x.w.fetch = async url => {
+      if (url === '/agent/conversations/conv-history') {
+        return Response.json({
+          conversation_id: 'conv-history', title: '多轮历史', title_edited: false, files: [file('a')],
+          history: [
+            { event_id: 1, turn_id: 'turn-1', type: 'message', payload: { role: 'user', text: '第一问', files: [file('a')] } },
+            { event_id: 2, turn_id: 'turn-1', type: 'token', payload: { text: '第一答' } },
+            { event_id: 3, turn_id: 'turn-1', type: 'done', payload: { turn_id: 'turn-1' } },
+            { event_id: 4, turn_id: 'turn-1', type: 'suggested_questions', payload: { questions: ['旧轮推荐应隐藏'] } },
+            { event_id: 5, turn_id: 'turn-2', type: 'message', payload: { role: 'user', text: '第二问', files: [file('a')] } },
+            { event_id: 6, turn_id: 'turn-2', type: 'token', payload: { text: '第二答' } },
+            { event_id: 7, turn_id: 'turn-2', type: 'done', payload: { turn_id: 'turn-2' } },
+            { event_id: 8, turn_id: 'turn-2', type: 'suggested_questions', payload: { questions: ['最新推荐A', '最新推荐B'] } },
+          ],
+        });
+      }
+      return Response.json({ items: [], total: 0, page: 1, page_size: 30 });
+    };
+
+    await x.loadConversation('conv-history');
+    const sections = x.els['chat-inner'].querySelectorAll('.follow-up-section');
+    assert.equal(sections.length, 1);
+    assert.deepEqual([...sections[0].querySelectorAll('.follow-up-item')].map(btn => btn.dataset.question), ['最新推荐A', '最新推荐B']);
+    assert.equal(sections[0].querySelector('.follow-up-item').disabled, false);
+    assert.doesNotMatch(x.els['chat-inner'].textContent, /旧轮推荐应隐藏/);
+  } finally { x.dom.window.close(); }
+});

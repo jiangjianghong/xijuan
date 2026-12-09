@@ -21,6 +21,7 @@
 - `GET /agent/conversations?page=1&page_size=30`：按最近更新时间倒序分页返回会话 ID、标题和时间。
 - `GET /agent/conversations/{conversation_id}`：读取标题状态、引用文件及按 `event_id` 排序的完整事件时间线；其中 `model_state` 供服务端续聊，工作台不展示或作为请求 history 回传。
 - `PATCH /agent/conversations/{conversation_id}`：仅更新标题；提交 `title` 会将标题标记为用户手动编辑。
+- `POST /agent/conversations/{conversation_id}/suggestions`：基于指定 `turn_id`（默认最新已完成的 `done` 轮次）的问答上下文生成至多 3 条推荐追问，并作为 `suggested_questions` 事件持久化到该轮历史；同一轮次重复请求直接返回缓存，不再调用模型。
 - `GET /agent/skills`：动态返回可用 Skill 的名称和描述，不返回正文。
 - `GET /agent/conversations/{conversation_id}/attachments/{attachment_id}`：读取仅属于该会话的 PDF 页图附件。
 - `POST /agent/stream`：SSE 智能体运行接口，请求体为 `{ "file_ids": ["..."], "question": "...", "conversation_id": "..." }`；首次请求可省略 `conversation_id`。服务端恢复模型状态并在 SSE 发送前持久化事件；文件尚未处理完成或同一会话已有运行轮次时返回 HTTP 409。
@@ -32,6 +33,8 @@
 标准 Skill 位于 `xijuan_agent/skills/<skill-name>/SKILL.md`，运行时扫描直接子目录。前端目录由 `GET /agent/skills` 动态载入；模型初始只收到 Skill 名称与描述，通过 `activate_skill` 按需读取正文并启用其 `allowed-tools`。新增 Skill 无需改前端目录。
 
 `document-research` 包含文档检索、章节和表格工具；其 `allowed-tools` 精确列出 `search_context`、`search_rule`、`search_chunk_db`、`search_bm25`、`search_vector_db`、`search_page`、`list_sections`、`read_section`、`list_tables`、`read_table`。章节和表格读取不包含 `search_section` 或 `search_table`；`web_search`、`pdf_reader`、`calculator` 是不依赖 Skill 激活的共享工具。
+
+`workflow-config-advisor` 面向「基于已有研究结论与现场调用工具测试，推荐同类文档字段抽取与逻辑分析配置」场景，共用上述 10 个文档工具的 `allowed-tools`（搭配共享工具 `pdf_reader`、`web_search`、`calculator`），并在正文中完整定义智能体工具（含 `list_sections`/`read_section`、`list_tables`/`read_table`）到生产配置的映射规则、参数选型与调优方法、保存校验红线及多文档泛化建议。
 
 ## 工具
 
@@ -51,7 +54,8 @@ Agent 模型请求支持 `agent.extra_params`，设置页“附加参数”会�
 - 快捷问题只填入输入框，仍由用户提交；未选文档时打开选择器并保留问题。文档支持搜索、跨页与跨搜索多选，最多 20 份。首条问题提交前可移除文档；提交后保留已有引用以维护历史工具依赖，可继续添加，需更换整个范围时开启新研究。
 - Ctrl / Command + Enter 发送，普通 Enter 换行。研究时允许准备下一条问题；停止后保留已生成的回答。失败或意外断流有明确提示并可重试。
 - 研究过程包含工具参数、结果、PDF 页图及上下文整理事件，默认折叠，出错时自动展开以便查看错误与重试；用户手动改变展开状态时予以保留。思考过程独立收起。上下文用量来自服务端估算事件，不是精确 token 计数。
-- 流式生成过程中实时格式化常见 Markdown 标题、列表、表格、引用和代码（同批次 token 通过微任务合并渲染，并对未完成的末尾表格做防闪烁处理），原始 HTML 始终转义；无法可靠识别的表格保留原文。支持复制原始回答，以及将引用文档与问答文本导出为 Markdown（不含页图和原始工具结果）。
+- 流式生成过程中实时格式化常见 Markdown 标题、列表、表格、引用和代码（同批次 token 通过微任务合并渲染，并对未完成的末尾表格做防闪烁处理），原始 HTML 始终转义；无法可靠识别的表格保留原文。围栏代码块（`` ``` ``）支持鼠标悬停（及键盘聚焦）时在右上角显示复制按钮一键复制原始代码。支持复制原始回答，以及将引用文档与问答文本导出为 Markdown（不含页图和原始工具结果）。
+- 每轮回答正常完成（`done`）后，自动异步请求当前轮次的推荐追问并展示在回答下方；点击任一推荐问题即可直接发起追问，重开历史对话时会恢复最新完成轮次的推荐问题。
 - 最近对话按更新时间显示；选中后恢复可见问答与引用文件并可继续提问。用户向上阅读时，流式输出不抢滚动位置；“回到最新内容”恢复跟随。新研究清空前要求确认，历史记录保留在数据库中。
 - 动效使用 CSS/SVG 和原生状态：卷页描边、轻量内容进入、悬停与按压反馈、对话框和抽屉过渡、执行波形；`prefers-reduced-motion` 会关闭所有动画。流式 Markdown 渲染按微任务合并，滚动更新合并到一帧。
 
