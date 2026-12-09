@@ -111,6 +111,22 @@
     <h2 id="new-chat-title">开启一项新研究？</h2><p>当前对话和引用文档将被清空。需要保留结果时，可以先导出研究记录。</p>
     <div class="dialog-actions"><button id="cancel-new-chat" class="picker-cancel" type="button">继续当前研究</button><button id="confirm-new-chat" class="picker-add" type="button">开启新研究</button></div>
 </dialog>
+<dialog id="mermaid-preview-dialog" class="mermaid-preview-dialog" aria-labelledby="mermaid-preview-title">
+    <div class="mermaid-preview-head">
+        <h2 id="mermaid-preview-title">图表预览</h2>
+        <div class="mermaid-preview-tools">
+            <div class="mermaid-zoom-group" role="group" aria-label="缩放控制">
+                <button id="mermaid-zoom-out" class="mermaid-action-btn" type="button" aria-label="缩小" title="缩小"><i data-lucide="minus"></i></button>
+                <button id="mermaid-zoom-reset" class="mermaid-action-btn mermaid-zoom-label" type="button" title="重置缩放">100%</button>
+                <button id="mermaid-zoom-in" class="mermaid-action-btn" type="button" aria-label="放大" title="放大"><i data-lucide="plus"></i></button>
+            </div>
+            <button id="mermaid-preview-download" class="mermaid-action-btn" type="button" title="下载 SVG"><i data-lucide="download"></i><span>下载 SVG</span></button>
+            <button id="mermaid-preview-copy" class="mermaid-action-btn" type="button" title="复制源码"><i data-lucide="copy"></i><span>复制源码</span></button>
+            <button id="close-mermaid-preview" class="icon-button" type="button" aria-label="关闭预览"><i data-lucide="x"></i></button>
+        </div>
+    </div>
+    <div id="mermaid-preview-canvas" class="mermaid-preview-canvas" tabindex="0" aria-label="放大后的 Mermaid 图表"></div>
+</dialog>
 <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 <script src="/ui/js/agent.js"></script>
 </body>

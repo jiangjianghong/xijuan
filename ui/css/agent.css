@@ -195,6 +195,37 @@ summary::-webkit-details-marker { display: none; }
 @media (hover: none) {
   .code-copy-button { opacity: 1; pointer-events: auto; transform: none; }
 }
+.answer-text .mermaid-block { margin: 16px 0; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); overflow: hidden; }
+.mermaid-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 8px 12px; border-bottom: 1px solid var(--line); background: var(--raised); }
+.mermaid-label { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 11px; font-weight: 600; }
+.mermaid-label svg { width: 14px; height: 14px; color: var(--accent); }
+.mermaid-actions { display: inline-flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+.mermaid-action-btn { display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-height: 26px; padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--muted); font: 500 11px/1 var(--font); }
+.mermaid-action-btn svg { width: 13px; height: 13px; }
+.mermaid-action-btn:hover:not(:disabled) { color: var(--ink); border-color: var(--control); background: var(--paper); }
+.mermaid-action-btn[aria-pressed="true"] { color: var(--accent); background: var(--accent-soft); border-color: #b7ceb7; }
+.mermaid-action-btn[data-copied="true"] { color: var(--accent); background: var(--accent-soft); border-color: #b7ceb7; }
+.mermaid-action-btn:disabled { opacity: .45; }
+.mermaid-stage { padding: 20px 16px; overflow-x: auto; text-align: center; background: var(--surface); }
+.mermaid-block[data-state="ready"] .mermaid-stage { cursor: zoom-in; }
+.mermaid-stage > svg { display: block; width: 100%; max-width: 100%; height: auto; margin: 0 auto; }
+.mermaid-stage svg svg, .mermaid-preview-canvas svg svg { width: auto; height: auto; }
+.mermaid-stage svg p, .mermaid-preview-canvas svg p { margin: 0; line-height: 1.45; }
+.mermaid-loading { padding: 18px 0; color: var(--muted); font-size: 12px; }
+.mermaid-source { display: none; padding: 12px; background: var(--raised); }
+.mermaid-source pre { margin: 0; max-height: 420px; border: 0; padding: 4px; background: transparent; }
+.mermaid-block[data-view="source"] .mermaid-stage { display: none; }
+.mermaid-block[data-view="source"] .mermaid-source { display: block; }
+.mermaid-error { padding: 8px 12px; border-top: 1px solid var(--line); background: var(--danger-soft); color: var(--danger); font-size: 11px; }
+.mermaid-preview-dialog { width: min(1120px, calc(100vw - 32px)); height: min(86dvh, 840px); max-width: none; max-height: none; }
+.mermaid-preview-dialog[open] { display: flex; flex-direction: column; }
+.mermaid-preview-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 14px 18px; border-bottom: 1px solid var(--line); background: var(--raised); }
+.mermaid-preview-head h2 { margin: 0; font-size: 15px; font-weight: 600; }
+.mermaid-preview-tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.mermaid-zoom-group { display: inline-flex; align-items: center; gap: 4px; }
+.mermaid-zoom-label { min-width: 52px; font-variant-numeric: tabular-nums; }
+.mermaid-preview-canvas { flex: 1; min-height: 0; overflow: auto; padding: 24px; background: var(--surface); display: grid; place-items: safe center; }
+.mermaid-preview-canvas > svg { display: block; width: auto; height: auto; max-width: none; }
 .answer-text .answer-table { max-width: 100%; overflow-x: auto; margin: 18px 0; }
 .answer-text table { width: 100%; border-collapse: collapse; font-size: 12px; line-height: 1.75; }
 .answer-text th, .answer-text td { padding: 10px 12px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
@@ -415,6 +446,9 @@ dialog::backdrop { background: rgba(31,48,35,.24); }
   .pending-chip { max-width: 100%; }
   .message.user { max-width: 94%; }
   .message.user .bubble, .answer-text { font-size: 14px; }
+  .mermaid-action-btn span { display: none; }
+  .mermaid-preview-dialog { width: calc(100vw - 16px); height: calc(100dvh - 24px); }
+  .mermaid-preview-head { padding: 12px 14px; }
   #file-picker { max-height: calc(100dvh - 24px); width: calc(100vw - 24px); }
   .picker-head { padding: 20px 18px 16px; }
   .picker-head h2 { font-size: 18px; }

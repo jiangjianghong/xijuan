@@ -12,7 +12,7 @@
     const SYSTEM_TOOLS = [
         ["activate_skill", "激活技能", "sparkles"],
     ];
-    const ids = ["tool-catalog", "skill-catalog", "skill-total", "reference-summary", "reference-count", "source-caption", "workspace-note", "context-usage", "context-meter", "context-fill", "conversation", "conversation-status", "conversation-title", "edit-title", "title-input", "save-title", "cancel-title", "conversation-list", "conversation-total", "load-more-conversations", "chat-scroll", "chat-inner", "welcome", "composer", "composer-files", "composer-guidance", "question", "attach-files", "send-button", "stop-button", "new-chat", "file-picker", "close-picker", "cancel-picker", "add-picker", "file-search", "file-list", "picker-count", "picker-total", "rail-add-files", "welcome-add-files", "toggle-rail", "close-rail", "rail-backdrop", "reference-panel", "jump-latest", "export-chat", "new-chat-dialog", "cancel-new-chat", "confirm-new-chat", "toast"];
+    const ids = ["tool-catalog", "skill-catalog", "skill-total", "reference-summary", "reference-count", "source-caption", "workspace-note", "context-usage", "context-meter", "context-fill", "conversation", "conversation-status", "conversation-title", "edit-title", "title-input", "save-title", "cancel-title", "conversation-list", "conversation-total", "load-more-conversations", "chat-scroll", "chat-inner", "welcome", "composer", "composer-files", "composer-guidance", "question", "attach-files", "send-button", "stop-button", "new-chat", "file-picker", "close-picker", "cancel-picker", "add-picker", "file-search", "file-list", "picker-count", "picker-total", "rail-add-files", "welcome-add-files", "toggle-rail", "close-rail", "rail-backdrop", "reference-panel", "jump-latest", "export-chat", "new-chat-dialog", "cancel-new-chat", "confirm-new-chat", "mermaid-preview-dialog", "mermaid-preview-canvas", "mermaid-zoom-out", "mermaid-zoom-reset", "mermaid-zoom-in", "mermaid-preview-download", "mermaid-preview-copy", "close-mermaid-preview", "toast"];
     const els = Object.fromEntries(ids.map(id => [id, document.getElementById(id)]));
     const state = {
         conversationFiles: [], transcript: [], skillCatalog: [], conversationId: null, conversationTitle: "文档研究",
@@ -23,11 +23,23 @@
         pickerLoading: false, pickerVersion: 0, pickerController: null,
         controller: null, currentRun: null, backgroundRuns: new Map(), titleWatchers: new Map(), searchTimer: null, toastTimer: null,
         suggestionsController: null, suggestionsVersion: 0,
+        mermaidPreview: { svg: "", source: "", zoom: 1, baseWidth: 720 },
         followOutput: true, scrollFrame: null, hasStarted: false,
     };
     const COPY_ICON_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
     const CHECK_ICON_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>';
     const FOLLOW_UP_ARROW_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 7h10v10"/><path d="M7 17 17 7"/></svg>';
+    const CODE_ICON_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>';
+    const DIAGRAM_ICON_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><path d="M10 6.5h4a3.5 3.5 0 0 1 3.5 3.5v4"/></svg>';
+    const ZOOM_ICON_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>';
+    const DOWNLOAD_ICON_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>';
+    const MERMAID_SCRIPT_URL = "/ui/vendor/mermaid/mermaid.min.js";
+    const MERMAID_CACHE_LIMIT = 80;
+    const mermaidSvgCache = new Map();
+    const mermaidInFlight = new Map();
+    let mermaidLoadPromise = null;
+    let mermaidInitialized = false;
+    let mermaidRenderSeq = 0;
     const icon = name => { const node = document.createElement("i"); node.setAttribute("data-lucide", name); return node; };
     const refreshIcons = () => window.lucide?.createIcons({ attrs: { "stroke-width": 1.6, "aria-hidden": "true" } });
     const escapeHtml = value => String(value ?? "").replace(/[&<>"']/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]));
@@ -452,9 +464,47 @@
             return result;
         };
         const codeBlock = linesList => `<div class="code-block"><button type="button" class="code-copy-button" aria-label="复制代码" title="复制代码">${COPY_ICON_SVG}<span>复制</span></button><pre><code>${escapeHtml(linesList.join("\n"))}</code></pre></div>`;
+        const mermaidBlock = linesList => {
+            const source = linesList.join("\n");
+            const cached = mermaidSvgCache.get(source);
+            const blockState = cached ? (cached.svg ? "ready" : "error") : "pending";
+            const viewMode = blockState === "error" ? "source" : "diagram";
+            const stageHtml = blockState === "ready"
+                ? cached.svg
+                : '<div class="mermaid-loading">正在渲染 Mermaid 图表…</div>';
+            const readyOnlyDisabled = blockState !== "ready" ? " disabled" : "";
+            return `<div class="mermaid-block" data-state="${blockState}" data-view="${viewMode}">`
+                + `<div class="mermaid-header">`
+                + `<span class="mermaid-label">${DIAGRAM_ICON_SVG}<span>Mermaid 图表</span></span>`
+                + `<div class="mermaid-actions">`
+                + `<button type="button" class="mermaid-action-btn" data-mermaid-action="toggle" aria-pressed="false" title="查看源码"${readyOnlyDisabled}>${CODE_ICON_SVG}<span>源码</span></button>`
+                + `<button type="button" class="mermaid-action-btn" data-mermaid-action="zoom" title="放大查看"${readyOnlyDisabled}>${ZOOM_ICON_SVG}<span>放大</span></button>`
+                + `<button type="button" class="mermaid-action-btn" data-mermaid-action="download" title="下载 SVG"${readyOnlyDisabled}>${DOWNLOAD_ICON_SVG}<span>下载 SVG</span></button>`
+                + `<button type="button" class="mermaid-action-btn" data-mermaid-action="copy" aria-label="复制 Mermaid 源码" title="复制源码">${COPY_ICON_SVG}<span>复制</span></button>`
+                + `</div></div>`
+                + `<div class="mermaid-stage" data-mermaid-stage${blockState === "ready" ? ' title="点击放大查看"' : ""}>${stageHtml}</div>`
+                + `<div class="mermaid-source"><pre><code>${escapeHtml(source)}</code></pre></div>`
+                + `<div class="mermaid-error${blockState === "error" ? "" : " hidden"}">图表语法暂无法渲染，已自动展示源码</div>`
+                + `</div>`;
+        };
+        let fenceLang = "";
         for (let i = 0; i < lines.length; i++) {
             const line = lines[i];
-            if (/^\s*```/.test(line)) { flush(); if (fence) { html.push(codeBlock(fence)); fence = null; } else fence = []; continue; }
+            if (!fence && /^\s*```/.test(line)) {
+                flush();
+                const match = line.match(/^\s*```([^\s`]*)/);
+                fenceLang = (match?.[1] || "").trim().toLowerCase();
+                fence = [];
+                continue;
+            }
+            if (fence && /^\s*```\s*$/.test(line)) {
+                flush();
+                if (fenceLang === "mermaid" && fence.join("\n").trim()) html.push(mermaidBlock(fence));
+                else html.push(codeBlock(fence));
+                fence = null;
+                fenceLang = "";
+                continue;
+            }
             if (fence) { fence.push(line); continue; }
             if (!line.trim()) { flush(); continue; }
             if (line.includes("|") && i + 1 < lines.length && /^\s*\|?\s*:?-{3,}:?\s*\|/.test(lines[i + 1])) {
@@ -487,8 +537,237 @@
             if (line.startsWith("> ")) { flush(); html.push(`<blockquote>${inline(line.slice(2))}</blockquote>`); continue; }
             if (list.length) flush(); paragraph.push(line);
         }
-        flush(); if (fence) html.push(codeBlock(fence));
+        flush();
+        if (fence) {
+            if (!streaming && fenceLang === "mermaid" && fence.join("\n").trim()) html.push(mermaidBlock(fence));
+            else html.push(codeBlock(fence));
+        }
         return html.join("");
+    }
+    function setMermaidCache(source, entry) {
+        if (mermaidSvgCache.has(source)) mermaidSvgCache.delete(source);
+        mermaidSvgCache.set(source, entry);
+        if (mermaidSvgCache.size > MERMAID_CACHE_LIMIT) {
+            const oldestKey = mermaidSvgCache.keys().next().value;
+            if (oldestKey !== undefined) mermaidSvgCache.delete(oldestKey);
+        }
+    }
+    function initMermaid(lib) {
+        if (mermaidInitialized || !lib || typeof lib.initialize !== "function") return lib;
+        lib.initialize({
+            startOnLoad: false,
+            securityLevel: "strict",
+            suppressErrorRendering: true,
+            theme: "base",
+            fontFamily: 'Nunito, "Microsoft YaHei", "PingFang SC", sans-serif',
+            themeVariables: {
+                fontSize: "14px",
+                background: "#ffffff",
+                primaryColor: "#eaf1e9",
+                primaryTextColor: "#24382e",
+                primaryBorderColor: "#8ea997",
+                secondaryColor: "#f4f6f2",
+                secondaryTextColor: "#24382e",
+                secondaryBorderColor: "#cbd5ca",
+                tertiaryColor: "#fcfdfa",
+                tertiaryTextColor: "#24382e",
+                tertiaryBorderColor: "#cbd5ca",
+                lineColor: "#506c5c",
+                textColor: "#24382e",
+                mainBkg: "#eaf1e9",
+                nodeBorder: "#7a9a86",
+                clusterBkg: "#f6f8f4",
+                clusterBorder: "#cbd5ca",
+                edgeLabelBackground: "#fcfdfa",
+                actorBkg: "#eaf1e9",
+                actorBorder: "#7a9a86",
+                actorTextColor: "#24382e",
+                signalColor: "#355343",
+                signalTextColor: "#24382e",
+                noteBkgColor: "#f7f5e8",
+                noteBorderColor: "#d3caa3",
+                noteTextColor: "#3b3722",
+            },
+            flowchart: { htmlLabels: true, curve: "basis", useMaxWidth: true },
+            sequence: { useMaxWidth: true },
+        });
+        mermaidInitialized = true;
+        return lib;
+    }
+    function ensureMermaid() {
+        if (window.mermaid && typeof window.mermaid.render === "function") {
+            return Promise.resolve(initMermaid(window.mermaid));
+        }
+        if (mermaidLoadPromise) return mermaidLoadPromise;
+        mermaidLoadPromise = new Promise((resolve, reject) => {
+            const existing = document.querySelector(`script[src="${MERMAID_SCRIPT_URL}"]`);
+            if (existing) {
+                if (window.mermaid && typeof window.mermaid.render === "function") {
+                    resolve(initMermaid(window.mermaid));
+                    return;
+                }
+                existing.addEventListener("load", () => {
+                    if (window.mermaid && typeof window.mermaid.render === "function") resolve(initMermaid(window.mermaid));
+                    else { mermaidLoadPromise = null; reject(new Error("Mermaid 初始化失败")); }
+                }, { once: true });
+                existing.addEventListener("error", () => { mermaidLoadPromise = null; reject(new Error("Mermaid 脚本加载失败")); }, { once: true });
+                return;
+            }
+            const script = document.createElement("script");
+            script.src = MERMAID_SCRIPT_URL;
+            script.async = true;
+            script.onload = () => {
+                if (window.mermaid && typeof window.mermaid.render === "function") resolve(initMermaid(window.mermaid));
+                else { mermaidLoadPromise = null; reject(new Error("Mermaid 初始化失败")); }
+            };
+            script.onerror = () => {
+                script.remove();
+                mermaidLoadPromise = null;
+                reject(new Error("Mermaid 脚本加载失败"));
+            };
+            document.head.append(script);
+        });
+        return mermaidLoadPromise;
+    }
+    function renderMermaidSource(source) {
+        if (mermaidSvgCache.has(source)) return Promise.resolve(mermaidSvgCache.get(source));
+        if (mermaidInFlight.has(source)) return mermaidInFlight.get(source);
+        const task = (async () => {
+            const renderId = `xijuan-mermaid-${++mermaidRenderSeq}`;
+            try {
+                const lib = await ensureMermaid();
+                const rendered = await lib.render(renderId, source);
+                const svg = typeof rendered === "string" ? rendered : rendered?.svg;
+                document.getElementById(`d${renderId}`)?.remove();
+                if (!svg || typeof svg !== "string") throw new Error("空 SVG 输出");
+                const entry = { svg, error: null };
+                setMermaidCache(source, entry);
+                return entry;
+            } catch (error) {
+                document.getElementById(`d${renderId}`)?.remove();
+                const entry = { svg: null, error: error?.message || "渲染失败" };
+                setMermaidCache(source, entry);
+                return entry;
+            } finally {
+                mermaidInFlight.delete(source);
+            }
+        })();
+        mermaidInFlight.set(source, task);
+        return task;
+    }
+    function applyMermaidResult(block, entry) {
+        if (!block?.isConnected) return;
+        const stage = block.querySelector("[data-mermaid-stage]");
+        const errorBox = block.querySelector(".mermaid-error");
+        const readyButtons = block.querySelectorAll('[data-mermaid-action="toggle"], [data-mermaid-action="zoom"], [data-mermaid-action="download"]');
+        if (entry?.svg) {
+            block.dataset.state = "ready";
+            if (!block.dataset.view) block.dataset.view = "diagram";
+            if (stage) {
+                stage.innerHTML = entry.svg;
+                stage.setAttribute("title", "点击放大查看");
+            }
+            errorBox?.classList.add("hidden");
+            readyButtons.forEach(button => { button.disabled = false; });
+        } else {
+            block.dataset.state = "error";
+            block.dataset.view = "source";
+            if (stage) {
+                stage.replaceChildren();
+                stage.removeAttribute("title");
+            }
+            errorBox?.classList.remove("hidden");
+            readyButtons.forEach(button => { button.disabled = true; });
+        }
+    }
+    function hydrateMermaidBlocks(container, run = null) {
+        if (!container) return;
+        const pending = [...container.querySelectorAll('.mermaid-block[data-state="pending"]')];
+        if (!pending.length) return;
+        for (const block of pending) {
+            const source = block.querySelector(".mermaid-source pre code")?.textContent || "";
+            if (!source.trim()) {
+                applyMermaidResult(block, { svg: null, error: "空图表" });
+                continue;
+            }
+            renderMermaidSource(source).then(entry => {
+                applyMermaidResult(block, entry);
+                if (run) scrollToBottom(false, run);
+            });
+        }
+    }
+    function toggleMermaidView(block) {
+        if (!block || block.dataset.state !== "ready") return;
+        const nextView = block.dataset.view === "source" ? "diagram" : "source";
+        block.dataset.view = nextView;
+        const toggleButton = block.querySelector('[data-mermaid-action="toggle"]');
+        if (toggleButton) {
+            const showingSource = nextView === "source";
+            toggleButton.setAttribute("aria-pressed", String(showingSource));
+            toggleButton.setAttribute("title", showingSource ? "查看图表" : "查看源码");
+            toggleButton.innerHTML = showingSource
+                ? `${DIAGRAM_ICON_SVG}<span>图表</span>`
+                : `${CODE_ICON_SVG}<span>源码</span>`;
+        }
+    }
+    function serializeMermaidSvg(svgNode) {
+        const clone = svgNode.cloneNode(true);
+        if (!clone.getAttribute("xmlns")) clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+        if (!clone.getAttribute("xmlns:xlink")) clone.setAttribute("xmlns:xlink", "http://www.w3.org/1999/xlink");
+        clone.style.backgroundColor = "#ffffff";
+        return `<?xml version="1.0" encoding="UTF-8"?>\n${clone.outerHTML}`;
+    }
+    function downloadMermaidSvg(svgNode) {
+        if (!svgNode) return;
+        const svgContent = serializeMermaidSvg(svgNode);
+        const blob = new Blob([svgContent], { type: "image/svg+xml;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        const stamp = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
+        link.href = url;
+        link.download = `析卷-图表-${stamp}.svg`;
+        document.body.append(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        toast("SVG 图表已下载");
+    }
+    function measureSvgBaseWidth(svgNode) {
+        const viewBox = svgNode?.getAttribute?.("viewBox");
+        if (viewBox) {
+            const parts = viewBox.trim().split(/[\s,]+/).map(Number);
+            if (parts.length === 4 && Number.isFinite(parts[2]) && parts[2] > 0) return Math.max(320, Math.min(1800, parts[2]));
+        }
+        const rectWidth = svgNode?.getBoundingClientRect?.().width || 0;
+        return rectWidth > 80 ? rectWidth : 720;
+    }
+    function applyMermaidPreviewZoom(zoom) {
+        const clamped = Math.max(0.5, Math.min(3, Math.round(zoom * 100) / 100));
+        state.mermaidPreview.zoom = clamped;
+        els["mermaid-zoom-reset"].textContent = `${Math.round(clamped * 100)}%`;
+        els["mermaid-zoom-out"].disabled = clamped <= 0.5;
+        els["mermaid-zoom-in"].disabled = clamped >= 3;
+        const svg = els["mermaid-preview-canvas"].querySelector("svg");
+        if (svg) {
+            svg.style.width = `${Math.round(state.mermaidPreview.baseWidth * clamped)}px`;
+            svg.style.height = "auto";
+            svg.style.maxWidth = "none";
+        }
+    }
+    function openMermaidPreview(block) {
+        if (!block || block.dataset.state !== "ready") return;
+        const svgNode = block.querySelector("[data-mermaid-stage] svg");
+        const source = block.querySelector(".mermaid-source pre code")?.textContent || "";
+        if (!svgNode || !els["mermaid-preview-dialog"]) return;
+        const clone = svgNode.cloneNode(true);
+        state.mermaidPreview.svg = clone.outerHTML;
+        state.mermaidPreview.source = source;
+        state.mermaidPreview.baseWidth = measureSvgBaseWidth(svgNode);
+        els["mermaid-preview-canvas"].replaceChildren(clone);
+        applyMermaidPreviewZoom(1);
+        els["mermaid-preview-dialog"].classList.remove("is-closing");
+        els["mermaid-preview-dialog"].showModal();
+        refreshIcons();
     }
     function renderStreamingAnswer(run, { final = false } = {}) {
         if (!run?.view?.answer) return;
@@ -505,6 +784,7 @@
         run.view.answer.classList.add("rendered");
         run.renderedAnswerText = text;
         run.renderedAnswerFinal = final;
+        hydrateMermaidBlocks(run.view.answer, run);
     }
     function scheduleAnswerRender(run) {
         if (!run || run.replaying || run.finalized || run.discarded || run.renderScheduled) return;
@@ -546,13 +826,16 @@
             await writeClipboardText(text);
             if (button) {
                 clearTimeout(button._copyTimer);
+                if (button._copyDefaultHtml === undefined) button._copyDefaultHtml = button.innerHTML;
+                if (button._copyDefaultAria === undefined) button._copyDefaultAria = button.getAttribute("aria-label") || "";
                 button.dataset.copied = "true";
                 button.setAttribute("aria-label", "已复制代码");
                 button.innerHTML = `${CHECK_ICON_SVG}<span>已复制</span>`;
                 button._copyTimer = setTimeout(() => {
                     delete button.dataset.copied;
-                    button.setAttribute("aria-label", "复制代码");
-                    button.innerHTML = `${COPY_ICON_SVG}<span>复制</span>`;
+                    if (button._copyDefaultAria) button.setAttribute("aria-label", button._copyDefaultAria);
+                    else button.removeAttribute("aria-label");
+                    button.innerHTML = button._copyDefaultHtml;
                 }, 1800);
             }
             toast("代码已复制");
@@ -768,6 +1051,7 @@
                     const { bubble } = createMessage("assistant", text);
                     bubble.classList.add("answer-text", "rendered");
                     bubble.innerHTML = renderAnswer(text);
+                    hydrateMermaidBlocks(bubble);
                     if (event.outcome) {
                         const outcome = document.createElement("div"); outcome.className = "saved-outcome";
                         outcome.textContent = redactImageData(event.outcome); bubble.append(outcome);
@@ -1520,10 +1804,27 @@
         clearTimeout(state.searchTimer); state.pickerController?.abort(); ++state.pickerVersion; state.pickerLoading = false;
         els.question.focus();
     });
-    for (const dialog of [els["file-picker"], els["new-chat-dialog"]]) {
+    for (const dialog of [els["file-picker"], els["new-chat-dialog"], els["mermaid-preview-dialog"]]) {
+        if (!dialog) continue;
         dialog.addEventListener("cancel", event => { event.preventDefault(); closeDialog(dialog); });
         dialog.addEventListener("click", event => { if (event.target === dialog) { const r = dialog.getBoundingClientRect(); if (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom) closeDialog(dialog); } });
     }
+    els["close-mermaid-preview"]?.addEventListener("click", () => closeDialog(els["mermaid-preview-dialog"]));
+    els["mermaid-zoom-out"]?.addEventListener("click", () => applyMermaidPreviewZoom(state.mermaidPreview.zoom - 0.25));
+    els["mermaid-zoom-in"]?.addEventListener("click", () => applyMermaidPreviewZoom(state.mermaidPreview.zoom + 0.25));
+    els["mermaid-zoom-reset"]?.addEventListener("click", () => applyMermaidPreviewZoom(1));
+    els["mermaid-preview-download"]?.addEventListener("click", () => {
+        const svg = els["mermaid-preview-canvas"]?.querySelector("svg");
+        if (svg) downloadMermaidSvg(svg);
+    });
+    els["mermaid-preview-copy"]?.addEventListener("click", () => {
+        if (state.mermaidPreview.source) copyCodeBlock(state.mermaidPreview.source, els["mermaid-preview-copy"]);
+    });
+    els["mermaid-preview-canvas"]?.addEventListener("wheel", event => {
+        if (!event.ctrlKey && !event.metaKey) return;
+        event.preventDefault();
+        applyMermaidPreviewZoom(state.mermaidPreview.zoom + (event.deltaY < 0 ? 0.2 : -0.2));
+    }, { passive: false });
     els["new-chat"].addEventListener("click", () => {
         if (!state.hasStarted && !els.question.value.trim() && !state.conversationFiles.length) { clearConversation(); return; }
         els["new-chat-dialog"].showModal();
@@ -1534,7 +1835,7 @@
     els["toggle-rail"].addEventListener("click", () => toggleRail(!document.body.classList.contains("rail-open")));
     for (const id of ["close-rail", "rail-backdrop"]) els[id].addEventListener("click", () => { toggleRail(false); els["toggle-rail"].focus(); });
     document.addEventListener("keydown", event => {
-        if (!document.body.classList.contains("rail-open") || els["file-picker"].open || els["new-chat-dialog"].open) return;
+        if (!document.body.classList.contains("rail-open") || els["file-picker"].open || els["new-chat-dialog"].open || els["mermaid-preview-dialog"]?.open) return;
         if (event.key === "Escape") { toggleRail(false); els["toggle-rail"].focus(); }
         if (event.key === "Tab") {
             const focusable = [...els["reference-panel"].querySelectorAll('button:not(:disabled), a[href], summary')].filter(el => el.getClientRects().length);
@@ -1555,6 +1856,26 @@
     }));
     els["export-chat"].addEventListener("click", exportConversation);
     els["chat-inner"].addEventListener("click", event => {
+        const mermaidButton = event.target?.closest?.("[data-mermaid-action]");
+        if (mermaidButton) {
+            const block = mermaidButton.closest(".mermaid-block");
+            if (!block) return;
+            const action = mermaidButton.dataset.mermaidAction;
+            if (action === "toggle") toggleMermaidView(block);
+            else if (action === "zoom") openMermaidPreview(block);
+            else if (action === "download") downloadMermaidSvg(block.querySelector("[data-mermaid-stage] svg"));
+            else if (action === "copy") {
+                const source = block.querySelector(".mermaid-source pre code")?.textContent || "";
+                copyCodeBlock(source, mermaidButton);
+            }
+            return;
+        }
+        const mermaidStage = event.target?.closest?.("[data-mermaid-stage]");
+        if (mermaidStage) {
+            const block = mermaidStage.closest(".mermaid-block");
+            if (block?.dataset.state === "ready") openMermaidPreview(block);
+            return;
+        }
         const copyButton = event.target?.closest?.(".code-copy-button");
         if (copyButton) {
             const code = copyButton.closest(".code-block")?.querySelector("pre code");

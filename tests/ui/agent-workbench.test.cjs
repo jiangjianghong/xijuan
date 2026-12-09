@@ -14,7 +14,7 @@ function setup() {
   w.matchMedia = () => ({ matches: false, addEventListener() {} });
   w.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
   w.HTMLDialogElement.prototype.close = function () { this.open = false; this.dispatchEvent(new w.Event('close')); };
-  w.eval(script.replace(/\}\)\(\);\s*$/, 'window.agentTest = { state, els, handleEvent, createAssistantMessage, renderReferences, renderAnswer, formatDuration, tokenUsageSummary, submit, clearConversation, consumeStream, loadFiles, loadConversations, loadConversation, loadSkillCatalog, saveConversationTitle, watchConversationTitle, renderConversationList, addSelectedFiles, syncComposer, removeFile }; })();'));
+  w.eval(script.replace(/\}\)\(\);\s*$/, 'window.agentTest = { state, els, handleEvent, createAssistantMessage, renderReferences, renderAnswer, hydrateMermaidBlocks, formatDuration, tokenUsageSummary, submit, clearConversation, consumeStream, loadFiles, loadConversations, loadConversation, loadSkillCatalog, saveConversationTitle, watchConversationTitle, renderConversationList, addSelectedFiles, syncComposer, removeFile }; })();'));
   return { dom, w, ...w.agentTest };
 }
 const file = (id, name = `研究文档${id}.pdf`) => ({ file_id: id, file_name: name, create_time: '2026-11-17T10:00:00' });
@@ -1000,5 +1000,143 @@ test('历史对话回放仅在最新完成轮次展示已持久化的推荐追�
     assert.deepEqual([...sections[0].querySelectorAll('.follow-up-item')].map(btn => btn.dataset.question), ['最新推荐A', '最新推荐B']);
     assert.equal(sections[0].querySelector('.follow-up-item').disabled, false);
     assert.doesNotMatch(x.els['chat-inner'].textContent, /旧轮推荐应隐藏/);
+  } finally { x.dom.window.close(); }
+});
+
+test('Mermaid 围栏流式防闪烁、严格安全渲染、缓存复用与源码切换/复制/放大/下载 SVG', async () => {
+  const x = setup();
+  try {
+    let initConfig = null;
+    let renderCalls = 0;
+    x.w.mermaid = {
+      initialize(cfg) { initConfig = cfg; },
+      async render(id, code) {
+        renderCalls += 1;
+        return { svg: `<svg id="${id}" viewBox="0 0 600 320"><text>${code.split('\n')[0]}</text></svg>` };
+      },
+    };
+    let copiedText = null;
+    Object.defineProperty(x.w.navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: async text => { copiedText = text; } },
+    });
+    let downloadedBlobParts = null;
+    x.w.Blob = class { constructor(parts) { downloadedBlobParts = parts; } };
+    x.w.URL.createObjectURL = () => 'blob:mermaid-svg';
+    x.w.URL.revokeObjectURL = () => {};
+
+    const streamStarted = deferred();
+    let streamController;
+    const liveResponse = new Response(new ReadableStream({ start(controller) {
+      streamController = controller;
+      streamStarted.resolve();
+    } }), { headers: { 'Content-Type': 'text/event-stream' } });
+    const emit = event => streamController.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`));
+    x.state.conversationFiles = [file('a')];
+    x.els.question.value = '画出审批流程图';
+    x.w.fetch = async url => {
+      if (url === '/agent/stream') return liveResponse;
+      return Response.json({ items: [], total: 0, page: 1, page_size: 30 });
+    };
+
+    const request = x.submit({ preventDefault() {} });
+    await streamStarted.promise;
+
+    // 1. 未闭合的 mermaid 围栏流式期间按普通代码块展示，不触发渲染
+    emit({ type: 'token', text: '审批流程如下：\n\n```mermaid\nflowchart TD\nA["提交"] --> B["审批"]' });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(renderCalls, 0);
+    assert.equal(x.els['chat-inner'].querySelectorAll('.mermaid-block').length, 0);
+    assert.equal(x.els['chat-inner'].querySelectorAll('.code-block').length, 1);
+
+    // 2. 围栏闭合后触发严格模式渲染
+    emit({ type: 'token', text: '\n```\n' });
+    await new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(renderCalls, 1);
+    assert.equal(initConfig.securityLevel, 'strict');
+    assert.equal(initConfig.startOnLoad, false);
+    assert.equal(initConfig.suppressErrorRendering, true);
+
+    // 3. 后续追加正文时命中 SVG 缓存，不再重复调用 mermaid.render()
+    emit({ type: 'token', text: '\n补充说明：需要两级复核。' });
+    emit({ type: 'done' });
+    streamController.close();
+    await request;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(renderCalls, 1);
+
+    const block = x.els['chat-inner'].querySelector('.mermaid-block');
+    assert.ok(block);
+    assert.equal(block.dataset.state, 'ready');
+    assert.equal(block.dataset.view, 'diagram');
+    assert.ok(block.querySelector('[data-mermaid-stage] svg'));
+
+    // 4. 切换查看源码 / 查看图表
+    const toggleBtn = block.querySelector('[data-mermaid-action="toggle"]');
+    toggleBtn.click();
+    assert.equal(block.dataset.view, 'source');
+    assert.equal(toggleBtn.getAttribute('aria-pressed'), 'true');
+    assert.match(toggleBtn.textContent, /图表/);
+    toggleBtn.click();
+    assert.equal(block.dataset.view, 'diagram');
+    assert.equal(toggleBtn.getAttribute('aria-pressed'), 'false');
+
+    // 5. 复制 Mermaid 源码
+    const copyBtn = block.querySelector('[data-mermaid-action="copy"]');
+    copyBtn.click();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(copiedText, 'flowchart TD\nA["提交"] --> B["审批"]');
+    assert.equal(copyBtn.dataset.copied, 'true');
+
+    // 6. 点击放大预览与缩放控制
+    block.querySelector('[data-mermaid-action="zoom"]').click();
+    assert.equal(x.els['mermaid-preview-dialog'].open, true);
+    assert.equal(x.els['mermaid-zoom-reset'].textContent, '100%');
+    x.els['mermaid-zoom-in'].click();
+    assert.equal(x.els['mermaid-zoom-reset'].textContent, '125%');
+    assert.equal(x.els['mermaid-preview-canvas'].querySelector('svg').style.width, '750px');
+    x.els['mermaid-zoom-out'].click();
+    assert.equal(x.els['mermaid-zoom-reset'].textContent, '100%');
+    x.els['close-mermaid-preview'].click();
+
+    // 7. 下载 SVG
+    block.querySelector('[data-mermaid-action="download"]').click();
+    assert.ok(downloadedBlobParts);
+    const svgFile = downloadedBlobParts.join('');
+    assert.match(svgFile, /^<\?xml version="1\.0" encoding="UTF-8"\?>/);
+    assert.match(svgFile, /xmlns="http:\/\/www\.w3\.org\/2000\/svg"/);
+    assert.equal(x.els.toast.textContent, 'SVG 图表已下载');
+  } finally { x.dom.window.close(); }
+});
+
+test('Mermaid 语法解析失败时优雅降级为源码展示并保留复制功能', async () => {
+  const x = setup();
+  try {
+    x.w.mermaid = {
+      initialize() {},
+      async render() { throw new Error('Syntax error in text'); },
+    };
+    const view = x.createAssistantMessage();
+    view.answer.innerHTML = x.renderAnswer('```mermaid\ninvalid syntax --->\n```');
+    x.hydrateMermaidBlocks(view.answer);
+    await new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => setImmediate(resolve));
+
+    const block = view.answer.querySelector('.mermaid-block');
+    assert.ok(block);
+    assert.equal(block.dataset.state, 'error');
+    assert.equal(block.dataset.view, 'source');
+    assert.equal(block.querySelector('.mermaid-error').classList.contains('hidden'), false);
+    assert.equal(block.querySelector('[data-mermaid-action="toggle"]').disabled, true);
+    assert.equal(block.querySelector('[data-mermaid-action="zoom"]').disabled, true);
+    assert.equal(block.querySelector('[data-mermaid-action="download"]').disabled, true);
+    assert.equal(block.querySelector('[data-mermaid-action="copy"]').disabled, false);
+    assert.equal(block.querySelector('.mermaid-source pre code').textContent, 'invalid syntax --->');
+
+    // 确认样式表显式覆盖全局 svg 18px 尺寸并清除节点内 p 的外边距
+    const css = fs.readFileSync(path.join(__dirname, '../../ui/css/agent.css'), 'utf8');
+    assert.match(css, /\.mermaid-stage\s*>\s*svg\s*\{[^}]*width:\s*100%/);
+    assert.match(css, /\.mermaid-stage\s+svg\s+p[^{]*\{[^}]*margin:\s*0/);
   } finally { x.dom.window.close(); }
 });
