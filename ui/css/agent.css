@@ -181,6 +181,7 @@ summary::-webkit-details-marker { display: none; }
 .answer-text ul, .answer-text ol { padding-left: 23px; margin: 12px 0 18px; }
 .answer-text li { margin: 5px 0; }
 .answer-text blockquote { margin: 16px 0; padding: 4px 16px; border-left: 2px solid var(--control); color: var(--muted); }
+.answer-text hr { margin: 20px 0; border: 0; border-top: 1px solid var(--line); }
 .answer-text strong { font-weight: 700; }
 .answer-text code { padding: 2px 5px; border-radius: 4px; background: var(--raised); font-size: 12px; }
 .answer-text .answer-table { max-width: 100%; overflow-x: auto; margin: 18px 0; }

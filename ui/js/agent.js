@@ -261,15 +261,14 @@
         const elapsed = document.createElement("span"); elapsed.className = "elapsed";
         progress.append(bars, progressText, elapsed);
         const answer = document.createElement("div"); answer.className = "answer-text";
-        const answerNode = document.createTextNode(""); answer.append(answerNode);
         const evidence = document.createElement("div"); evidence.className = "evidence";
-        const evidenceDetails = document.createElement("details"); evidenceDetails.className = "research-evidence"; evidenceDetails.open = true;
+        const evidenceDetails = document.createElement("details"); evidenceDetails.className = "research-evidence"; evidenceDetails.open = false;
         const evidenceSummary = document.createElement("summary"); evidenceSummary.append(icon("route"), document.createTextNode("研究过程"));
         const evidenceCount = document.createElement("span"); evidenceCount.className = "evidence-count"; evidenceSummary.append(evidenceCount);
         evidenceSummary.addEventListener("click", () => { view.evidenceTouched = true; });
         evidenceDetails.append(evidenceSummary, evidence);
         view.bubble.replaceChildren(progress, evidenceDetails, answer);
-        Object.assign(view, { answer, answerNode, evidence, evidenceDetails, evidenceCount, progress, progressText, elapsed, thinkingRounds: new Map() });
+        Object.assign(view, { answer, evidence, evidenceDetails, evidenceCount, progress, progressText, elapsed, thinkingRounds: new Map() });
         return view;
     }
     function setRunPhase(run, text) { if (run.view.progressText) run.view.progressText.textContent = text; }
@@ -285,7 +284,18 @@
         const round = event.round ?? 0;
         let segment = view.thinkingRounds.get(round);
         if (!segment) { segment = document.createElement("div"); segment.className = "thinking-round"; view.thinkingRounds.set(round, segment); view.thinkingBody.append(segment); }
-        segment.textContent += redactImageData(event.text || ""); scrollToBottom(false, run);
+        const text = redactImageData(event.text || "");
+        if (event.separate && segment.textContent && !segment.textContent.endsWith("\n")) segment.textContent += "\n\n";
+        segment.textContent += text; scrollToBottom(false, run);
+    }
+    function archiveInterimAnswerToThinking(run, round) {
+        if (!run?.answerText) return;
+        const interim = run.answerText.trim();
+        run.answerText = "";
+        run.answerRound = null;
+        run.renderScheduled = false;
+        renderStreamingAnswer(run, { final: false });
+        if (interim) appendThinking(run, { round: round ?? 0, text: interim, separate: true });
     }
     function appendSkillActivation(run, skill) {
         if (!skill || typeof skill !== "object") return;
@@ -382,7 +392,9 @@
             retry.addEventListener("click", () => { if (state.controller) return; els.question.value = run.question; resizeQuestion(); syncComposer(); els.composer.requestSubmit(); });
             note.append(retry);
         }
-        run.view.evidence.append(note); refreshIcons(); scrollToBottom(false, run);
+        run.view.evidence.append(note);
+        if (!run.view.evidenceTouched) run.view.evidenceDetails.open = true;
+        refreshIcons(); scrollToBottom(false, run);
     }
     // 阅读旧消息时保留当前位置；只在用户跟随输出时滚动，合并同一帧的 token 更新。
     function scrollToBottom(force = false, run = null) {
@@ -395,14 +407,15 @@
         });
     }
     // 只解析常用 Markdown 结构；所有模型文本先转义，绝不执行原始 HTML。
-    function renderAnswer(text) {
+    function renderAnswer(text, { streaming = false } = {}) {
+        const rawText = String(text).replace(/\r\n/g, "\n");
         const inline = value => {
             const code = [];
             let escaped = escapeHtml(value).replace(/`([^`]+)`/g, (_, content) => { code.push(`<code>${content}</code>`); return `\u0000${code.length - 1}\u0000`; });
             escaped = escaped.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
             return escaped.replace(/\u0000(\d+)\u0000/g, (_, index) => code[Number(index)] || "");
         };
-        const lines = String(text).replace(/\r\n/g, "\n").split("\n");
+        const lines = rawText.split("\n");
         const html = []; let paragraph = [], list = [], listTag = "", fence = null;
         const flush = () => {
             if (paragraph.length) { html.push(`<p>${paragraph.map(inline).join("<br>")}</p>`); paragraph = []; }
@@ -435,13 +448,27 @@
                 flush(); const start = i; const headings = cells(line); const separators = cells(lines[++i]);
                 const rows = [];
                 while (i + 1 < lines.length && lines[i + 1].includes("|") && lines[i + 1].trim()) rows.push(cells(lines[++i]));
-                if (separators.length !== headings.length || !separators.every(cell => /^:?-{3,}:?$/.test(cell)) || rows.some(row => row.length !== headings.length)) {
+                const atTrailingLine = streaming && i === lines.length - 1 && !rawText.endsWith("\n");
+                const validSeparators = separators.length === headings.length && separators.every(cell => /^:?-{3,}:?$/.test(cell));
+                if (!validSeparators) {
+                    const partialSeparator = atTrailingLine && !rows.length && separators.length <= headings.length
+                        && separators.slice(0, -1).every(cell => /^:?-{3,}:?$/.test(cell))
+                        && /^:?-*:?$/.test(separators.at(-1) || "");
+                    if (partialSeparator) { paragraph.push(lines[start], lines[i]); continue; }
+                    html.push(`<pre>${escapeHtml(lines.slice(start, i + 1).join("\n"))}</pre>`); continue;
+                }
+                const completedRows = atTrailingLine && rows.length ? rows.slice(0, -1) : rows;
+                const trailingRow = atTrailingLine && rows.length ? rows.at(-1) : null;
+                const invalidRow = completedRows.some(row => row.length !== headings.length)
+                    || (trailingRow ? trailingRow.length > headings.length : false);
+                if (invalidRow) {
                     html.push(`<pre>${escapeHtml(lines.slice(start, i + 1).join("\n"))}</pre>`); continue;
                 }
                 html.push(`<div class="answer-table"><table><thead><tr>${headings.map(cell => `<th scope="col">${inline(cell)}</th>`).join("")}</tr></thead><tbody>${rows.map(row => `<tr>${headings.map((_, index) => `<td>${inline(row[index] || "")}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`); continue;
             }
             const heading = line.match(/^(#{1,6})\s+(.+)$/);
             if (heading) { flush(); const level = Math.min(4, heading[1].length + 1); html.push(`<h${level}>${inline(heading[2])}</h${level}>`); continue; }
+            if (/^\s*(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})$/.test(line)) { flush(); html.push("<hr>"); continue; }
             const item = line.match(/^\s*(?:([-*])|\d+[.)])\s+(.+)$/);
             if (item) { const tag = item[1] ? "ul" : "ol"; if (paragraph.length || (listTag && listTag !== tag)) flush(); listTag = tag; list.push(item[2]); continue; }
             if (line.startsWith("> ")) { flush(); html.push(`<blockquote>${inline(line.slice(2))}</blockquote>`); continue; }
@@ -450,6 +477,34 @@
         flush(); if (fence) html.push(`<pre><code>${escapeHtml(fence.join("\n"))}</code></pre>`);
         return html.join("");
     }
+    function renderStreamingAnswer(run, { final = false } = {}) {
+        if (!run?.view?.answer) return;
+        const text = run.answerText || "";
+        if (!text) {
+            run.view.answer.replaceChildren();
+            run.view.answer.classList.remove("rendered");
+            run.renderedAnswerText = "";
+            run.renderedAnswerFinal = final;
+            return;
+        }
+        if (run.renderedAnswerText === text && run.renderedAnswerFinal === final) return;
+        run.view.answer.innerHTML = renderAnswer(text, { streaming: !final });
+        run.view.answer.classList.add("rendered");
+        run.renderedAnswerText = text;
+        run.renderedAnswerFinal = final;
+    }
+    function scheduleAnswerRender(run) {
+        if (!run || run.replaying || run.finalized || run.discarded || run.renderScheduled) return;
+        run.renderScheduled = true;
+        const flush = () => {
+            run.renderScheduled = false;
+            if (run.finalized || run.discarded) return;
+            renderStreamingAnswer(run, { final: false });
+            scrollToBottom(false, run);
+        };
+        if (typeof queueMicrotask === "function") queueMicrotask(flush);
+        else Promise.resolve().then(flush);
+    }
     async function copyAnswer(text) {
         try { await navigator.clipboard.writeText(text); toast("回答已复制"); }
         catch { toast("无法访问剪贴板，请选中回答后复制"); }
@@ -457,9 +512,10 @@
     function finishAnswer(run) {
         if (run.finalized) return;
         run.finalized = true;
+        run.renderScheduled = false;
         const text = run.answerText ?? run.view.answer.textContent;
         if (text) {
-            run.view.answer.innerHTML = renderAnswer(text); run.view.answer.classList.add("rendered");
+            renderStreamingAnswer(run, { final: true });
             const actions = document.createElement("div"); actions.className = "answer-actions";
             const copy = document.createElement("button"); copy.type = "button"; copy.className = "quiet-button";
             copy.append(icon("copy"), document.createTextNode("复制回答")); copy.addEventListener("click", () => copyAnswer(text)); actions.append(copy);
@@ -520,17 +576,24 @@
             case "thinking": appendThinking(run, event); setRunPhase(run, "正在分析文档与证据"); break;
             case "token": {
                 const text = redactImageData(event.text || "");
+                const round = event.round ?? null;
+                if (run.answerText && round != null && run.answerRound != null && round !== run.answerRound && !run.answerText.endsWith("\n")) {
+                    run.answerText += "\n\n";
+                }
                 run.answerText = (run.answerText || "") + text;
-                run.view.answerNode.appendData(text);
+                if (round != null) run.answerRound = round;
+                scheduleAnswerRender(run);
                 setRunPhase(run, "正在整理回答"); scrollToBottom(false, run);
                 break;
             }
             case "tool_call_delta": {
+                archiveInterimAnswerToThinking(run, run.answerRound ?? event.round);
                 const card = createToolCard(run, { ...event, name: event.name_delta || "" });
                 if (event.name_delta) { card.name = (card.deltaName || "") + event.name_delta; card.deltaName = card.name; card.label.textContent = toolLabel(card.name); card.toolId.textContent = card.name; }
                 card.argsPre.textContent += redactImageData(event.arguments_delta || ""); break;
             }
             case "tool_call": {
+                archiveInterimAnswerToThinking(run, run.answerRound ?? event.round);
                 const card = createToolCard(run, event); if (event.tool_call_id) run.toolCards.set(event.tool_call_id, card);
                 card.label.textContent = toolLabel(event.name); card.toolId.textContent = event.name || ""; card.glyph.replaceChildren(icon(toolIcon(event.name)));
                 card.details.title = event.name || ""; card.argsPre.textContent = JSON.stringify(sanitizeEventValue(event.arguments || {}), null, 2);
@@ -951,6 +1014,9 @@
             const events = Array.isArray(data.history) ? [...data.history].sort((a, b) => Number(a.event_id) - Number(b.event_id)) : [];
             const replayRuns = new Map();
             for (const item of events) replayHistoryEvent(item, replayRuns);
+            for (const replayRun of replayRuns.values()) {
+                if (!replayRun.finalized && replayRun.answerText) renderStreamingAnswer(replayRun, { final: true });
+            }
             state.currentRun = null;
             state.renderedRun = null;
             state.controller = null;

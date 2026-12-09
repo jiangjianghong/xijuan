@@ -666,3 +666,130 @@ test('cancelled event records the partial answer with a stopped outcome', async 
     ]);
   } finally { x.dom.window.close(); }
 });
+
+test('流式生成过程中实时渲染 Markdown 且半截表格不闪烁', async () => {
+  const x = setup();
+  try {
+    const streamStarted = deferred();
+    let streamController;
+    const liveResponse = new Response(new ReadableStream({ start(controller) {
+      streamController = controller;
+      streamStarted.resolve();
+    } }), { headers: { 'Content-Type': 'text/event-stream' } });
+    const emit = event => streamController.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`));
+    x.state.conversationFiles = [file('a')];
+    x.els.question.value = '汇总关键数据';
+    x.w.fetch = async url => {
+      if (url === '/agent/stream') return liveResponse;
+      return Response.json({ items: [], total: 0, page: 1, page_size: 30 });
+    };
+
+    const request = x.submit({ preventDefault() {} });
+    await streamStarted.promise;
+
+    emit({ type: 'token', text: '## 核心结论\n\n**总额**：100 万元。\n- 第一项' });
+    await new Promise(resolve => setImmediate(resolve));
+    const answer = x.els['chat-inner'].querySelector('.answer-text');
+    assert.equal(answer.classList.contains('rendered'), true);
+    assert.equal(answer.querySelector('h3').textContent, '核心结论');
+    assert.equal(answer.querySelector('strong').textContent, '总额');
+    assert.equal(answer.querySelectorAll('li').length, 1);
+    assert.equal(x.els['chat-inner'].querySelectorAll('.answer-actions').length, 0);
+
+    emit({ type: 'token', text: '\n\n| 指标 | 2024 | 2025 |\n| --- |' });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(answer.querySelectorAll('pre').length, 0);
+
+    emit({ type: 'token', text: ' --- | --- |\n| 收入 | 100' });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(answer.querySelectorAll('pre').length, 0);
+    assert.equal(answer.querySelectorAll('table thead th').length, 3);
+    assert.deepEqual([...answer.querySelectorAll('table tbody td')].map(cell => cell.textContent), ['收入', '100', '']);
+
+    emit({ type: 'token', text: ' | 120 |' });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual([...answer.querySelectorAll('table tbody td')].map(cell => cell.textContent), ['收入', '100', '120']);
+
+    emit({ type: 'done' });
+    streamController.close();
+    await request;
+    assert.equal(x.els['chat-inner'].querySelectorAll('.answer-actions').length, 1);
+    assert.deepEqual([...answer.querySelectorAll('table tbody td')].map(cell => cell.textContent), ['收入', '100', '120']);
+  } finally { x.dom.window.close(); }
+});
+
+test('未终态历史轮次在回放结束后仍渲染已保存的 Markdown 正文', async () => {
+  const x = setup();
+  try {
+    x.w.fetch = async url => {
+      if (url === '/agent/conversations/conversation-incomplete') return Response.json({
+        conversation_id: 'conversation-incomplete', title: '未完成对话', title_edited: false, files: [],
+        history: [
+          { event_id: 1, turn_id: 'turn-1', type: 'message', payload: { role: 'user', text: '查看摘要', files: [] } },
+          { event_id: 2, turn_id: 'turn-1', type: 'token', payload: { text: '**已生成部分**内容' } },
+        ],
+      });
+      return Response.json({ items: [], total: 0, page: 1, page_size: 30 });
+    };
+
+    await x.loadConversation('conversation-incomplete');
+
+    const answer = x.els['chat-inner'].querySelector('.answer-text');
+    assert.equal(answer.classList.contains('rendered'), true);
+    assert.equal(answer.querySelector('strong').textContent, '已生成部分');
+    assert.equal(answer.textContent, '已生成部分内容');
+  } finally { x.dom.window.close(); }
+});
+
+test('研究过程默认折叠且出错时自动展开，工具调用前旁白归档到思考过程不破坏首标题', async () => {
+  const x = setup();
+  try {
+    x.state.conversationFiles = [file('a', 'Deepseek.pdf')];
+    x.els.question.value = '总结文档内容';
+    x.w.fetch = async url => {
+      if (url === '/agent/stream') return stream([
+        { type: 'token', round: 1, text: '我会先激活文档研究技能，再阅读该文档的结构和内容。' },
+        { type: 'tool_call_delta', round: 1, index: 0, id: 'call-skill', name_delta: 'activate_skill', arguments_delta: '{"name":"document-research"}' },
+        { type: 'tool_call', round: 1, index: 0, tool_call_id: 'call-skill', name: 'activate_skill', arguments: { name: 'document-research' } },
+        { type: 'skill_activated', skill: { name: 'document-research', description: '文档研究', allowed_tools: ['list_sections'] } },
+        { type: 'tool_result', round: 1, tool_call_id: 'call-skill', name: 'activate_skill', content: '{"activated":"document-research"}' },
+        { type: 'token', round: 2, text: '## 一、文档范围说明\n\n正文内容。\n\n---\n\n## 二、结论' },
+        { type: 'done' },
+      ]);
+      return Response.json({ items: [], total: 0, page: 1, page_size: 30 });
+    };
+
+    await x.submit({ preventDefault() {} });
+    const evidence = x.els['chat-inner'].querySelector('.research-evidence');
+    const thinking = x.els['chat-inner'].querySelector('.thinking-body');
+    const answer = x.els['chat-inner'].querySelector('.answer-text');
+    assert.equal(evidence.open, false);
+    assert.match(thinking.textContent, /我会先激活文档研究技能/);
+    assert.doesNotMatch(answer.textContent, /我会先激活文档研究技能/);
+    assert.deepEqual([...answer.querySelectorAll('h3')].map(node => node.textContent), ['一、文档范围说明', '二、结论']);
+    assert.equal(answer.querySelectorAll('hr').length, 1);
+    assert.equal(x.state.transcript.at(-1).text, '## 一、文档范围说明\n\n正文内容。\n\n---\n\n## 二、结论');
+
+    x.els.question.value = '触发错误展开研究过程';
+    x.w.fetch = async url => {
+      if (url === '/agent/stream') return stream([
+        { type: 'error', message: '模型超时' },
+      ]);
+      return Response.json({ items: [], total: 0, page: 1, page_size: 30 });
+    };
+    await x.submit({ preventDefault() {} });
+    const evidences = x.els['chat-inner'].querySelectorAll('.research-evidence');
+    assert.equal(evidences[1].open, true);
+  } finally { x.dom.window.close(); }
+});
+
+test('Markdown 水平分隔线渲染为 hr，不影响表格分隔线与代码块', () => {
+  const x = setup();
+  try {
+    const holder = x.w.document.createElement('div');
+    holder.innerHTML = x.renderAnswer('第一段\n\n---\n\n***\n\n___\n\n```\n---\n```\n\n| 列 | 值 |\n| --- | --- |\n| A | 1 |');
+    assert.equal(holder.querySelectorAll('hr').length, 3);
+    assert.equal(holder.querySelector('pre code').textContent, '---');
+    assert.equal(holder.querySelectorAll('table tbody td').length, 2);
+  } finally { x.dom.window.close(); }
+});
