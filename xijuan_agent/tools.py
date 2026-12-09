@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 from dataclasses import dataclass, field as dataclass_field
+from html.parser import HTMLParser
 from typing import Any
 
 import fitz
@@ -225,6 +226,137 @@ TOOL_DEFINITIONS_BY_NAME = {
     item["function"]["name"]: item for item in TOOL_DEFINITIONS
 }
 SHARED_TOOL_NAMES = frozenset({"web_search", "pdf_reader", "calculator"})
+
+
+_REDUNDANT_HTML_ATTR_RE = re.compile(
+    r"""\s+(?:style|class|width|height|align|valign|border|cellpadding|cellspacing|bgcolor)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)""",
+    re.IGNORECASE,
+)
+_UNIT_SPAN_ATTR_RE = re.compile(
+    r"""\s+(?:colspan|rowspan)\s*=\s*(?:"1"|'1'|1(?=\s|>))""",
+    re.IGNORECASE,
+)
+_TAG_GAP_RE = re.compile(r">\s+<")
+
+
+class _SimpleHTMLTableParser(HTMLParser):
+    """解析单个标准 HTML 表格，检测是否可无损转换为紧凑 Markdown 表格。"""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.table_depth = 0
+        self.top_table_count = 0
+        self.has_nested_table = False
+        self.has_span = False
+        self.has_unwrapped_cell = False
+        self.has_outside_text = False
+        self.in_tr = False
+        self.in_cell = False
+        self.rows: list[list[str]] = []
+        self._current_row: list[str] = []
+        self._cell_parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        name = tag.lower()
+        if name == "table":
+            if self.table_depth == 0:
+                self.top_table_count += 1
+            else:
+                self.has_nested_table = True
+            self.table_depth += 1
+        elif name == "tr" and self.table_depth == 1:
+            self.in_tr = True
+            self._current_row = []
+        elif name in {"td", "th"} and self.table_depth == 1:
+            if not self.in_tr:
+                self.has_unwrapped_cell = True
+            for attr_name, attr_val in attrs:
+                if attr_name.lower() in {"colspan", "rowspan"} and attr_val is not None:
+                    try:
+                        if int(attr_val.strip()) > 1:
+                            self.has_span = True
+                    except ValueError:
+                        self.has_span = True
+            self.in_cell = True
+            self._cell_parts = []
+        elif name == "br" and self.in_cell:
+            self._cell_parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        name = tag.lower()
+        if name == "table" and self.table_depth > 0:
+            self.table_depth -= 1
+        elif name in {"td", "th"} and self.in_cell and self.table_depth == 1:
+            self._current_row.append("".join(self._cell_parts))
+            self._cell_parts = []
+            self.in_cell = False
+        elif name == "tr" and self.in_tr and self.table_depth == 1:
+            if self._current_row:
+                self.rows.append(self._current_row)
+            self._current_row = []
+            self.in_tr = False
+
+    def handle_data(self, data: str) -> None:
+        if self.in_cell:
+            self._cell_parts.append(data)
+        elif self.table_depth == 0 and data.strip():
+            self.has_outside_text = True
+
+
+def _clean_markdown_cell(text: str) -> str:
+    lines = [" ".join(line.split()) for line in text.splitlines()]
+    lines = [line for line in lines if line]
+    merged = "<br>".join(lines)
+    return merged.replace("|", "\\|")
+
+
+def _strip_html_table_noise(raw_html: str) -> str:
+    cleaned = _REDUNDANT_HTML_ATTR_RE.sub("", raw_html)
+    cleaned = _UNIT_SPAN_ATTR_RE.sub("", cleaned)
+    cleaned = _TAG_GAP_RE.sub("><", cleaned)
+    return cleaned.strip()
+
+
+def compact_html_table(raw_content: str) -> str:
+    """紧凑化 MinerU 输出的 HTML 表格以大幅节省 Agent 上下文 Token。
+
+    - 无跨行/跨列合并的标准单表：无损转换为紧凑 Markdown 表格；
+    - 含 colspan/rowspan>1 的复杂表、多表或嵌套表：保留表格结构，剥离样式及默认 span=1 等冗余属性。
+    """
+    if not raw_content or "<table" not in raw_content.lower():
+        return raw_content
+    parser = _SimpleHTMLTableParser()
+    try:
+        parser.feed(raw_content)
+        parser.close()
+    except Exception:
+        cleaned = _strip_html_table_noise(raw_content)
+        return cleaned if cleaned and len(cleaned) <= len(raw_content) else raw_content
+
+    if (
+        parser.top_table_count == 1
+        and not parser.has_nested_table
+        and not parser.has_span
+        and not parser.has_unwrapped_cell
+        and not parser.has_outside_text
+        and parser.rows
+    ):
+        col_count = max(len(row) for row in parser.rows)
+        if col_count > 0:
+            normalized_rows = [
+                [_clean_markdown_cell(cell) for cell in row] + [""] * (col_count - len(row))
+                for row in parser.rows
+            ]
+            if any(any(cell for cell in row) for row in normalized_rows):
+                header = "|" + "|".join(normalized_rows[0]) + "|"
+                separator = "|" + "|".join("---" for _ in range(col_count)) + "|"
+                body = ["|" + "|".join(row) + "|" for row in normalized_rows[1:]]
+                markdown = "\n".join([header, separator, *body])
+                if len(markdown) <= len(raw_content):
+                    return markdown
+
+    cleaned = _strip_html_table_noise(raw_content)
+    return cleaned if cleaned and len(cleaned) <= len(raw_content) else raw_content
 
 
 def _bounded_int(value: Any, name: str, default: int, minimum: int = 1, maximum: int = 20) -> int:
@@ -602,7 +734,7 @@ async def execute_tool(name: str, args: dict[str, Any], context: AgentToolContex
         table = next((entry for entry in item.snapshot.tables if entry.table_index == index), None)
         if table is None:
             raise ValueError("table_index 不存在；请先调用 list_tables，并确认 file_id")
-        content = table.table_content or ""
+        content = compact_html_table(table.table_content or "")
         result = _tag_source(item, {"table_index": index, "table_name": table.table_name or f"表格{index}", "page_num": table.page_num or "", "table_content": content, "truncated": False})
         return ToolOutput(result_json(result))
 

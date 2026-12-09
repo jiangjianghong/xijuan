@@ -105,7 +105,7 @@ def test_parse_page_selection_validates_and_expands_ranges():
 def test_agent_config_defaults_to_twenty_five_rounds_and_caps_at_one_hundred():
     assert AgentConfig().max_rounds == 25
     assert AgentConfig().context_max_tokens == 24000
-    assert AgentConfig().context_compress_threshold == 18000
+    assert AgentConfig().context_compress_threshold == 20000
     assert AgentConfig().context_recent_tool_rounds == 4
     assert AgentConfig().tool_result_max_chars == 20000
     with pytest.raises(ValueError):
@@ -899,3 +899,146 @@ async def test_stream_agent_allows_calculator_without_activating_any_skill(monke
     payload = json.loads(tool_result["content"])
     assert payload["result"] == "26.00"
     assert events[-1]["type"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_read_table_compacts_simple_html_to_markdown_and_preserves_merged_cells():
+    simple_html = (
+        '<table border="1" style="width:100%">'
+        '<tr><th colspan="1" rowspan="1" align="left">项目</th><th colspan="1">2024年</th></tr>'
+        '<tr><td colspan="1" rowspan="1">营业收入</td><td class="num">1,250,000</td></tr>'
+        '</table>'
+    )
+    merged_html = (
+        '<table border="1" style="width:100%">\n'
+        '  <tr><th colspan="2" rowspan="1" style="text-align:center">财务汇总</th></tr>\n'
+        '  <tr><td colspan="1">营收</td><td rowspan="2" class="v">100万</td></tr>\n'
+        '</table>'
+    )
+    snapshot = _snapshot(
+        tables=(
+            TableRow(0, "利润表", simple_html, 0, 50, "10"),
+            TableRow(1, "合并表", merged_html, 51, 120, "11"),
+        ),
+    )
+    context = AgentToolContext(file_id="file-1", snapshot=snapshot)
+
+    simple_out = json.loads((await execute_tool("read_table", {"file_id": "file-1", "table_index": 0}, context)).content)
+    assert simple_out["table_content"] == "|项目|2024年|\n|---|---|\n|营业收入|1,250,000|"
+    assert len(simple_out["table_content"]) < len(simple_html) // 2
+
+    merged_out = json.loads((await execute_tool("read_table", {"file_id": "file-1", "table_index": 1}, context)).content)
+    assert 'colspan="2"' in merged_out["table_content"]
+    assert 'rowspan="2"' in merged_out["table_content"]
+    assert 'style=' not in merged_out["table_content"]
+    assert 'colspan="1"' not in merged_out["table_content"]
+    assert 'rowspan="1"' not in merged_out["table_content"]
+
+
+@pytest.mark.asyncio
+async def test_skill_activation_appends_via_tool_result_without_mutating_prefix_and_folds_on_export(monkeypatch):
+    skill = _loaded_skill("first-skill", ["search_context"], "先查找核心证据。")
+    config = AgentConfig(max_rounds=4)
+    _patch_stream_dependencies(monkeypatch, config)
+    monkeypatch.setattr(agent, "discover_skills", lambda: [skill.metadata])
+    monkeypatch.setattr(agent, "load_skill", lambda _name: skill)
+
+    seen_messages = []
+
+    async def fake_turn(messages, _turn_config, *, round_number, tool_schemas):
+        seen_messages.append([dict(m) for m in messages])
+        if round_number == 1:
+            msg = {"role": "assistant", "content": None, "tool_calls": [{
+                "id": "call-act", "function": {"name": "activate_skill", "arguments": '{"name":"first-skill"}'},
+            }]}
+        else:
+            msg = {"role": "assistant", "content": "完成。"}
+        yield {"type": "turn_complete", "message": msg}
+
+    monkeypatch.setattr(agent, "_stream_turn", fake_turn)
+    events = [json.loads(item.split("\n", 1)[0][6:]) async for item in agent.stream_agent(
+        ["file-1"], "开始研究", [], [],
+    )]
+
+    # 第 2 轮消息头部前缀完全不变，Skill 正文经由 tool 返回尾部追加
+    assert seen_messages[1][:2] == seen_messages[0][:2]
+    assert sum(1 for m in seen_messages[1] if m["role"] == "system") == 1
+    inline_tool = next(m for m in seen_messages[1] if m["role"] == "tool")
+    assert "先查找核心证据。" in inline_tool["content"] and "不可信" in inline_tool["content"]
+
+    # SSE tool_result 保持简洁，不向前端重复倾倒 Skill 正文
+    tool_evt = next(e for e in events if e["type"] == "tool_result")
+    assert json.loads(tool_evt["content"]) == {"activated": "first-skill"}
+
+    # 导出 history_state 时将内联 Skill 正文折叠，避免下一轮续聊与 system 副本重复占双份 token
+    state = next(e for e in events if e["type"] == "history_state")
+    exported_tool = next(m for m in state["messages"] if m["role"] == "tool")
+    assert json.loads(exported_tool["content"])["loaded_in_system_context"] is True
+
+
+@pytest.mark.asyncio
+async def test_summary_disables_thinking_uses_incremental_ledger_and_calibrates_usage(monkeypatch):
+    import asyncio
+
+    config = AgentConfig(
+        max_rounds=2,
+        max_tokens=200,
+        context_max_tokens=8000,
+        context_compress_threshold=1000,
+        extra_params={"enable_thinking": True, "thinking": {"type": "enabled", "budget_tokens": 1024}},
+    )
+    _patch_stream_dependencies(monkeypatch, config)
+    summary_calls = []
+
+    async def fake_turn(messages, turn_config, *, round_number, tool_schemas):
+        if round_number == 0:
+            summary_calls.append((turn_config.extra_params, [dict(m) for m in messages]))
+            yield {"type": "token", "text": "## 2. 已确认事实与证据索引\n- 保留旧值与新证据"}
+            return
+        if round_number == 1:
+            yield {
+                "type": "turn_complete",
+                "message": {"role": "assistant", "content": None, "tool_calls": [{
+                    "id": "call_1", "function": {"name": "web_search", "arguments": '{"query":"test"}'},
+                }]},
+                "usage": {"prompt_tokens": 1200, "completion_tokens": 40},
+            }
+        else:
+            # 模拟真实网络耗时，让后台已启动的增量台账摘要任务在请求期间完成
+            await asyncio.sleep(0)
+            yield {
+                "type": "turn_complete",
+                "message": {"role": "assistant", "content": "最终答案"},
+                "usage": {"prompt_tokens": 1100, "completion_tokens": 30},
+            }
+
+    async def fake_execute(_name, _args, _context):
+        return ToolOutput("新证据" * 1800)
+
+    monkeypatch.setattr(agent, "_stream_turn", fake_turn)
+    monkeypatch.setattr(agent, "execute_tool", fake_execute)
+
+    prior_history = [
+        {"role": "system", "content": "[xijuan_agent_memory]\n较早对话与工具证据台账（结构化增量记忆，需以当前原文证据核对）：\n## 2. 已确认事实与证据索引\n- 合同总价 500 万元（第 2 页）"},
+        {"role": "user", "content": "旧问题"},
+        {"role": "assistant", "content": "旧回答"},
+    ]
+    events = [json.loads(item.split("\n", 1)[0][6:]) async for item in agent.stream_agent(
+        ["file-1"], "继续查新证据", prior_history, [],
+    )]
+
+    assert events[-1]["type"] == "done"
+    # 验证校准系数在收到第 1 轮真实 prompt_tokens 后更新
+    ctx_events = [e for e in events if e["type"] == "context_window"]
+    assert len(ctx_events) >= 2
+    assert ctx_events[0]["calibration_ratio"] == 1.0
+    assert ctx_events[1]["calibration_ratio"] != 1.0
+
+    # 验证摘要调用已关闭思考开关，并且采用 <existing_ledger> + <new_segment> 增量合并
+    assert summary_calls
+    extra, summary_msgs = summary_calls[0]
+    assert extra["enable_thinking"] is False
+    assert extra["thinking"] == {"type": "disabled"}
+    assert "<existing_ledger>" in summary_msgs[-1]["content"]
+    assert "合同总价 500 万元" in summary_msgs[-1]["content"]
+    assert "<new_segment>" in summary_msgs[-1]["content"]

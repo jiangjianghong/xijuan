@@ -117,7 +117,7 @@ agent:
   max_tokens: 4096                                      # 单次模型回复 Token 上限
   max_rounds: 25                                        # 自动工具迭代上限；设置页可调整，范围 1-100
   context_max_tokens: 24000                             # 预计请求上限：消息、工具定义与输出预留；按实际模型容量配置
-  context_compress_threshold: 18000                     # 达到此值启动后台摘要；触及上限才等待
+  context_compress_threshold: 20000                     # 建议设为上下文预算的 80%-85%；达到此值启动后台增量台账摘要（前置会自动折叠旧工具输出与已读页图），触及上限才等待
   context_recent_tool_rounds: 4                         # 保留最近多少组工具调用的原始结果
   tool_result_max_chars: 20000                          # 每次工具调用的文本结果字符上限；不含 PDF 页图
   tool_result_max_tokens: 10000                         # 每次工具调用的文本结果 Token 上限；不含 PDF 页图
