@@ -282,6 +282,33 @@ ENRICHMENTS: Dict[str, Dict[str, Dict[str, Any]]] = {
             ),
         }
     },
+    "/doctype/{type_id}/params": {
+        "get": {
+            "summary": "查询文档类型入参定义",
+            "description": (
+                "按 `priority ASC, param_key ASC` 列出目标文档类型下已定义的全部外部入参"
+                "（用于字段配置和规则配置中的 `<param>param_key</param>` 占位符）。\n\n"
+                "类型不存在返回 **404**；返回 `data=[TypeParamItem]`。"
+            ),
+        },
+        "post": {
+            "summary": "新增或更新文档类型入参（upsert）",
+            "description": (
+                "按 `(type_id, param_key)` 新增或覆盖一条入参定义（含显示名、说明、默认值、是否必填与排序优先级）。\n\n"
+                "`param_key` 须匹配 `^[a-zA-Z0-9_]+$`。类型不存在返回 **404**；成功返回 `data={type_id, param_key}`。"
+            ),
+        },
+    },
+    "/doctype/{type_id}/params/{param_key}": {
+        "delete": {
+            "summary": "删除文档类型入参定义",
+            "description": (
+                "删除指定的类型入参定义。\n\n"
+                "若该入参仍被同类型下的字段或分析规则以 `<param>param_key</param>` 引用，默认返回 **409** 冲突；"
+                "确认强制删除时传 `force=true`。入参不存在返回 **404**。"
+            ),
+        },
+    },
     "/doctype/projects": {
         "get": {
             "summary": "列出项目",
@@ -614,11 +641,57 @@ ENRICHMENTS: Dict[str, Dict[str, Dict[str, Any]]] = {
         "delete": {
             "summary": "删除字段配置",
             "description": (
-                "**硬删除**（直接 `DELETE` 整行，不走 `enabled=0` 软删除），仅删除字段配置本身——"
+                "**硬删除**（直接 `DELETE` 整行及关联版本快照，不走 `enabled=0` 软删除），仅删除字段配置本身——"
                 "该字段历史已写入的 `extraction_result` 行**不会级联清理**。\n\n"
-                "字段不存在 → **404**。成功返回 `message=\"字段配置已删除\"`，`data=null`。"
+                "若被同类型进阶字段引用默认返回 **409**（可传 `force=true` 强删）；字段不存在 → **404**。"
+                "成功返回 `message=\"字段配置已删除\"`，`data=null`。"
             ),
         }
+    },
+    "/extraction/fields/{field_id}/versions": {
+        "get": {
+            "summary": "查询字段全部版本",
+            "description": (
+                "按版本号降序返回指定字段的全部已保存版本快照（含 `version`、`name`、完整 `config` 及时间戳），不分页。\n\n"
+                "旧主记录尚无版本表行时自动以主记录合成当前版本；字段不存在返回 **404**。"
+            ),
+        },
+    },
+    "/extraction/fields/{field_id}/versions/{version}": {
+        "get": {
+            "summary": "查询字段指定版本详情",
+            "description": (
+                "读取指定字段某个版本号对应的完整配置快照与版本名称。\n\n"
+                "字段或对应版本不存在返回 **404**；无副作用。"
+            ),
+        },
+        "delete": {
+            "summary": "删除字段历史版本",
+            "description": (
+                "删除字段的单个历史版本快照，不级联删除已写入的 `extraction_result`。\n\n"
+                "**保护红线**：不允许删除当前最新版本（`latest_version`）或固定默认版本（`default_version`），触犯返回 **409**；"
+                "字段或版本不存在返回 **404**。"
+            ),
+        },
+    },
+    "/extraction/fields/{field_id}/default-version": {
+        "put": {
+            "summary": "设置字段固定默认版本",
+            "description": (
+                "设置字段在未显式指定 `field_versions` 时默认执行的版本号；请求体传 `{\"version\": null}` 可取消固定，"
+                "恢复为自动跟随 `latest_version`。\n\n"
+                "字段或目标版本不存在返回 **404**；返回 `data={field_id, default_version}`。"
+            ),
+        },
+    },
+    "/extraction/fields/{field_id}/versions/{version}/name": {
+        "patch": {
+            "summary": "修改字段版本名称",
+            "description": (
+                "仅修改指定字段版本的显示名称（最长 200 字符，自动去除首尾空白），不改动该版本配置内容。\n\n"
+                "字段或版本不存在返回 **404**；返回 `data={field_id, version, name}`。"
+            ),
+        },
     },
     "/extraction/fields/{field_id}/check": {
         "get": {
@@ -704,11 +777,56 @@ ENRICHMENTS: Dict[str, Dict[str, Dict[str, Any]]] = {
         "delete": {
             "summary": "删除分析规则",
             "description": (
-                "**硬删除**（直接 `DELETE` 整行，不走 `enabled=0` 软删除），仅删除规则配置本身——"
+                "**硬删除**（直接 `DELETE` 整行及关联版本快照，不走 `enabled=0` 软删除），仅删除规则配置本身——"
                 "该规则历史已写入的 `analysis_result` 行**不会级联清理**。\n\n"
                 "规则不存在 → **404**。成功返回 `message=\"规则配置已删除\"`，`data=null`。"
             ),
         }
+    },
+    "/analysis/rules/{rule_id}/versions": {
+        "get": {
+            "summary": "查询分析规则全部版本",
+            "description": (
+                "按版本号降序返回指定分析规则的全部已保存版本快照（含 `version`、`name`、完整 `config` 及时间戳），不分页。\n\n"
+                "旧主记录尚无版本表行时自动以主记录合成当前版本；规则不存在返回 **404**。"
+            ),
+        },
+    },
+    "/analysis/rules/{rule_id}/versions/{version}": {
+        "get": {
+            "summary": "查询分析规则指定版本详情",
+            "description": (
+                "读取指定分析规则某个版本号对应的完整配置快照与版本名称。\n\n"
+                "规则或对应版本不存在返回 **404**；无副作用。"
+            ),
+        },
+        "delete": {
+            "summary": "删除分析规则历史版本",
+            "description": (
+                "删除分析规则的单个历史版本快照，不级联删除已写入的 `analysis_result`。\n\n"
+                "**保护红线**：不允许删除当前最新版本（`latest_version`）或固定默认版本（`default_version`），触犯返回 **409**；"
+                "规则或版本不存在返回 **404**。"
+            ),
+        },
+    },
+    "/analysis/rules/{rule_id}/default-version": {
+        "put": {
+            "summary": "设置分析规则固定默认版本",
+            "description": (
+                "设置规则在未显式指定 `rule_versions` 时默认执行的版本号；请求体传 `{\"version\": null}` 可取消固定，"
+                "恢复为自动跟随 `latest_version`。\n\n"
+                "规则或目标版本不存在返回 **404**；返回 `data={rule_id, default_version}`。"
+            ),
+        },
+    },
+    "/analysis/rules/{rule_id}/versions/{version}/name": {
+        "patch": {
+            "summary": "修改分析规则版本名称",
+            "description": (
+                "仅修改指定分析规则版本的显示名称（最长 200 字符，自动去除首尾空白），不改动该版本配置内容。\n\n"
+                "规则或版本不存在返回 **404**；返回 `data={rule_id, version, name}`。"
+            ),
+        },
     },
     "/analysis/rules/{rule_id}/check": {
         "get": {
@@ -978,12 +1096,42 @@ ENRICHMENTS: Dict[str, Dict[str, Dict[str, Any]]] = {
             ),
         },
     },
+    "/invocations": {
+        "get": {
+            "summary": "分页查询业务调用日志",
+            "description": (
+                "按 `created_at DESC, log_id DESC` 分页查询正式业务调用记录（`file_parse` / `file_retry` / `analysis_run` 等）。\n\n"
+                "列表仅返回摘要字段（含 `token_usage` 统计与耗时 `duration_ms`），不读取 `request_input` 和结果大 JSON；"
+                "支持按 `kind`、`status`、`type_id` 精确过滤及 `q` 模糊匹配文件名 / `file_id` / `task_id` / `log_id`。"
+            ),
+        },
+    },
+    "/invocations/{log_id}": {
+        "get": {
+            "summary": "查询业务调用日志详情",
+            "description": (
+                "返回单条业务调用的完整详情，包含摘要字段、`request_input`、`parameters`、`stage_times` 和完整 `result` 快照。\n\n"
+                "当 `status` 为 `queued` / `running` 且关联了 `file_id` 时，实时从 `files` 表补齐当前 `progress` 与各阶段时间戳；"
+                "日志不存在返回 **404**。"
+            ),
+        },
+    },
+    "/invocations/{log_id}/result.json": {
+        "get": {
+            "summary": "下载业务调用结果快照 JSON",
+            "description": (
+                "以附件形式（`Content-Disposition: attachment; filename=\"invocation-<log_id>.json\"`）返回裸 JSON 结果快照，"
+                "仅包含 `extraction` 与 `analysis` 业务结果，不混入原始输入和解析中间产物。\n\n"
+                "日志不存在返回 **404**；调用尚未产生可下载结果时返回 **409**。"
+            ),
+        },
+    },
     "/agent/files": {
         "get": {
             "summary": "搜索可引用的已处理文件",
             "description": (
-                "只返回 `progress=complete` 的文件，供智能体工作台搜索并多选引用。"
-                "`q` 同时匹配文件名和 file_id；结果按创建时间倒序分页。"
+                "只返回 `progress=complete` 的文件，供智能体工作台搜索并多选引用（裸 JSON，不包 ResponseWrapper）。"
+                "`q` 同时模糊匹配文件名和 file_id；结果按创建时间倒序分页（page_size 1–50）。"
             ),
         },
     },
@@ -991,8 +1139,8 @@ ENRICHMENTS: Dict[str, Dict[str, Dict[str, Any]]] = {
         "get": {
             "summary": "分页查询智能体会话",
             "description": (
-                "按最近更新时间倒序返回会话 ID、标题和创建/更新时间，不读取问答 JSON。"
-                "响应为裸 JSON 对象，支持 page/page_size 分页。"
+                "按最近更新时间倒序（updated_at/created_at/conversation_id DESC）返回会话 ID、标题和创建/更新时间，不读取事件正文。"
+                "响应为裸 JSON 对象，支持 page/page_size（1–100）分页；会话自最后活动起保留 30 天。"
             ),
         },
     },
@@ -1000,15 +1148,16 @@ ENRICHMENTS: Dict[str, Dict[str, Dict[str, Any]]] = {
         "get": {
             "summary": "查询智能体会话详情",
             "description": (
-                "返回标题、标题编辑状态、引用文件及按 event_id 升序排列的完整事件历史。"
-                "历史含服务端续聊所需的 model_state；工作台不展示该内部事件，也不将其作为请求 history 回传。"
-                "会话不存在时返回 HTTP 404。"
+                "返回标题、手动编辑状态、聚合引用文件及按 event_id 升序排列的完整事件历史（裸 JSON）。"
+                "历史包含可见流事件、suggested_questions、终态及服务端续聊所需的内部 model_state（含 messages 与 enabled_skills）；"
+                "页图不内嵌 Base64，仅返回会话鉴权附件 URL。会话不存在时返回 HTTP 404。"
             ),
         },
         "patch": {
             "summary": "更新智能体会话",
             "description": (
-                "仅更新手动标题。请求体只接受 title；提交后自动标题任务不会覆盖该值。"
+                "仅更新手动标题（1–200 字符，禁止额外字段），响应为裸 JSON。"
+                "提交后置 title_edited=true，后续自动标题任务不会覆盖该值；会话不存在返回 HTTP 404。"
             ),
         },
     },
@@ -1016,34 +1165,44 @@ ENRICHMENTS: Dict[str, Dict[str, Dict[str, Any]]] = {
         "post": {
             "summary": "流式运行析卷智能体",
             "description": (
-                "为当前消息加载一个或多个已处理文件，使用配置中的 Agent 模型自主迭代调用检索工具，"
-                "并通过 SSE 推送 token、工具调用、工具结果、PDF 页图和上下文状态。省略 conversation_id 会先创建并持久化新会话，"
-                "流首事件返回会话 ID 和规则标题；标题在第 1/3/5 个用户问题后由 Agent 模型只根据用户问题总结。"
-                "请求体只接收当前问题、文件 ID 和 conversation_id；完整事件与模型续聊状态由服务端持久化并恢复。"
-                "引用文件尚未处理完成，或同一会话已有研究轮次运行时，返回 HTTP 409。"
-                "事件在发送到 SSE 前先保存；客户端中止连接时保存安全续聊快照及 cancelled 终态。"
-                "持久化失败时本轮停止并返回 persistence_error。"
+                "为当前消息加载 1–20 个已处理完成的文件，使用配置中的 Agent 模型自主迭代调用检索工具，"
+                "并通过 SSE（data JSON 的 type 字段区分）推送 token、thinking、工具调用、工具结果、PDF 页图和上下文状态。"
+                "省略 conversation_id 会先创建并持久化新会话，首事件返回会话 ID 与标题（第 1/3/5 问后异步 AI 总结标题）。"
+                "请求体只接收 file_ids、question 和可选 conversation_id；完整事件与模型续聊状态由服务端持久化并恢复。"
+                "上下文采用分级压缩（已消费 PDF 页图即时卸载、旧工具结果按滞回水位折叠为可回查坐标信封、"
+                "read_table 自动紧凑化 HTML 表格、超阈值后台锚定增量合并 4 分区证据台账，并结合真实 prompt_tokens 动态输出 calibration_ratio 校准系数）。"
+                "终态 done/error 附带 turn_id、整轮累计 token_usage 与 duration_ms。"
+                "模型未配置返回 HTTP 503；文件不存在返回 404；引用文件尚未处理完成或同一会话已有运行轮次返回 HTTP 409。"
+                "事件先持久化再推送 SSE；客户端中止连接时保存安全续聊快照及 cancelled 终态；持久化失败返回 persistence_error。"
             ),
         },
     },
     "/agent/skills": {
         "get": {
             "summary": "列出可用智能体 Skills",
-            "description": "动态返回当前可用的标准 Skill 名称与描述，不返回 Skill 正文。",
+            "description": (
+                "动态返回当前可用的标准 Skill（如 document-research、workflow-config-advisor）名称与描述数组（裸 JSON），不返回 Skill 正文。"
+                "web_search、pdf_reader、calculator 为共享工具，无需激活 Skill 即可调用。"
+            ),
         },
     },
     "/agent/conversations/{conversation_id}/attachments/{attachment_id}": {
         "get": {
             "summary": "读取智能体页图附件",
-            "description": "返回指定会话拥有的 PDF 页图二进制内容；附件不属于该会话或不存在时返回 HTTP 404。",
+            "description": (
+                "返回指定会话拥有的 PDF 页图原始二进制内容（image/jpeg、image/png 或 image/webp），"
+                "带 Cache-Control: private, max-age=3600 与 X-Content-Type-Options: nosniff；"
+                "附件不属于该会话或不存在时返回 HTTP 404。"
+            ),
         },
     },
     "/agent/conversations/{conversation_id}/suggestions": {
         "post": {
             "summary": "生成智能体推荐追问",
             "description": (
-                "根据已完成轮次的问答内容、引用文档与已启用技能生成最多 3 条推荐追问，"
-                "并持久化为 suggested_questions 事件；同一轮次重复调用直接返回已保存结果。"
+                "基于指定已完成轮次（turn_id，默认最新 done 轮次）的问答内容、引用文档与已启用技能，"
+                "生成至多 3 条中文推荐追问并持久化为 suggested_questions 事件（裸 JSON）；"
+                "同一轮次重复调用直接返回已保存缓存；目标轮次未完成或生成失败时返回空数组，会话不存在返回 HTTP 404。"
             ),
         },
     },
@@ -1058,7 +1217,10 @@ GLOBAL_PARAM_DOCS: Dict[str, Any] = {
     "file_id": "目标文件 ID（`POST /file/parse` 返回的 32 位 SHA256 摘要）。",
     "field_id": "字段配置 ID（全局唯一，匹配 `^[a-zA-Z0-9_]+$`，最长 100）。",
     "rule_id": "分析规则 ID（全局唯一，匹配 `^[a-zA-Z0-9_]+$`，最长 100）。",
+    "version": "配置版本号（正整数，如 `1`、`2`）。",
     "type_id": "文档类型 ID（匹配 `^[a-zA-Z0-9_-]+$`，最长 64）。",
+    "param_key": "文档类型入参键名（匹配 `^[a-zA-Z0-9_]+$`，用于 `<param>param_key</param>` 占位符）。",
+    "log_id": "业务调用日志 ID（32 位标识）。",
     "project_id": "项目 ID（匹配 `^[a-zA-Z0-9_-]+$`，最长 64）。",
     "page": "页码，从 1 开始。",
     "page_size": "每页条数。",
@@ -1131,6 +1293,15 @@ PARAM_OVERRIDES: Dict[tuple, Dict[str, Any]] = {
     },
     ("/doctype/{type_id}", "delete"): {
         "force": "为 `true` 时级联删除该类型下所有文件、配置、Milvus 向量与 PDF；为 `false`（默认）且有关联数据则返回 409。",
+    },
+    ("/doctype/{type_id}/params/{param_key}", "delete"): {
+        "force": "是否强制删除仍被引用的入参。默认 `false`（被字段或规则引用时返回 409）；`true` 强制删除。",
+    },
+    ("/invocations", "get"): {
+        "kind": "调用类型精确过滤（如 `file_parse`、`file_retry`、`analysis_run`）；留空不过滤。",
+        "status": "调用状态精确过滤（如 `queued`、`running`、`complete`、`failed`）；留空不过滤。",
+        "q": "模糊搜索关键词（转义 `%/_`），同时匹配 `file_name`、`file_id`、`task_id` 与 `log_id`；留空不过滤。",
+        "type_id": "按文档类型 ID 精确过滤；留空不过滤。",
     },
 }
 
@@ -1933,6 +2104,11 @@ RESPONSE_DATA: Dict[tuple, Any] = {
     ("/doctype/import", "post"): "ImportConfigsResponse",
     ("/doctype/{type_id}/promote", "post"): {"type_id": "string — 类型 ID"},
     ("/doctype/{type_id}/demote", "post"): {"type_id": "string — 类型 ID"},
+    ("/doctype/{type_id}/params", "get"): ["TypeParamItem"],
+    ("/doctype/{type_id}/params", "post"): {
+        "type_id": "string — 文档类型 ID", "param_key": "string — 新增或更新的入参键名"},
+    ("/doctype/{type_id}/params/{param_key}", "delete"): {
+        "type_id": "string — 文档类型 ID", "param_key": "string — 已删除的入参键名"},
     ("/doctype/projects", "get"): ["ProjectResponse"],
     ("/doctype/projects", "post"): {"project_id": "string — 项目 ID"},
     ("/doctype/projects/{project_id}", "delete"): {"project_id": "string — 被删项目 ID"},
@@ -1965,13 +2141,41 @@ RESPONSE_DATA: Dict[tuple, Any] = {
     ("/extraction/fields", "get"): ["ExtractionFieldResponse"],
     ("/extraction/fields", "post"): {"field_id": "string — 字段 ID"},
     ("/extraction/fields/{field_id}/check", "get"): {"exists": "boolean — 是否已存在"},
+    ("/extraction/fields/{field_id}/versions", "get"): {
+        "field_id": "string — 字段 ID", "latest_version": "integer — 最新版本号",
+        "versions": "array — 按版本号降序排列的版本快照列表"},
+    ("/extraction/fields/{field_id}/versions/{version}", "get"): {
+        "field_id": "string — 字段 ID", "version": "integer — 版本号",
+        "name": "string — 版本名称（可空）", "config": "object — 完整字段配置快照"},
+    ("/extraction/fields/{field_id}/default-version", "put"): {
+        "field_id": "string — 字段 ID", "default_version": "integer — 固定默认版本号（null 表示跟随最新版）"},
+    ("/extraction/fields/{field_id}/versions/{version}/name", "patch"): {
+        "field_id": "string — 字段 ID", "version": "integer — 版本号", "name": "string — 更新后的版本名称"},
     ("/extraction/test", "post"): "ExtractionTestResponse",
     # analysis
     ("/analysis/rules", "get"): ["AnalysisRuleResponse"],
     ("/analysis/rules", "post"): {"rule_id": "string — 规则 ID"},
     ("/analysis/rules/{rule_id}/check", "get"): {"exists": "boolean — 是否已存在"},
+    ("/analysis/rules/{rule_id}/versions", "get"): {
+        "rule_id": "string — 规则 ID", "latest_version": "integer — 最新版本号",
+        "versions": "array — 按版本号降序排列的版本快照列表"},
+    ("/analysis/rules/{rule_id}/versions/{version}", "get"): {
+        "rule_id": "string — 规则 ID", "version": "integer — 版本号",
+        "name": "string — 版本名称（可空）", "config": "object — 完整规则配置快照"},
+    ("/analysis/rules/{rule_id}/default-version", "put"): {
+        "rule_id": "string — 规则 ID", "default_version": "integer — 固定默认版本号（null 表示跟随最新版）"},
+    ("/analysis/rules/{rule_id}/versions/{version}/name", "patch"): {
+        "rule_id": "string — 规则 ID", "version": "integer — 版本号", "name": "string — 更新后的版本名称"},
     ("/analysis/test", "post"): "AnalysisTestResponse",
     ("/analysis/run", "post"): "AnalysisRunResponse",
+    # invocations
+    ("/invocations", "get"): {
+        "items": "array — 调用日志摘要列表", "total": "integer — 总条数",
+        "page": "integer — 当前页码", "page_size": "integer — 每页条数"},
+    ("/invocations/{log_id}", "get"): {
+        "log_id": "string — 调用日志 ID", "kind": "string — 调用类型", "status": "string — 调用状态",
+        "request_input": "object — 请求输入快照", "parameters": "object — 参数快照",
+        "stage_times": "object — 各阶段起止时间", "result": "object — 业务结果快照"},
     # search
     ("/search", "post"): ["SearchResultItem"],
     # log

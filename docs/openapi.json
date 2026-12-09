@@ -1840,13 +1840,455 @@
         ]
       }
     },
+    "/extraction/fields/{field_id}/versions": {
+      "get": {
+        "tags": [
+          "extraction"
+        ],
+        "summary": "查询字段全部版本",
+        "operationId": "list_field_versions_extraction_fields__field_id__versions_get",
+        "parameters": [
+          {
+            "name": "field_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Field Id"
+            },
+            "description": "字段配置 ID（全局唯一，匹配 `^[a-zA-Z0-9_]+$`，最长 100）。"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "default": 200
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "field_id": {
+                          "type": "string",
+                          "description": "字段 ID"
+                        },
+                        "latest_version": {
+                          "type": "integer",
+                          "description": "最新版本号"
+                        },
+                        "versions": {
+                          "type": "array",
+                          "description": "按版本号降序排列的版本快照列表"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "description": "按版本号降序返回指定字段的全部已保存版本快照（含 `version`、`name`、完整 `config` 及时间戳），不分页。\n\n旧主记录尚无版本表行时自动以主记录合成当前版本；字段不存在返回 **404**。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。",
+        "security": [
+          {
+            "AdminSession": []
+          },
+          {
+            "APIKey": []
+          }
+        ]
+      }
+    },
+    "/extraction/fields/{field_id}/versions/{version}": {
+      "get": {
+        "tags": [
+          "extraction"
+        ],
+        "summary": "查询字段指定版本详情",
+        "operationId": "get_field_version_extraction_fields__field_id__versions__version__get",
+        "parameters": [
+          {
+            "name": "field_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Field Id"
+            },
+            "description": "字段配置 ID（全局唯一，匹配 `^[a-zA-Z0-9_]+$`，最长 100）。"
+          },
+          {
+            "name": "version",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Version"
+            },
+            "description": "配置版本号（正整数，如 `1`、`2`）。"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "default": 200
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "field_id": {
+                          "type": "string",
+                          "description": "字段 ID"
+                        },
+                        "version": {
+                          "type": "integer",
+                          "description": "版本号"
+                        },
+                        "name": {
+                          "type": "string",
+                          "description": "版本名称（可空）"
+                        },
+                        "config": {
+                          "type": "object",
+                          "description": "完整字段配置快照"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "description": "读取指定字段某个版本号对应的完整配置快照与版本名称。\n\n字段或对应版本不存在返回 **404**；无副作用。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。",
+        "security": [
+          {
+            "AdminSession": []
+          },
+          {
+            "APIKey": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "extraction"
+        ],
+        "summary": "删除字段历史版本",
+        "operationId": "delete_field_version_extraction_fields__field_id__versions__version__delete",
+        "parameters": [
+          {
+            "name": "field_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Field Id"
+            },
+            "description": "字段配置 ID（全局唯一，匹配 `^[a-zA-Z0-9_]+$`，最长 100）。"
+          },
+          {
+            "name": "version",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Version"
+            },
+            "description": "配置版本号（正整数，如 `1`、`2`）。"
+          },
+          {
+            "name": "X-Requested-With",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "XMLHttpRequest"
+            },
+            "description": "管理员登录/会话写请求必填；程序以 API Key 或 IP 白名单调用时可省略。"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResponseWrapper"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "description": "删除字段的单个历史版本快照，不级联删除已写入的 `extraction_result`。\n\n**保护红线**：不允许删除当前最新版本（`latest_version`）或固定默认版本（`default_version`），触犯返回 **409**；字段或版本不存在返回 **404**。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。 登录请求及使用 Cookie 的写请求必须携带 `X-Requested-With: XMLHttpRequest`。",
+        "security": [
+          {
+            "AdminSession": []
+          },
+          {
+            "APIKey": []
+          }
+        ]
+      }
+    },
+    "/extraction/fields/{field_id}/default-version": {
+      "put": {
+        "tags": [
+          "extraction"
+        ],
+        "summary": "设置字段固定默认版本",
+        "operationId": "set_field_default_version_extraction_fields__field_id__default_version_put",
+        "parameters": [
+          {
+            "name": "field_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Field Id"
+            },
+            "description": "字段配置 ID（全局唯一，匹配 `^[a-zA-Z0-9_]+$`，最长 100）。"
+          },
+          {
+            "name": "X-Requested-With",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "XMLHttpRequest"
+            },
+            "description": "管理员登录/会话写请求必填；程序以 API Key 或 IP 白名单调用时可省略。"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfigDefaultVersionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "default": 200
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "field_id": {
+                          "type": "string",
+                          "description": "字段 ID"
+                        },
+                        "default_version": {
+                          "type": "integer",
+                          "description": "固定默认版本号（null 表示跟随最新版）"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "description": "设置字段在未显式指定 `field_versions` 时默认执行的版本号；请求体传 `{\"version\": null}` 可取消固定，恢复为自动跟随 `latest_version`。\n\n字段或目标版本不存在返回 **404**；返回 `data={field_id, default_version}`。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。 登录请求及使用 Cookie 的写请求必须携带 `X-Requested-With: XMLHttpRequest`。",
+        "security": [
+          {
+            "AdminSession": []
+          },
+          {
+            "APIKey": []
+          }
+        ]
+      }
+    },
+    "/extraction/fields/{field_id}/versions/{version}/name": {
+      "patch": {
+        "tags": [
+          "extraction"
+        ],
+        "summary": "修改字段版本名称",
+        "operationId": "rename_field_version_extraction_fields__field_id__versions__version__name_patch",
+        "parameters": [
+          {
+            "name": "field_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Field Id"
+            },
+            "description": "字段配置 ID（全局唯一，匹配 `^[a-zA-Z0-9_]+$`，最长 100）。"
+          },
+          {
+            "name": "version",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Version"
+            },
+            "description": "配置版本号（正整数，如 `1`、`2`）。"
+          },
+          {
+            "name": "X-Requested-With",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "XMLHttpRequest"
+            },
+            "description": "管理员登录/会话写请求必填；程序以 API Key 或 IP 白名单调用时可省略。"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfigVersionNameRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "default": 200
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "field_id": {
+                          "type": "string",
+                          "description": "字段 ID"
+                        },
+                        "version": {
+                          "type": "integer",
+                          "description": "版本号"
+                        },
+                        "name": {
+                          "type": "string",
+                          "description": "更新后的版本名称"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "description": "仅修改指定字段版本的显示名称（最长 200 字符，自动去除首尾空白），不改动该版本配置内容。\n\n字段或版本不存在返回 **404**；返回 `data={field_id, version, name}`。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。 登录请求及使用 Cookie 的写请求必须携带 `X-Requested-With: XMLHttpRequest`。",
+        "security": [
+          {
+            "AdminSession": []
+          },
+          {
+            "APIKey": []
+          }
+        ]
+      }
+    },
     "/extraction/fields/{field_id}": {
       "delete": {
         "tags": [
           "extraction"
         ],
         "summary": "删除字段配置",
-        "description": "**硬删除**（直接 `DELETE` 整行，不走 `enabled=0` 软删除），仅删除字段配置本身——该字段历史已写入的 `extraction_result` 行**不会级联清理**。\n\n字段不存在 → **404**。成功返回 `message=\"字段配置已删除\"`，`data=null`。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。 登录请求及使用 Cookie 的写请求必须携带 `X-Requested-With: XMLHttpRequest`。",
+        "description": "**硬删除**（直接 `DELETE` 整行及关联版本快照，不走 `enabled=0` 软删除），仅删除字段配置本身——该字段历史已写入的 `extraction_result` 行**不会级联清理**。\n\n若被同类型进阶字段引用默认返回 **409**（可传 `force=true` 强删）；字段不存在 → **404**。成功返回 `message=\"字段配置已删除\"`，`data=null`。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。 登录请求及使用 Cookie 的写请求必须携带 `X-Requested-With: XMLHttpRequest`。",
         "operationId": "delete_field_extraction_fields__field_id__delete",
         "parameters": [
           {
@@ -2262,13 +2704,455 @@
         ]
       }
     },
+    "/analysis/rules/{rule_id}/versions": {
+      "get": {
+        "tags": [
+          "analysis"
+        ],
+        "summary": "查询分析规则全部版本",
+        "operationId": "list_rule_versions_analysis_rules__rule_id__versions_get",
+        "parameters": [
+          {
+            "name": "rule_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Rule Id"
+            },
+            "description": "分析规则 ID（全局唯一，匹配 `^[a-zA-Z0-9_]+$`，最长 100）。"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "default": 200
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "rule_id": {
+                          "type": "string",
+                          "description": "规则 ID"
+                        },
+                        "latest_version": {
+                          "type": "integer",
+                          "description": "最新版本号"
+                        },
+                        "versions": {
+                          "type": "array",
+                          "description": "按版本号降序排列的版本快照列表"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "description": "按版本号降序返回指定分析规则的全部已保存版本快照（含 `version`、`name`、完整 `config` 及时间戳），不分页。\n\n旧主记录尚无版本表行时自动以主记录合成当前版本；规则不存在返回 **404**。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。",
+        "security": [
+          {
+            "AdminSession": []
+          },
+          {
+            "APIKey": []
+          }
+        ]
+      }
+    },
+    "/analysis/rules/{rule_id}/versions/{version}": {
+      "get": {
+        "tags": [
+          "analysis"
+        ],
+        "summary": "查询分析规则指定版本详情",
+        "operationId": "get_rule_version_analysis_rules__rule_id__versions__version__get",
+        "parameters": [
+          {
+            "name": "rule_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Rule Id"
+            },
+            "description": "分析规则 ID（全局唯一，匹配 `^[a-zA-Z0-9_]+$`，最长 100）。"
+          },
+          {
+            "name": "version",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Version"
+            },
+            "description": "配置版本号（正整数，如 `1`、`2`）。"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "default": 200
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "rule_id": {
+                          "type": "string",
+                          "description": "规则 ID"
+                        },
+                        "version": {
+                          "type": "integer",
+                          "description": "版本号"
+                        },
+                        "name": {
+                          "type": "string",
+                          "description": "版本名称（可空）"
+                        },
+                        "config": {
+                          "type": "object",
+                          "description": "完整规则配置快照"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "description": "读取指定分析规则某个版本号对应的完整配置快照与版本名称。\n\n规则或对应版本不存在返回 **404**；无副作用。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。",
+        "security": [
+          {
+            "AdminSession": []
+          },
+          {
+            "APIKey": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "analysis"
+        ],
+        "summary": "删除分析规则历史版本",
+        "operationId": "delete_rule_version_analysis_rules__rule_id__versions__version__delete",
+        "parameters": [
+          {
+            "name": "rule_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Rule Id"
+            },
+            "description": "分析规则 ID（全局唯一，匹配 `^[a-zA-Z0-9_]+$`，最长 100）。"
+          },
+          {
+            "name": "version",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Version"
+            },
+            "description": "配置版本号（正整数，如 `1`、`2`）。"
+          },
+          {
+            "name": "X-Requested-With",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "XMLHttpRequest"
+            },
+            "description": "管理员登录/会话写请求必填；程序以 API Key 或 IP 白名单调用时可省略。"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResponseWrapper"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "description": "删除分析规则的单个历史版本快照，不级联删除已写入的 `analysis_result`。\n\n**保护红线**：不允许删除当前最新版本（`latest_version`）或固定默认版本（`default_version`），触犯返回 **409**；规则或版本不存在返回 **404**。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。 登录请求及使用 Cookie 的写请求必须携带 `X-Requested-With: XMLHttpRequest`。",
+        "security": [
+          {
+            "AdminSession": []
+          },
+          {
+            "APIKey": []
+          }
+        ]
+      }
+    },
+    "/analysis/rules/{rule_id}/default-version": {
+      "put": {
+        "tags": [
+          "analysis"
+        ],
+        "summary": "设置分析规则固定默认版本",
+        "operationId": "set_rule_default_version_analysis_rules__rule_id__default_version_put",
+        "parameters": [
+          {
+            "name": "rule_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Rule Id"
+            },
+            "description": "分析规则 ID（全局唯一，匹配 `^[a-zA-Z0-9_]+$`，最长 100）。"
+          },
+          {
+            "name": "X-Requested-With",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "XMLHttpRequest"
+            },
+            "description": "管理员登录/会话写请求必填；程序以 API Key 或 IP 白名单调用时可省略。"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfigDefaultVersionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "default": 200
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "rule_id": {
+                          "type": "string",
+                          "description": "规则 ID"
+                        },
+                        "default_version": {
+                          "type": "integer",
+                          "description": "固定默认版本号（null 表示跟随最新版）"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "description": "设置规则在未显式指定 `rule_versions` 时默认执行的版本号；请求体传 `{\"version\": null}` 可取消固定，恢复为自动跟随 `latest_version`。\n\n规则或目标版本不存在返回 **404**；返回 `data={rule_id, default_version}`。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。 登录请求及使用 Cookie 的写请求必须携带 `X-Requested-With: XMLHttpRequest`。",
+        "security": [
+          {
+            "AdminSession": []
+          },
+          {
+            "APIKey": []
+          }
+        ]
+      }
+    },
+    "/analysis/rules/{rule_id}/versions/{version}/name": {
+      "patch": {
+        "tags": [
+          "analysis"
+        ],
+        "summary": "修改分析规则版本名称",
+        "operationId": "rename_rule_version_analysis_rules__rule_id__versions__version__name_patch",
+        "parameters": [
+          {
+            "name": "rule_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Rule Id"
+            },
+            "description": "分析规则 ID（全局唯一，匹配 `^[a-zA-Z0-9_]+$`，最长 100）。"
+          },
+          {
+            "name": "version",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Version"
+            },
+            "description": "配置版本号（正整数，如 `1`、`2`）。"
+          },
+          {
+            "name": "X-Requested-With",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "XMLHttpRequest"
+            },
+            "description": "管理员登录/会话写请求必填；程序以 API Key 或 IP 白名单调用时可省略。"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfigVersionNameRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "default": 200
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "rule_id": {
+                          "type": "string",
+                          "description": "规则 ID"
+                        },
+                        "version": {
+                          "type": "integer",
+                          "description": "版本号"
+                        },
+                        "name": {
+                          "type": "string",
+                          "description": "更新后的版本名称"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "description": "仅修改指定分析规则版本的显示名称（最长 200 字符，自动去除首尾空白），不改动该版本配置内容。\n\n规则或版本不存在返回 **404**；返回 `data={rule_id, version, name}`。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。 登录请求及使用 Cookie 的写请求必须携带 `X-Requested-With: XMLHttpRequest`。",
+        "security": [
+          {
+            "AdminSession": []
+          },
+          {
+            "APIKey": []
+          }
+        ]
+      }
+    },
     "/analysis/rules/{rule_id}": {
       "delete": {
         "tags": [
           "analysis"
         ],
         "summary": "删除分析规则",
-        "description": "**硬删除**（直接 `DELETE` 整行，不走 `enabled=0` 软删除），仅删除规则配置本身——该规则历史已写入的 `analysis_result` 行**不会级联清理**。\n\n规则不存在 → **404**。成功返回 `message=\"规则配置已删除\"`，`data=null`。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。 登录请求及使用 Cookie 的写请求必须携带 `X-Requested-With: XMLHttpRequest`。",
+        "description": "**硬删除**（直接 `DELETE` 整行及关联版本快照，不走 `enabled=0` 软删除），仅删除规则配置本身——该规则历史已写入的 `analysis_result` 行**不会级联清理**。\n\n规则不存在 → **404**。成功返回 `message=\"规则配置已删除\"`，`data=null`。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。 登录请求及使用 Cookie 的写请求必须携带 `X-Requested-With: XMLHttpRequest`。",
         "operationId": "delete_rule_analysis_rules__rule_id__delete",
         "parameters": [
           {
@@ -3194,8 +4078,8 @@
         "tags": [
           "doctype"
         ],
-        "summary": "List Type Params",
-        "description": "列出该类型的入参定义。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。",
+        "summary": "查询文档类型入参定义",
+        "description": "按 `priority ASC, param_key ASC` 列出目标文档类型下已定义的全部外部入参（用于字段配置和规则配置中的 `<param>param_key</param>` 占位符）。\n\n类型不存在返回 **404**；返回 `data=[TypeParamItem]`。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。",
         "operationId": "list_type_params_doctype__type_id__params_get",
         "parameters": [
           {
@@ -3215,7 +4099,22 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ResponseWrapper"
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "default": 200
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/TypeParamItem"
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -3244,8 +4143,8 @@
         "tags": [
           "doctype"
         ],
-        "summary": "Upsert Type Param",
-        "description": "按 param_key 新增或更新一条入参定义。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。 登录请求及使用 Cookie 的写请求必须携带 `X-Requested-With: XMLHttpRequest`。",
+        "summary": "新增或更新文档类型入参（upsert）",
+        "description": "按 `(type_id, param_key)` 新增或覆盖一条入参定义（含显示名、说明、默认值、是否必填与排序优先级）。\n\n`param_key` 须匹配 `^[a-zA-Z0-9_]+$`。类型不存在返回 **404**；成功返回 `data={type_id, param_key}`。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。 登录请求及使用 Cookie 的写请求必须携带 `X-Requested-With: XMLHttpRequest`。",
         "operationId": "upsert_type_param_doctype__type_id__params_post",
         "parameters": [
           {
@@ -3285,7 +4184,29 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ResponseWrapper"
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "default": 200
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "type_id": {
+                          "type": "string",
+                          "description": "文档类型 ID"
+                        },
+                        "param_key": {
+                          "type": "string",
+                          "description": "新增或更新的入参键名"
+                        }
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -3316,8 +4237,8 @@
         "tags": [
           "doctype"
         ],
-        "summary": "Delete Type Param",
-        "description": "删除一条入参定义；仍被字段或规则引用时 409（force=true 强删）。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。 登录请求及使用 Cookie 的写请求必须携带 `X-Requested-With: XMLHttpRequest`。",
+        "summary": "删除文档类型入参定义",
+        "description": "删除指定的类型入参定义。\n\n若该入参仍被同类型下的字段或分析规则以 `<param>param_key</param>` 引用，默认返回 **409** 冲突；确认强制删除时传 `force=true`。入参不存在返回 **404**。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。 登录请求及使用 Cookie 的写请求必须携带 `X-Requested-With: XMLHttpRequest`。",
         "operationId": "delete_type_param_doctype__type_id__params__param_key__delete",
         "parameters": [
           {
@@ -3337,7 +4258,8 @@
             "schema": {
               "type": "string",
               "title": "Param Key"
-            }
+            },
+            "description": "文档类型入参键名（匹配 `^[a-zA-Z0-9_]+$`，用于 `<param>param_key</param>` 占位符）。"
           },
           {
             "name": "force",
@@ -3347,7 +4269,8 @@
               "type": "boolean",
               "default": false,
               "title": "Force"
-            }
+            },
+            "description": "是否强制删除仍被引用的入参。默认 `false`（被字段或规则引用时返回 409）；`true` 强制删除。"
           },
           {
             "name": "X-Requested-With",
@@ -3366,7 +4289,29 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ResponseWrapper"
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "default": 200
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "type_id": {
+                          "type": "string",
+                          "description": "文档类型 ID"
+                        },
+                        "param_key": {
+                          "type": "string",
+                          "description": "已删除的入参键名"
+                        }
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -5658,7 +6603,7 @@
         "tags": [
           "invocations"
         ],
-        "summary": "List Invocations",
+        "summary": "分页查询业务调用日志",
         "operationId": "list_invocations_invocations_get",
         "parameters": [
           {
@@ -5694,7 +6639,8 @@
               "type": "string",
               "default": "",
               "title": "Kind"
-            }
+            },
+            "description": "调用类型精确过滤（如 `file_parse`、`file_retry`、`analysis_run`）；留空不过滤。"
           },
           {
             "name": "status",
@@ -5704,7 +6650,8 @@
               "type": "string",
               "default": "",
               "title": "Status"
-            }
+            },
+            "description": "调用状态精确过滤（如 `queued`、`running`、`complete`、`failed`）；留空不过滤。"
           },
           {
             "name": "q",
@@ -5715,7 +6662,8 @@
               "maxLength": 512,
               "default": "",
               "title": "Q"
-            }
+            },
+            "description": "模糊搜索关键词（转义 `%/_`），同时匹配 `file_name`、`file_id`、`task_id` 与 `log_id`；留空不过滤。"
           },
           {
             "name": "type_id",
@@ -5726,7 +6674,7 @@
               "default": "",
               "title": "Type Id"
             },
-            "description": "文档类型 ID（匹配 `^[a-zA-Z0-9_-]+$`，最长 64）。"
+            "description": "按文档类型 ID 精确过滤；留空不过滤。"
           }
         ],
         "responses": {
@@ -5735,7 +6683,37 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ResponseWrapper"
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "default": 200
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "items": {
+                          "type": "array",
+                          "description": "调用日志摘要列表"
+                        },
+                        "total": {
+                          "type": "integer",
+                          "description": "总条数"
+                        },
+                        "page": {
+                          "type": "integer",
+                          "description": "当前页码"
+                        },
+                        "page_size": {
+                          "type": "integer",
+                          "description": "每页条数"
+                        }
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -5751,6 +6729,7 @@
             }
           }
         },
+        "description": "按 `created_at DESC, log_id DESC` 分页查询正式业务调用记录（`file_parse` / `file_retry` / `analysis_run` 等）。\n\n列表仅返回摘要字段（含 `token_usage` 统计与耗时 `duration_ms`），不读取 `request_input` 和结果大 JSON；支持按 `kind`、`status`、`type_id` 精确过滤及 `q` 模糊匹配文件名 / `file_id` / `task_id` / `log_id`。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。",
         "security": [
           {
             "AdminSession": []
@@ -5758,8 +6737,7 @@
           {
             "APIKey": []
           }
-        ],
-        "description": "\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。"
+        ]
       }
     },
     "/invocations/{log_id}/result.json": {
@@ -5767,7 +6745,7 @@
         "tags": [
           "invocations"
         ],
-        "summary": "Download Invocation Result",
+        "summary": "下载业务调用结果快照 JSON",
         "operationId": "download_invocation_result_invocations__log_id__result_json_get",
         "parameters": [
           {
@@ -5777,7 +6755,8 @@
             "schema": {
               "type": "string",
               "title": "Log Id"
-            }
+            },
+            "description": "业务调用日志 ID（32 位标识）。"
           }
         ],
         "responses": {
@@ -5800,6 +6779,7 @@
             }
           }
         },
+        "description": "以附件形式（`Content-Disposition: attachment; filename=\"invocation-<log_id>.json\"`）返回裸 JSON 结果快照，仅包含 `extraction` 与 `analysis` 业务结果，不混入原始输入和解析中间产物。\n\n日志不存在返回 **404**；调用尚未产生可下载结果时返回 **409**。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。",
         "security": [
           {
             "AdminSession": []
@@ -5807,8 +6787,7 @@
           {
             "APIKey": []
           }
-        ],
-        "description": "\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。"
+        ]
       }
     },
     "/invocations/{log_id}": {
@@ -5816,7 +6795,7 @@
         "tags": [
           "invocations"
         ],
-        "summary": "Get Invocation",
+        "summary": "查询业务调用日志详情",
         "operationId": "get_invocation_invocations__log_id__get",
         "parameters": [
           {
@@ -5826,7 +6805,8 @@
             "schema": {
               "type": "string",
               "title": "Log Id"
-            }
+            },
+            "description": "业务调用日志 ID（32 位标识）。"
           }
         ],
         "responses": {
@@ -5835,7 +6815,49 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ResponseWrapper"
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "integer",
+                      "default": 200
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "log_id": {
+                          "type": "string",
+                          "description": "调用日志 ID"
+                        },
+                        "kind": {
+                          "type": "string",
+                          "description": "调用类型"
+                        },
+                        "status": {
+                          "type": "string",
+                          "description": "调用状态"
+                        },
+                        "request_input": {
+                          "type": "object",
+                          "description": "请求输入快照"
+                        },
+                        "parameters": {
+                          "type": "object",
+                          "description": "参数快照"
+                        },
+                        "stage_times": {
+                          "type": "object",
+                          "description": "各阶段起止时间"
+                        },
+                        "result": {
+                          "type": "object",
+                          "description": "业务结果快照"
+                        }
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -5851,6 +6873,7 @@
             }
           }
         },
+        "description": "返回单条业务调用的完整详情，包含摘要字段、`request_input`、`parameters`、`stage_times` 和完整 `result` 快照。\n\n当 `status` 为 `queued` / `running` 且关联了 `file_id` 时，实时从 `files` 表补齐当前 `progress` 与各阶段时间戳；日志不存在返回 **404**。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。",
         "security": [
           {
             "AdminSession": []
@@ -5858,8 +6881,7 @@
           {
             "APIKey": []
           }
-        ],
-        "description": "\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。"
+        ]
       }
     },
     "/agent/files": {
@@ -5868,7 +6890,7 @@
           "智能体工作台"
         ],
         "summary": "搜索可引用的已处理文件",
-        "description": "只返回 `progress=complete` 的文件，供智能体工作台搜索并多选引用。`q` 同时匹配文件名和 file_id；结果按创建时间倒序分页。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。",
+        "description": "只返回 `progress=complete` 的文件，供智能体工作台搜索并多选引用（裸 JSON，不包 ResponseWrapper）。`q` 同时模糊匹配文件名和 file_id；结果按创建时间倒序分页（page_size 1–50）。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。",
         "operationId": "list_agent_files_agent_files_get",
         "parameters": [
           {
@@ -5944,7 +6966,7 @@
           "智能体工作台"
         ],
         "summary": "列出可用智能体 Skills",
-        "description": "动态返回当前可用的标准 Skill 名称与描述，不返回 Skill 正文。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。",
+        "description": "动态返回当前可用的标准 Skill（如 document-research、workflow-config-advisor）名称与描述数组（裸 JSON），不返回 Skill 正文。web_search、pdf_reader、calculator 为共享工具，无需激活 Skill 即可调用。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。",
         "operationId": "list_agent_skills_agent_skills_get",
         "responses": {
           "200": {
@@ -5972,7 +6994,7 @@
           "智能体工作台"
         ],
         "summary": "读取智能体页图附件",
-        "description": "返回指定会话拥有的 PDF 页图二进制内容；附件不属于该会话或不存在时返回 HTTP 404。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。",
+        "description": "返回指定会话拥有的 PDF 页图原始二进制内容（image/jpeg、image/png 或 image/webp），带 Cache-Control: private, max-age=3600 与 X-Content-Type-Options: nosniff；附件不属于该会话或不存在时返回 HTTP 404。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。",
         "operationId": "get_agent_attachment_agent_conversations__conversation_id__attachments__attachment_id__get",
         "parameters": [
           {
@@ -6048,7 +7070,7 @@
           "智能体工作台"
         ],
         "summary": "分页查询智能体会话",
-        "description": "按最近更新时间倒序返回会话 ID、标题和创建/更新时间，不读取问答 JSON。响应为裸 JSON 对象，支持 page/page_size 分页。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。",
+        "description": "按最近更新时间倒序（updated_at/created_at/conversation_id DESC）返回会话 ID、标题和创建/更新时间，不读取事件正文。响应为裸 JSON 对象，支持 page/page_size（1–100）分页；会话自最后活动起保留 30 天。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。",
         "operationId": "list_agent_conversations_agent_conversations_get",
         "parameters": [
           {
@@ -6113,7 +7135,7 @@
           "智能体工作台"
         ],
         "summary": "查询智能体会话详情",
-        "description": "返回标题、标题编辑状态、引用文件及按 event_id 升序排列的完整事件历史。历史含服务端续聊所需的 model_state；工作台不展示该内部事件，也不将其作为请求 history 回传。会话不存在时返回 HTTP 404。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。",
+        "description": "返回标题、手动编辑状态、聚合引用文件及按 event_id 升序排列的完整事件历史（裸 JSON）。历史包含可见流事件、suggested_questions、终态及服务端续聊所需的内部 model_state（含 messages 与 enabled_skills）；页图不内嵌 Base64，仅返回会话鉴权附件 URL。会话不存在时返回 HTTP 404。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。",
         "operationId": "get_agent_conversation_agent_conversations__conversation_id__get",
         "parameters": [
           {
@@ -6160,7 +7182,7 @@
           "智能体工作台"
         ],
         "summary": "更新智能体会话",
-        "description": "仅更新手动标题。请求体只接受 title；提交后自动标题任务不会覆盖该值。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。 登录请求及使用 Cookie 的写请求必须携带 `X-Requested-With: XMLHttpRequest`。",
+        "description": "仅更新手动标题（1–200 字符，禁止额外字段），响应为裸 JSON。提交后置 title_edited=true，后续自动标题任务不会覆盖该值；会话不存在返回 HTTP 404。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。 登录请求及使用 Cookie 的写请求必须携带 `X-Requested-With: XMLHttpRequest`。",
         "operationId": "update_agent_conversation_agent_conversations__conversation_id__patch",
         "parameters": [
           {
@@ -6189,6 +7211,82 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/AgentConversationUpdateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "AdminSession": []
+          },
+          {
+            "APIKey": []
+          }
+        ]
+      }
+    },
+    "/agent/conversations/{conversation_id}/suggestions": {
+      "post": {
+        "tags": [
+          "智能体工作台"
+        ],
+        "summary": "生成智能体推荐追问",
+        "description": "基于指定已完成轮次（turn_id，默认最新 done 轮次）的问答内容、引用文档与已启用技能，生成至多 3 条中文推荐追问并持久化为 suggested_questions 事件（裸 JSON）；同一轮次重复调用直接返回已保存缓存；目标轮次未完成或生成失败时返回空数组，会话不存在返回 HTTP 404。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。 登录请求及使用 Cookie 的写请求必须携带 `X-Requested-With: XMLHttpRequest`。",
+        "operationId": "generate_agent_conversation_suggestions_agent_conversations__conversation_id__suggestions_post",
+        "parameters": [
+          {
+            "name": "conversation_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Conversation Id"
+            }
+          },
+          {
+            "name": "X-Requested-With",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "XMLHttpRequest"
+            },
+            "description": "管理员登录/会话写请求必填；程序以 API Key 或 IP 白名单调用时可省略。"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/AgentSuggestionsRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
               }
             }
           }
@@ -6265,7 +7363,7 @@
             }
           }
         },
-        "description": "为当前消息加载一个或多个已处理文件，使用配置中的 Agent 模型自主迭代调用检索工具，并通过 SSE 推送 token、工具调用、工具结果、PDF 页图和上下文状态。省略 conversation_id 会先创建并持久化新会话，流首事件返回会话 ID 和规则标题；标题在第 1/3/5 个用户问题后由 Agent 模型只根据用户问题总结。请求体只接收当前问题、文件 ID 和 conversation_id；完整事件与模型续聊状态由服务端持久化并恢复。引用文件尚未处理完成，或同一会话已有研究轮次运行时，返回 HTTP 409。事件在发送到 SSE 前先保存；客户端中止连接时保存安全续聊快照及 cancelled 终态。持久化失败时本轮停止并返回 persistence_error。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。 登录请求及使用 Cookie 的写请求必须携带 `X-Requested-With: XMLHttpRequest`。",
+        "description": "为当前消息加载 1–20 个已处理完成的文件，使用配置中的 Agent 模型自主迭代调用检索工具，并通过 SSE（data JSON 的 type 字段区分）推送 token、thinking、工具调用、工具结果、PDF 页图和上下文状态。省略 conversation_id 会先创建并持久化新会话，首事件返回会话 ID 与标题（第 1/3/5 问后异步 AI 总结标题）。请求体只接收 file_ids、question 和可选 conversation_id；完整事件与模型续聊状态由服务端持久化并恢复。上下文采用分级压缩（已消费 PDF 页图即时卸载、旧工具结果按滞回水位折叠为可回查坐标信封、read_table 自动紧凑化 HTML 表格、超阈值后台锚定增量合并 4 分区证据台账，并结合真实 prompt_tokens 动态输出 calibration_ratio 校准系数）。终态 done/error 附带 turn_id、整轮累计 token_usage 与 duration_ms。模型未配置返回 HTTP 503；文件不存在返回 404；引用文件尚未处理完成或同一会话已有运行轮次返回 HTTP 409。事件先持久化再推送 SSE；客户端中止连接时保存安全续聊快照及 cancelled 终态；持久化失败返回 persistence_error。\n\n**访问权限**：管理员会话、API Key 或 IP 白名单。白名单匹配来源 IP/CIDR，不匹配端口。 登录请求及使用 Cookie 的写请求必须携带 `X-Requested-With: XMLHttpRequest`。",
         "security": [
           {
             "AdminSession": []
@@ -6291,6 +7389,81 @@
   },
   "components": {
     "schemas": {
+      "AgentConversationUpdateRequest": {
+        "properties": {
+          "title": {
+            "type": "string",
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Title"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "title"
+        ],
+        "title": "AgentConversationUpdateRequest"
+      },
+      "AgentRunRequest": {
+        "properties": {
+          "file_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "maxItems": 20,
+            "minItems": 1,
+            "title": "File Ids"
+          },
+          "question": {
+            "type": "string",
+            "maxLength": 12000,
+            "minLength": 1,
+            "title": "Question"
+          },
+          "conversation_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 36,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Conversation Id"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "file_ids",
+          "question"
+        ],
+        "title": "AgentRunRequest"
+      },
+      "AgentSuggestionsRequest": {
+        "properties": {
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 100,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Turn Id"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "AgentSuggestionsRequest"
+      },
       "AllowCreate": {
         "properties": {
           "base_version": {
@@ -6337,6 +7510,31 @@
             "default": "default",
             "description": "归属文档类型，默认 `default`。"
           },
+          "version": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Version",
+            "description": "缺省时新增下一版本；指定时更新该版本"
+          },
+          "version_name": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 200
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Version Name"
+          },
           "rule_name": {
             "type": "string",
             "maxLength": 200,
@@ -6379,6 +7577,18 @@
             "title": "Depend Fields",
             "description": "依赖的字段 ID 列表（用于取值并填充占位符）。"
           },
+          "extra_params": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Extra Params"
+          },
           "web_search": {
             "anyOf": [
               {
@@ -6394,8 +7604,8 @@
           },
           "is_formatted": {
             "type": "integer",
-            "maximum": 1,
-            "minimum": 0,
+            "maximum": 1.0,
+            "minimum": 0.0,
             "title": "Is Formatted",
             "default": 0,
             "description": "[custom] 格式化输出开关（0/1，默认 0）。0=模型返回纯文本 `value`；1=按 `output_schema` 返回结构化 JSON 字符串。仅 `custom` 生效。"
@@ -6660,7 +7870,7 @@
               }
             ],
             "title": "Model Config",
-            "description": "可选的本次请求模型配置，按分组部分覆盖设置；未传字段沿用服务器设置。model_config 不传、传 null 或 {} 均不覆盖设置，分组值必须是对象。\n\nextraction：base_url(str)、model(str)、api_key(str)、timeout(int>=1)、retry_count(int>=1)、max_context_length(int>=1)、temperature(float>=0)、top_p(float 0..1 或 null)、extra_params(object，合并到请求顶层；可包含 extra_body 等嵌套参数)。\n\nanalysis：base_url(str)、model(str)、api_key(str)、retry_count(int>=1)、temperature(float>=0)、top_p(float 0..1 或 null)、extra_params(object，合并到请求顶层)、calc_precision(int>=0)、judge_timeout(int>=1)。\n\nrerank：base_url/model/api_key(str)、timeout/retry_count(int>=1)，用于 Cohere-compatible /rerank；请求级覆盖仍使用服务器 global_rerank 并发池。\n\ntable_name_validation：base_url/model/api_key(str 或 null)、timeout/retry_count/max_context_length/max_context_lines(int>=1 或 null)、temperature(float>=0 或 null)、top_p(float 0..1 或 null)、extra_params(object 或 null)；max_concurrency 不允许覆盖。base_url/model 为空或 null 时继承 extraction；api_key 仅 null 时继承，空字符串不发送鉴权头。timeout/retry_count/max_context_length/temperature/top_p 为 null 时继承 extraction；max_context_lines 为 null 时使用 3 行；未设置 extra_params.enable_thinking 时继承 extraction 中该键，其它附加参数（包括 extra_body）不继承。\n\nvl_model：base_url/api_key/model(str)、temperature(float>=0)、max_tokens/timeout/default_max_pixels(int>=1)、extra_params(object，合并到请求顶层)；global_max_concurrency 与 pdf_storage_dir 不允许覆盖。\n\nembedding 仅支持 base_url/model/api_key(str)，兼容 model_name；embedding_dim/batch_size/timeout/retry_count 不允许覆盖。\n\nextraction/table_name_validation 兼容 llm_base_url、llm_model、llm_api_key、llm_timeout、llm_retry_count 别名；别名与规范字段冲突时拒绝请求。extra_params 的 JSON 对象按键合并，覆盖 temperature/top_p；model/messages/stream 由系统控制。timeout/judge_timeout 单位为秒；retry_count 是包含首次调用的最大尝试次数。附加参数可按需设置 enable_thinking 等供应商参数；空对象表示不附加参数。不支持 concurrency 或其它并发字段，仍使用服务器并发限制。管理员会话、API Key 和 IP 白名单调用者均可按相同字段规则覆盖模型连接与参数。 同一批次所有 items 共用本配置。"
+            "description": "可选的本次请求模型配置，按分组部分覆盖设置；未传字段沿用服务器设置。model_config 不传、传 null 或 {} 均不覆盖设置，分组值必须是对象。\n\nextraction：base_url(str)、model(str)、api_key(str)、timeout(int>=1)、retry_count(int>=1)、max_context_length/max_context_tokens(int>=1)、temperature(float>=0)、top_p(float 0..1 或 null)、extra_params(object，合并到请求顶层；可包含 extra_body 等嵌套参数)。\n\nanalysis：base_url(str)、model(str)、api_key(str)、retry_count(int>=1)、temperature(float>=0)、top_p(float 0..1 或 null)、max_context_tokens(int>=1)、extra_params(object，合并到请求顶层)、calc_precision(int>=0)、judge_timeout(int>=1)。\n\nrerank：base_url/model/api_key(str)、timeout/retry_count(int>=1)，用于 Cohere-compatible /rerank；请求级覆盖仍使用服务器 global_rerank 并发池。\n\ntable_name_validation：base_url/model/api_key(str 或 null)、timeout/retry_count/max_context_length/max_context_tokens/max_context_lines(int>=1 或 null)、temperature(float>=0 或 null)、top_p(float 0..1 或 null)、extra_params(object 或 null)；max_concurrency 不允许覆盖。base_url/model 为空或 null 时继承 extraction；api_key 仅 null 时继承，空字符串不发送鉴权头。timeout/retry_count/max_context_length/max_context_tokens/temperature/top_p 为 null 时继承 extraction；max_context_lines 为 null 时使用 3 行；未设置 extra_params.enable_thinking 时继承 extraction 中该键，其它附加参数（包括 extra_body）不继承。\n\nvl_model：base_url/api_key/model(str)、temperature(float>=0)、max_tokens/timeout/default_max_pixels(int>=1)、extra_params(object，合并到请求顶层)；global_max_concurrency 与 pdf_storage_dir 不允许覆盖。\n\nembedding 仅支持 base_url/model/api_key(str)，兼容 model_name；embedding_dim/batch_size/timeout/retry_count 不允许覆盖。\n\nextraction/table_name_validation 兼容 llm_base_url、llm_model、llm_api_key、llm_timeout、llm_retry_count 别名；别名与规范字段冲突时拒绝请求。extra_params 的 JSON 对象按键合并，覆盖 temperature/top_p；model/messages/stream 由系统控制。timeout/judge_timeout 单位为秒；retry_count 是包含首次调用的最大尝试次数。附加参数可按需设置 enable_thinking 等供应商参数；空对象表示不附加参数。不支持 concurrency 或其它并发字段，仍使用服务器并发限制。管理员会话、API Key 和 IP 白名单调用者均可按相同字段规则覆盖模型连接与参数。 同一批次所有 items 共用本配置。"
           },
           "mode": {
             "$ref": "#/components/schemas/AnalysisRunModeEnum",
@@ -6695,6 +7905,14 @@
             "$ref": "#/components/schemas/CallbackModeEnum",
             "default": "full",
             "description": "回调粒度：`full`（默认）推送每条 `rule_done`；`simple` 跳过 `rule_done`，只推任务开始与一次 `task_done`"
+          },
+          "rule_versions": {
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 1.0
+            },
+            "type": "object",
+            "title": "Rule Versions"
           },
           "items": {
             "items": {
@@ -6760,6 +7978,19 @@
             "title": "Items",
             "type": "array",
             "description": "逐业务输入的执行汇总列表。响应 `items[i]` 对应请求 `items[i]`，不是逐规则列表；逐规则列表位于各元素的 `results[]`。"
+          },
+          "token_usage": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Token Usage"
           }
         },
         "required": [
@@ -6865,6 +8096,11 @@
             "title": "Rule Id",
             "description": "本条结果对应的规则 ID。"
           },
+          "version": {
+            "type": "integer",
+            "title": "Version",
+            "default": 1
+          },
           "rule_name": {
             "type": "string",
             "title": "Rule Name",
@@ -6907,6 +8143,18 @@
             ],
             "title": "Source Refs",
             "description": "依赖字段溯源；`source=values` 通常为 null，`source=file` 可包含提取溯源。"
+          },
+          "token_usage": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Token Usage"
           },
           "success": {
             "type": "boolean",
@@ -7046,7 +8294,7 @@
               }
             ],
             "title": "Model Config",
-            "description": "可选的本次请求模型配置，按分组部分覆盖设置；未传字段沿用服务器设置。model_config 不传、传 null 或 {} 均不覆盖设置，分组值必须是对象。\n\nextraction：base_url(str)、model(str)、api_key(str)、timeout(int>=1)、retry_count(int>=1)、max_context_length(int>=1)、temperature(float>=0)、top_p(float 0..1 或 null)、extra_params(object，合并到请求顶层；可包含 extra_body 等嵌套参数)。\n\nanalysis：base_url(str)、model(str)、api_key(str)、retry_count(int>=1)、temperature(float>=0)、top_p(float 0..1 或 null)、extra_params(object，合并到请求顶层)、calc_precision(int>=0)、judge_timeout(int>=1)。\n\nrerank：base_url/model/api_key(str)、timeout/retry_count(int>=1)，用于 Cohere-compatible /rerank；请求级覆盖仍使用服务器 global_rerank 并发池。\n\ntable_name_validation：base_url/model/api_key(str 或 null)、timeout/retry_count/max_context_length/max_context_lines(int>=1 或 null)、temperature(float>=0 或 null)、top_p(float 0..1 或 null)、extra_params(object 或 null)；max_concurrency 不允许覆盖。base_url/model 为空或 null 时继承 extraction；api_key 仅 null 时继承，空字符串不发送鉴权头。timeout/retry_count/max_context_length/temperature/top_p 为 null 时继承 extraction；max_context_lines 为 null 时使用 3 行；未设置 extra_params.enable_thinking 时继承 extraction 中该键，其它附加参数（包括 extra_body）不继承。\n\nvl_model：base_url/api_key/model(str)、temperature(float>=0)、max_tokens/timeout/default_max_pixels(int>=1)、extra_params(object，合并到请求顶层)；global_max_concurrency 与 pdf_storage_dir 不允许覆盖。\n\nembedding 仅支持 base_url/model/api_key(str)，兼容 model_name；embedding_dim/batch_size/timeout/retry_count 不允许覆盖。\n\nextraction/table_name_validation 兼容 llm_base_url、llm_model、llm_api_key、llm_timeout、llm_retry_count 别名；别名与规范字段冲突时拒绝请求。extra_params 的 JSON 对象按键合并，覆盖 temperature/top_p；model/messages/stream 由系统控制。timeout/judge_timeout 单位为秒；retry_count 是包含首次调用的最大尝试次数。附加参数可按需设置 enable_thinking 等供应商参数；空对象表示不附加参数。不支持 concurrency 或其它并发字段，仍使用服务器并发限制。管理员会话、API Key 和 IP 白名单调用者均可按相同字段规则覆盖模型连接与参数。"
+            "description": "可选的本次请求模型配置，按分组部分覆盖设置；未传字段沿用服务器设置。model_config 不传、传 null 或 {} 均不覆盖设置，分组值必须是对象。\n\nextraction：base_url(str)、model(str)、api_key(str)、timeout(int>=1)、retry_count(int>=1)、max_context_length/max_context_tokens(int>=1)、temperature(float>=0)、top_p(float 0..1 或 null)、extra_params(object，合并到请求顶层；可包含 extra_body 等嵌套参数)。\n\nanalysis：base_url(str)、model(str)、api_key(str)、retry_count(int>=1)、temperature(float>=0)、top_p(float 0..1 或 null)、max_context_tokens(int>=1)、extra_params(object，合并到请求顶层)、calc_precision(int>=0)、judge_timeout(int>=1)。\n\nrerank：base_url/model/api_key(str)、timeout/retry_count(int>=1)，用于 Cohere-compatible /rerank；请求级覆盖仍使用服务器 global_rerank 并发池。\n\ntable_name_validation：base_url/model/api_key(str 或 null)、timeout/retry_count/max_context_length/max_context_tokens/max_context_lines(int>=1 或 null)、temperature(float>=0 或 null)、top_p(float 0..1 或 null)、extra_params(object 或 null)；max_concurrency 不允许覆盖。base_url/model 为空或 null 时继承 extraction；api_key 仅 null 时继承，空字符串不发送鉴权头。timeout/retry_count/max_context_length/max_context_tokens/temperature/top_p 为 null 时继承 extraction；max_context_lines 为 null 时使用 3 行；未设置 extra_params.enable_thinking 时继承 extraction 中该键，其它附加参数（包括 extra_body）不继承。\n\nvl_model：base_url/api_key/model(str)、temperature(float>=0)、max_tokens/timeout/default_max_pixels(int>=1)、extra_params(object，合并到请求顶层)；global_max_concurrency 与 pdf_storage_dir 不允许覆盖。\n\nembedding 仅支持 base_url/model/api_key(str)，兼容 model_name；embedding_dim/batch_size/timeout/retry_count 不允许覆盖。\n\nextraction/table_name_validation 兼容 llm_base_url、llm_model、llm_api_key、llm_timeout、llm_retry_count 别名；别名与规范字段冲突时拒绝请求。extra_params 的 JSON 对象按键合并，覆盖 temperature/top_p；model/messages/stream 由系统控制。timeout/judge_timeout 单位为秒；retry_count 是包含首次调用的最大尝试次数。附加参数可按需设置 enable_thinking 等供应商参数；空对象表示不附加参数。不支持 concurrency 或其它并发字段，仍使用服务器并发限制。管理员会话、API Key 和 IP 白名单调用者均可按相同字段规则覆盖模型连接与参数。"
           },
           "file_id": {
             "type": "string",
@@ -7064,6 +8312,18 @@
             ],
             "title": "Rule Id",
             "description": "已保存规则 ID；与 `config` 二选一。"
+          },
+          "version": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Version"
           },
           "config": {
             "anyOf": [
@@ -7183,7 +8443,7 @@
               }
             ],
             "title": "Model Config",
-            "description": "可选的本次请求模型配置，按分组部分覆盖设置；未传字段沿用服务器设置。model_config 不传、传 null 或 {} 均不覆盖设置，分组值必须是对象。\n\nextraction：base_url(str)、model(str)、api_key(str)、timeout(int>=1)、retry_count(int>=1)、max_context_length(int>=1)、temperature(float>=0)、top_p(float 0..1 或 null)、extra_params(object，合并到请求顶层；可包含 extra_body 等嵌套参数)。\n\nanalysis：base_url(str)、model(str)、api_key(str)、retry_count(int>=1)、temperature(float>=0)、top_p(float 0..1 或 null)、extra_params(object，合并到请求顶层)、calc_precision(int>=0)、judge_timeout(int>=1)。\n\nrerank：base_url/model/api_key(str)、timeout/retry_count(int>=1)，用于 Cohere-compatible /rerank；请求级覆盖仍使用服务器 global_rerank 并发池。\n\ntable_name_validation：base_url/model/api_key(str 或 null)、timeout/retry_count/max_context_length/max_context_lines(int>=1 或 null)、temperature(float>=0 或 null)、top_p(float 0..1 或 null)、extra_params(object 或 null)；max_concurrency 不允许覆盖。base_url/model 为空或 null 时继承 extraction；api_key 仅 null 时继承，空字符串不发送鉴权头。timeout/retry_count/max_context_length/temperature/top_p 为 null 时继承 extraction；max_context_lines 为 null 时使用 3 行；未设置 extra_params.enable_thinking 时继承 extraction 中该键，其它附加参数（包括 extra_body）不继承。\n\nvl_model：base_url/api_key/model(str)、temperature(float>=0)、max_tokens/timeout/default_max_pixels(int>=1)、extra_params(object，合并到请求顶层)；global_max_concurrency 与 pdf_storage_dir 不允许覆盖。\n\nembedding 仅支持 base_url/model/api_key(str)，兼容 model_name；embedding_dim/batch_size/timeout/retry_count 不允许覆盖。\n\nextraction/table_name_validation 兼容 llm_base_url、llm_model、llm_api_key、llm_timeout、llm_retry_count 别名；别名与规范字段冲突时拒绝请求。extra_params 的 JSON 对象按键合并，覆盖 temperature/top_p；model/messages/stream 由系统控制。timeout/judge_timeout 单位为秒；retry_count 是包含首次调用的最大尝试次数。附加参数可按需设置 enable_thinking 等供应商参数；空对象表示不附加参数。不支持 concurrency 或其它并发字段，仍使用服务器并发限制。管理员会话、API Key 和 IP 白名单调用者均可按相同字段规则覆盖模型连接与参数。 以 JSON 对象字符串传入。"
+            "description": "可选的本次请求模型配置，按分组部分覆盖设置；未传字段沿用服务器设置。model_config 不传、传 null 或 {} 均不覆盖设置，分组值必须是对象。\n\nextraction：base_url(str)、model(str)、api_key(str)、timeout(int>=1)、retry_count(int>=1)、max_context_length/max_context_tokens(int>=1)、temperature(float>=0)、top_p(float 0..1 或 null)、extra_params(object，合并到请求顶层；可包含 extra_body 等嵌套参数)。\n\nanalysis：base_url(str)、model(str)、api_key(str)、retry_count(int>=1)、temperature(float>=0)、top_p(float 0..1 或 null)、max_context_tokens(int>=1)、extra_params(object，合并到请求顶层)、calc_precision(int>=0)、judge_timeout(int>=1)。\n\nrerank：base_url/model/api_key(str)、timeout/retry_count(int>=1)，用于 Cohere-compatible /rerank；请求级覆盖仍使用服务器 global_rerank 并发池。\n\ntable_name_validation：base_url/model/api_key(str 或 null)、timeout/retry_count/max_context_length/max_context_tokens/max_context_lines(int>=1 或 null)、temperature(float>=0 或 null)、top_p(float 0..1 或 null)、extra_params(object 或 null)；max_concurrency 不允许覆盖。base_url/model 为空或 null 时继承 extraction；api_key 仅 null 时继承，空字符串不发送鉴权头。timeout/retry_count/max_context_length/max_context_tokens/temperature/top_p 为 null 时继承 extraction；max_context_lines 为 null 时使用 3 行；未设置 extra_params.enable_thinking 时继承 extraction 中该键，其它附加参数（包括 extra_body）不继承。\n\nvl_model：base_url/api_key/model(str)、temperature(float>=0)、max_tokens/timeout/default_max_pixels(int>=1)、extra_params(object，合并到请求顶层)；global_max_concurrency 与 pdf_storage_dir 不允许覆盖。\n\nembedding 仅支持 base_url/model/api_key(str)，兼容 model_name；embedding_dim/batch_size/timeout/retry_count 不允许覆盖。\n\nextraction/table_name_validation 兼容 llm_base_url、llm_model、llm_api_key、llm_timeout、llm_retry_count 别名；别名与规范字段冲突时拒绝请求。extra_params 的 JSON 对象按键合并，覆盖 temperature/top_p；model/messages/stream 由系统控制。timeout/judge_timeout 单位为秒；retry_count 是包含首次调用的最大尝试次数。附加参数可按需设置 enable_thinking 等供应商参数；空对象表示不附加参数。不支持 concurrency 或其它并发字段，仍使用服务器并发限制。管理员会话、API Key 和 IP 白名单调用者均可按相同字段规则覆盖模型连接与参数。 以 JSON 对象字符串传入。"
           },
           "params": {
             "anyOf": [
@@ -7196,6 +8456,30 @@
             ],
             "title": "Params",
             "description": "文档类型入参的 JSON 对象字符串；值仅支持标量。未传项按类型定义补默认值，未知 key、缺少必填项或 JSON 非法时返回 HTTP 400。"
+          },
+          "field_versions": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Field Versions",
+            "description": "指标版本映射 JSON，如 {\"revenue\":2}；未指定的指标使用最新版本。"
+          },
+          "rule_versions": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rule Versions",
+            "description": "分析规则版本映射 JSON，如 {\"validity_check\":1}；未指定的规则使用最新版本。"
           }
         },
         "type": "object",
@@ -7217,7 +8501,37 @@
               }
             ],
             "title": "Model Config",
-            "description": "可选的本次请求模型配置，按分组部分覆盖设置；未传字段沿用服务器设置。model_config 不传、传 null 或 {} 均不覆盖设置，分组值必须是对象。\n\nextraction：base_url(str)、model(str)、api_key(str)、timeout(int>=1)、retry_count(int>=1)、max_context_length(int>=1)、temperature(float>=0)、top_p(float 0..1 或 null)、extra_params(object，合并到请求顶层；可包含 extra_body 等嵌套参数)。\n\nanalysis：base_url(str)、model(str)、api_key(str)、retry_count(int>=1)、temperature(float>=0)、top_p(float 0..1 或 null)、extra_params(object，合并到请求顶层)、calc_precision(int>=0)、judge_timeout(int>=1)。\n\nrerank：base_url/model/api_key(str)、timeout/retry_count(int>=1)，用于 Cohere-compatible /rerank；请求级覆盖仍使用服务器 global_rerank 并发池。\n\ntable_name_validation：base_url/model/api_key(str 或 null)、timeout/retry_count/max_context_length/max_context_lines(int>=1 或 null)、temperature(float>=0 或 null)、top_p(float 0..1 或 null)、extra_params(object 或 null)；max_concurrency 不允许覆盖。base_url/model 为空或 null 时继承 extraction；api_key 仅 null 时继承，空字符串不发送鉴权头。timeout/retry_count/max_context_length/temperature/top_p 为 null 时继承 extraction；max_context_lines 为 null 时使用 3 行；未设置 extra_params.enable_thinking 时继承 extraction 中该键，其它附加参数（包括 extra_body）不继承。\n\nvl_model：base_url/api_key/model(str)、temperature(float>=0)、max_tokens/timeout/default_max_pixels(int>=1)、extra_params(object，合并到请求顶层)；global_max_concurrency 与 pdf_storage_dir 不允许覆盖。\n\nembedding 仅支持 base_url/model/api_key(str)，兼容 model_name；embedding_dim/batch_size/timeout/retry_count 不允许覆盖。\n\nextraction/table_name_validation 兼容 llm_base_url、llm_model、llm_api_key、llm_timeout、llm_retry_count 别名；别名与规范字段冲突时拒绝请求。extra_params 的 JSON 对象按键合并，覆盖 temperature/top_p；model/messages/stream 由系统控制。timeout/judge_timeout 单位为秒；retry_count 是包含首次调用的最大尝试次数。附加参数可按需设置 enable_thinking 等供应商参数；空对象表示不附加参数。不支持 concurrency 或其它并发字段，仍使用服务器并发限制。管理员会话、API Key 和 IP 白名单调用者均可按相同字段规则覆盖模型连接与参数。"
+            "description": "可选的本次请求模型配置，按分组部分覆盖设置；未传字段沿用服务器设置。model_config 不传、传 null 或 {} 均不覆盖设置，分组值必须是对象。\n\nextraction：base_url(str)、model(str)、api_key(str)、timeout(int>=1)、retry_count(int>=1)、max_context_length/max_context_tokens(int>=1)、temperature(float>=0)、top_p(float 0..1 或 null)、extra_params(object，合并到请求顶层；可包含 extra_body 等嵌套参数)。\n\nanalysis：base_url(str)、model(str)、api_key(str)、retry_count(int>=1)、temperature(float>=0)、top_p(float 0..1 或 null)、max_context_tokens(int>=1)、extra_params(object，合并到请求顶层)、calc_precision(int>=0)、judge_timeout(int>=1)。\n\nrerank：base_url/model/api_key(str)、timeout/retry_count(int>=1)，用于 Cohere-compatible /rerank；请求级覆盖仍使用服务器 global_rerank 并发池。\n\ntable_name_validation：base_url/model/api_key(str 或 null)、timeout/retry_count/max_context_length/max_context_tokens/max_context_lines(int>=1 或 null)、temperature(float>=0 或 null)、top_p(float 0..1 或 null)、extra_params(object 或 null)；max_concurrency 不允许覆盖。base_url/model 为空或 null 时继承 extraction；api_key 仅 null 时继承，空字符串不发送鉴权头。timeout/retry_count/max_context_length/max_context_tokens/temperature/top_p 为 null 时继承 extraction；max_context_lines 为 null 时使用 3 行；未设置 extra_params.enable_thinking 时继承 extraction 中该键，其它附加参数（包括 extra_body）不继承。\n\nvl_model：base_url/api_key/model(str)、temperature(float>=0)、max_tokens/timeout/default_max_pixels(int>=1)、extra_params(object，合并到请求顶层)；global_max_concurrency 与 pdf_storage_dir 不允许覆盖。\n\nembedding 仅支持 base_url/model/api_key(str)，兼容 model_name；embedding_dim/batch_size/timeout/retry_count 不允许覆盖。\n\nextraction/table_name_validation 兼容 llm_base_url、llm_model、llm_api_key、llm_timeout、llm_retry_count 别名；别名与规范字段冲突时拒绝请求。extra_params 的 JSON 对象按键合并，覆盖 temperature/top_p；model/messages/stream 由系统控制。timeout/judge_timeout 单位为秒；retry_count 是包含首次调用的最大尝试次数。附加参数可按需设置 enable_thinking 等供应商参数；空对象表示不附加参数。不支持 concurrency 或其它并发字段，仍使用服务器并发限制。管理员会话、API Key 和 IP 白名单调用者均可按相同字段规则覆盖模型连接与参数。"
+          },
+          "field_versions": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "integer",
+                  "minimum": 1.0
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Field Versions"
+          },
+          "rule_versions": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "integer",
+                  "minimum": 1.0
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rule Versions"
           }
         },
         "type": "object",
@@ -7236,7 +8550,37 @@
               }
             ],
             "title": "Model Config",
-            "description": "可选的本次请求模型配置，按分组部分覆盖设置；未传字段沿用服务器设置。model_config 不传、传 null 或 {} 均不覆盖设置，分组值必须是对象。\n\nextraction：base_url(str)、model(str)、api_key(str)、timeout(int>=1)、retry_count(int>=1)、max_context_length(int>=1)、temperature(float>=0)、top_p(float 0..1 或 null)、extra_params(object，合并到请求顶层；可包含 extra_body 等嵌套参数)。\n\nanalysis：base_url(str)、model(str)、api_key(str)、retry_count(int>=1)、temperature(float>=0)、top_p(float 0..1 或 null)、extra_params(object，合并到请求顶层)、calc_precision(int>=0)、judge_timeout(int>=1)。\n\nrerank：base_url/model/api_key(str)、timeout/retry_count(int>=1)，用于 Cohere-compatible /rerank；请求级覆盖仍使用服务器 global_rerank 并发池。\n\ntable_name_validation：base_url/model/api_key(str 或 null)、timeout/retry_count/max_context_length/max_context_lines(int>=1 或 null)、temperature(float>=0 或 null)、top_p(float 0..1 或 null)、extra_params(object 或 null)；max_concurrency 不允许覆盖。base_url/model 为空或 null 时继承 extraction；api_key 仅 null 时继承，空字符串不发送鉴权头。timeout/retry_count/max_context_length/temperature/top_p 为 null 时继承 extraction；max_context_lines 为 null 时使用 3 行；未设置 extra_params.enable_thinking 时继承 extraction 中该键，其它附加参数（包括 extra_body）不继承。\n\nvl_model：base_url/api_key/model(str)、temperature(float>=0)、max_tokens/timeout/default_max_pixels(int>=1)、extra_params(object，合并到请求顶层)；global_max_concurrency 与 pdf_storage_dir 不允许覆盖。\n\nembedding 仅支持 base_url/model/api_key(str)，兼容 model_name；embedding_dim/batch_size/timeout/retry_count 不允许覆盖。\n\nextraction/table_name_validation 兼容 llm_base_url、llm_model、llm_api_key、llm_timeout、llm_retry_count 别名；别名与规范字段冲突时拒绝请求。extra_params 的 JSON 对象按键合并，覆盖 temperature/top_p；model/messages/stream 由系统控制。timeout/judge_timeout 单位为秒；retry_count 是包含首次调用的最大尝试次数。附加参数可按需设置 enable_thinking 等供应商参数；空对象表示不附加参数。不支持 concurrency 或其它并发字段，仍使用服务器并发限制。管理员会话、API Key 和 IP 白名单调用者均可按相同字段规则覆盖模型连接与参数。"
+            "description": "可选的本次请求模型配置，按分组部分覆盖设置；未传字段沿用服务器设置。model_config 不传、传 null 或 {} 均不覆盖设置，分组值必须是对象。\n\nextraction：base_url(str)、model(str)、api_key(str)、timeout(int>=1)、retry_count(int>=1)、max_context_length/max_context_tokens(int>=1)、temperature(float>=0)、top_p(float 0..1 或 null)、extra_params(object，合并到请求顶层；可包含 extra_body 等嵌套参数)。\n\nanalysis：base_url(str)、model(str)、api_key(str)、retry_count(int>=1)、temperature(float>=0)、top_p(float 0..1 或 null)、max_context_tokens(int>=1)、extra_params(object，合并到请求顶层)、calc_precision(int>=0)、judge_timeout(int>=1)。\n\nrerank：base_url/model/api_key(str)、timeout/retry_count(int>=1)，用于 Cohere-compatible /rerank；请求级覆盖仍使用服务器 global_rerank 并发池。\n\ntable_name_validation：base_url/model/api_key(str 或 null)、timeout/retry_count/max_context_length/max_context_tokens/max_context_lines(int>=1 或 null)、temperature(float>=0 或 null)、top_p(float 0..1 或 null)、extra_params(object 或 null)；max_concurrency 不允许覆盖。base_url/model 为空或 null 时继承 extraction；api_key 仅 null 时继承，空字符串不发送鉴权头。timeout/retry_count/max_context_length/max_context_tokens/temperature/top_p 为 null 时继承 extraction；max_context_lines 为 null 时使用 3 行；未设置 extra_params.enable_thinking 时继承 extraction 中该键，其它附加参数（包括 extra_body）不继承。\n\nvl_model：base_url/api_key/model(str)、temperature(float>=0)、max_tokens/timeout/default_max_pixels(int>=1)、extra_params(object，合并到请求顶层)；global_max_concurrency 与 pdf_storage_dir 不允许覆盖。\n\nembedding 仅支持 base_url/model/api_key(str)，兼容 model_name；embedding_dim/batch_size/timeout/retry_count 不允许覆盖。\n\nextraction/table_name_validation 兼容 llm_base_url、llm_model、llm_api_key、llm_timeout、llm_retry_count 别名；别名与规范字段冲突时拒绝请求。extra_params 的 JSON 对象按键合并，覆盖 temperature/top_p；model/messages/stream 由系统控制。timeout/judge_timeout 单位为秒；retry_count 是包含首次调用的最大尝试次数。附加参数可按需设置 enable_thinking 等供应商参数；空对象表示不附加参数。不支持 concurrency 或其它并发字段，仍使用服务器并发限制。管理员会话、API Key 和 IP 白名单调用者均可按相同字段规则覆盖模型连接与参数。"
+          },
+          "field_versions": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "integer",
+                  "minimum": 1.0
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Field Versions"
+          },
+          "rule_versions": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "integer",
+                  "minimum": 1.0
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rule Versions"
           }
         },
         "type": "object",
@@ -7255,7 +8599,39 @@
               }
             ],
             "title": "Model Config",
-            "description": "可选的本次请求模型配置，按分组部分覆盖设置；未传字段沿用服务器设置。model_config 不传、传 null 或 {} 均不覆盖设置，分组值必须是对象。\n\nextraction：base_url(str)、model(str)、api_key(str)、timeout(int>=1)、retry_count(int>=1)、max_context_length(int>=1)、temperature(float>=0)、top_p(float 0..1 或 null)、extra_params(object，合并到请求顶层；可包含 extra_body 等嵌套参数)。\n\nanalysis：base_url(str)、model(str)、api_key(str)、retry_count(int>=1)、temperature(float>=0)、top_p(float 0..1 或 null)、extra_params(object，合并到请求顶层)、calc_precision(int>=0)、judge_timeout(int>=1)。\n\nrerank：base_url/model/api_key(str)、timeout/retry_count(int>=1)，用于 Cohere-compatible /rerank；请求级覆盖仍使用服务器 global_rerank 并发池。\n\ntable_name_validation：base_url/model/api_key(str 或 null)、timeout/retry_count/max_context_length/max_context_lines(int>=1 或 null)、temperature(float>=0 或 null)、top_p(float 0..1 或 null)、extra_params(object 或 null)；max_concurrency 不允许覆盖。base_url/model 为空或 null 时继承 extraction；api_key 仅 null 时继承，空字符串不发送鉴权头。timeout/retry_count/max_context_length/temperature/top_p 为 null 时继承 extraction；max_context_lines 为 null 时使用 3 行；未设置 extra_params.enable_thinking 时继承 extraction 中该键，其它附加参数（包括 extra_body）不继承。\n\nvl_model：base_url/api_key/model(str)、temperature(float>=0)、max_tokens/timeout/default_max_pixels(int>=1)、extra_params(object，合并到请求顶层)；global_max_concurrency 与 pdf_storage_dir 不允许覆盖。\n\nembedding 仅支持 base_url/model/api_key(str)，兼容 model_name；embedding_dim/batch_size/timeout/retry_count 不允许覆盖。\n\nextraction/table_name_validation 兼容 llm_base_url、llm_model、llm_api_key、llm_timeout、llm_retry_count 别名；别名与规范字段冲突时拒绝请求。extra_params 的 JSON 对象按键合并，覆盖 temperature/top_p；model/messages/stream 由系统控制。timeout/judge_timeout 单位为秒；retry_count 是包含首次调用的最大尝试次数。附加参数可按需设置 enable_thinking 等供应商参数；空对象表示不附加参数。不支持 concurrency 或其它并发字段，仍使用服务器并发限制。管理员会话、API Key 和 IP 白名单调用者均可按相同字段规则覆盖模型连接与参数。"
+            "description": "可选的本次请求模型配置，按分组部分覆盖设置；未传字段沿用服务器设置。model_config 不传、传 null 或 {} 均不覆盖设置，分组值必须是对象。\n\nextraction：base_url(str)、model(str)、api_key(str)、timeout(int>=1)、retry_count(int>=1)、max_context_length/max_context_tokens(int>=1)、temperature(float>=0)、top_p(float 0..1 或 null)、extra_params(object，合并到请求顶层；可包含 extra_body 等嵌套参数)。\n\nanalysis：base_url(str)、model(str)、api_key(str)、retry_count(int>=1)、temperature(float>=0)、top_p(float 0..1 或 null)、max_context_tokens(int>=1)、extra_params(object，合并到请求顶层)、calc_precision(int>=0)、judge_timeout(int>=1)。\n\nrerank：base_url/model/api_key(str)、timeout/retry_count(int>=1)，用于 Cohere-compatible /rerank；请求级覆盖仍使用服务器 global_rerank 并发池。\n\ntable_name_validation：base_url/model/api_key(str 或 null)、timeout/retry_count/max_context_length/max_context_tokens/max_context_lines(int>=1 或 null)、temperature(float>=0 或 null)、top_p(float 0..1 或 null)、extra_params(object 或 null)；max_concurrency 不允许覆盖。base_url/model 为空或 null 时继承 extraction；api_key 仅 null 时继承，空字符串不发送鉴权头。timeout/retry_count/max_context_length/max_context_tokens/temperature/top_p 为 null 时继承 extraction；max_context_lines 为 null 时使用 3 行；未设置 extra_params.enable_thinking 时继承 extraction 中该键，其它附加参数（包括 extra_body）不继承。\n\nvl_model：base_url/api_key/model(str)、temperature(float>=0)、max_tokens/timeout/default_max_pixels(int>=1)、extra_params(object，合并到请求顶层)；global_max_concurrency 与 pdf_storage_dir 不允许覆盖。\n\nembedding 仅支持 base_url/model/api_key(str)，兼容 model_name；embedding_dim/batch_size/timeout/retry_count 不允许覆盖。\n\nextraction/table_name_validation 兼容 llm_base_url、llm_model、llm_api_key、llm_timeout、llm_retry_count 别名；别名与规范字段冲突时拒绝请求。extra_params 的 JSON 对象按键合并，覆盖 temperature/top_p；model/messages/stream 由系统控制。timeout/judge_timeout 单位为秒；retry_count 是包含首次调用的最大尝试次数。附加参数可按需设置 enable_thinking 等供应商参数；空对象表示不附加参数。不支持 concurrency 或其它并发字段，仍使用服务器并发限制。管理员会话、API Key 和 IP 白名单调用者均可按相同字段规则覆盖模型连接与参数。"
+          },
+          "field_versions": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "integer",
+                  "minimum": 1.0
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Field Versions",
+            "description": "指标版本映射；未指定的指标使用最新版本。"
+          },
+          "rule_versions": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "integer",
+                  "minimum": 1.0
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rule Versions",
+            "description": "分析规则版本映射；未指定的规则使用最新版本。"
           }
         },
         "type": "object",
@@ -7269,6 +8645,41 @@
         ],
         "title": "CallbackModeEnum",
         "description": "回调粒度：full 保留逐条事件；simple 只发阶段/任务终态。"
+      },
+      "ConfigDefaultVersionRequest": {
+        "properties": {
+          "version": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Version"
+          }
+        },
+        "type": "object",
+        "required": [
+          "version"
+        ],
+        "title": "ConfigDefaultVersionRequest"
+      },
+      "ConfigVersionNameRequest": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "maxLength": 200,
+            "title": "Name"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "title": "ConfigVersionNameRequest"
       },
       "CopyConfigsRequest": {
         "properties": {
@@ -7394,7 +8805,7 @@
             "anyOf": [
               {
                 "type": "integer",
-                "minimum": 1
+                "minimum": 1.0
               },
               {
                 "type": "null"
@@ -7404,8 +8815,8 @@
           },
           "enable_embedding": {
             "type": "integer",
-            "maximum": 1,
-            "minimum": 0,
+            "maximum": 1.0,
+            "minimum": 0.0,
             "title": "Enable Embedding",
             "default": 1
           },
@@ -7506,8 +8917,8 @@
           },
           "empty_retry_count": {
             "type": "integer",
-            "maximum": 10,
-            "minimum": 1,
+            "maximum": 10.0,
+            "minimum": 1.0,
             "title": "Empty Retry Count",
             "default": 2
           },
@@ -7529,6 +8940,18 @@
               }
             ],
             "title": "Depend Fields"
+          },
+          "extra_params": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Extra Params"
           },
           "table_name_pattern": {
             "anyOf": [
@@ -7858,6 +9281,18 @@
             "title": "Web Search",
             "description": "[judge/custom] 网络搜索配置（`{enabled, query, count, freshness}`），导出/导入原样携带（占位符不重映射）。"
           },
+          "extra_params": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Extra Params"
+          },
           "is_formatted": {
             "type": "integer",
             "title": "Is Formatted",
@@ -7929,6 +9364,31 @@
             "default": "default",
             "description": "归属文档类型，默认 `default`。"
           },
+          "version": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Version",
+            "description": "缺省时新增下一版本；指定时更新该版本"
+          },
+          "version_name": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 200
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Version Name"
+          },
           "field_name": {
             "type": "string",
             "maxLength": 200,
@@ -7964,8 +9424,8 @@
           },
           "empty_retry_count": {
             "type": "integer",
-            "maximum": 10,
-            "minimum": 1,
+            "maximum": 10.0,
+            "minimum": 1.0,
             "title": "Empty Retry Count",
             "default": 2
           },
@@ -8171,6 +9631,18 @@
             ],
             "title": "Depend Fields",
             "description": "进阶字段引用的普通字段 ID 列表。**由服务端扫描配置算出并覆盖**，请求传入无效；`GET /extraction/fields` 回传。"
+          },
+          "extra_params": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Extra Params"
           }
         },
         "type": "object",
@@ -8246,7 +9718,7 @@
               }
             ],
             "title": "Model Config",
-            "description": "可选的本次请求模型配置，按分组部分覆盖设置；未传字段沿用服务器设置。model_config 不传、传 null 或 {} 均不覆盖设置，分组值必须是对象。\n\nextraction：base_url(str)、model(str)、api_key(str)、timeout(int>=1)、retry_count(int>=1)、max_context_length(int>=1)、temperature(float>=0)、top_p(float 0..1 或 null)、extra_params(object，合并到请求顶层；可包含 extra_body 等嵌套参数)。\n\nanalysis：base_url(str)、model(str)、api_key(str)、retry_count(int>=1)、temperature(float>=0)、top_p(float 0..1 或 null)、extra_params(object，合并到请求顶层)、calc_precision(int>=0)、judge_timeout(int>=1)。\n\nrerank：base_url/model/api_key(str)、timeout/retry_count(int>=1)，用于 Cohere-compatible /rerank；请求级覆盖仍使用服务器 global_rerank 并发池。\n\ntable_name_validation：base_url/model/api_key(str 或 null)、timeout/retry_count/max_context_length/max_context_lines(int>=1 或 null)、temperature(float>=0 或 null)、top_p(float 0..1 或 null)、extra_params(object 或 null)；max_concurrency 不允许覆盖。base_url/model 为空或 null 时继承 extraction；api_key 仅 null 时继承，空字符串不发送鉴权头。timeout/retry_count/max_context_length/temperature/top_p 为 null 时继承 extraction；max_context_lines 为 null 时使用 3 行；未设置 extra_params.enable_thinking 时继承 extraction 中该键，其它附加参数（包括 extra_body）不继承。\n\nvl_model：base_url/api_key/model(str)、temperature(float>=0)、max_tokens/timeout/default_max_pixels(int>=1)、extra_params(object，合并到请求顶层)；global_max_concurrency 与 pdf_storage_dir 不允许覆盖。\n\nembedding 仅支持 base_url/model/api_key(str)，兼容 model_name；embedding_dim/batch_size/timeout/retry_count 不允许覆盖。\n\nextraction/table_name_validation 兼容 llm_base_url、llm_model、llm_api_key、llm_timeout、llm_retry_count 别名；别名与规范字段冲突时拒绝请求。extra_params 的 JSON 对象按键合并，覆盖 temperature/top_p；model/messages/stream 由系统控制。timeout/judge_timeout 单位为秒；retry_count 是包含首次调用的最大尝试次数。附加参数可按需设置 enable_thinking 等供应商参数；空对象表示不附加参数。不支持 concurrency 或其它并发字段，仍使用服务器并发限制。管理员会话、API Key 和 IP 白名单调用者均可按相同字段规则覆盖模型连接与参数。"
+            "description": "可选的本次请求模型配置，按分组部分覆盖设置；未传字段沿用服务器设置。model_config 不传、传 null 或 {} 均不覆盖设置，分组值必须是对象。\n\nextraction：base_url(str)、model(str)、api_key(str)、timeout(int>=1)、retry_count(int>=1)、max_context_length/max_context_tokens(int>=1)、temperature(float>=0)、top_p(float 0..1 或 null)、extra_params(object，合并到请求顶层；可包含 extra_body 等嵌套参数)。\n\nanalysis：base_url(str)、model(str)、api_key(str)、retry_count(int>=1)、temperature(float>=0)、top_p(float 0..1 或 null)、max_context_tokens(int>=1)、extra_params(object，合并到请求顶层)、calc_precision(int>=0)、judge_timeout(int>=1)。\n\nrerank：base_url/model/api_key(str)、timeout/retry_count(int>=1)，用于 Cohere-compatible /rerank；请求级覆盖仍使用服务器 global_rerank 并发池。\n\ntable_name_validation：base_url/model/api_key(str 或 null)、timeout/retry_count/max_context_length/max_context_tokens/max_context_lines(int>=1 或 null)、temperature(float>=0 或 null)、top_p(float 0..1 或 null)、extra_params(object 或 null)；max_concurrency 不允许覆盖。base_url/model 为空或 null 时继承 extraction；api_key 仅 null 时继承，空字符串不发送鉴权头。timeout/retry_count/max_context_length/max_context_tokens/temperature/top_p 为 null 时继承 extraction；max_context_lines 为 null 时使用 3 行；未设置 extra_params.enable_thinking 时继承 extraction 中该键，其它附加参数（包括 extra_body）不继承。\n\nvl_model：base_url/api_key/model(str)、temperature(float>=0)、max_tokens/timeout/default_max_pixels(int>=1)、extra_params(object，合并到请求顶层)；global_max_concurrency 与 pdf_storage_dir 不允许覆盖。\n\nembedding 仅支持 base_url/model/api_key(str)，兼容 model_name；embedding_dim/batch_size/timeout/retry_count 不允许覆盖。\n\nextraction/table_name_validation 兼容 llm_base_url、llm_model、llm_api_key、llm_timeout、llm_retry_count 别名；别名与规范字段冲突时拒绝请求。extra_params 的 JSON 对象按键合并，覆盖 temperature/top_p；model/messages/stream 由系统控制。timeout/judge_timeout 单位为秒；retry_count 是包含首次调用的最大尝试次数。附加参数可按需设置 enable_thinking 等供应商参数；空对象表示不附加参数。不支持 concurrency 或其它并发字段，仍使用服务器并发限制。管理员会话、API Key 和 IP 白名单调用者均可按相同字段规则覆盖模型连接与参数。"
           },
           "file_id": {
             "type": "string",
@@ -8264,6 +9736,18 @@
             ],
             "title": "Field Id",
             "description": "已保存字段配置 ID；与 `config` 二选一。"
+          },
+          "version": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Version"
           },
           "config": {
             "anyOf": [
@@ -8317,13 +9801,13 @@
           },
           "context_before": {
             "type": "integer",
-            "minimum": 0,
+            "minimum": 0.0,
             "title": "Context Before",
             "default": 200
           },
           "context_after": {
             "type": "integer",
-            "minimum": 0,
+            "minimum": 0.0,
             "title": "Context After",
             "default": 200
           },
@@ -8698,14 +10182,15 @@
         "description": "表名匹配方式：`exact` 精确 / `fuzzy` 模糊（相似度）/ `contains` 包含 / `llm` 由 LLM 判定。"
       },
       "TypeParamItem": {
+        "description": "文档类型入参的读取形态。",
         "properties": {
           "param_key": {
-            "type": "string",
-            "title": "Param Key"
+            "title": "Param Key",
+            "type": "string"
           },
           "param_name": {
-            "type": "string",
-            "title": "Param Name"
+            "title": "Param Name",
+            "type": "string"
           },
           "description": {
             "anyOf": [
@@ -8716,6 +10201,7 @@
                 "type": "null"
               }
             ],
+            "default": null,
             "title": "Description"
           },
           "default_value": {
@@ -8727,26 +10213,26 @@
                 "type": "null"
               }
             ],
+            "default": null,
             "title": "Default Value"
           },
           "required": {
-            "type": "integer",
+            "default": 0,
             "title": "Required",
-            "default": 0
+            "type": "integer"
           },
           "priority": {
-            "type": "integer",
+            "default": 0,
             "title": "Priority",
-            "default": 0
+            "type": "integer"
           }
         },
-        "type": "object",
         "required": [
           "param_key",
           "param_name"
         ],
         "title": "TypeParamItem",
-        "description": "文档类型入参的读取形态。"
+        "type": "object"
       },
       "TypeParamUpsert": {
         "properties": {
@@ -8787,8 +10273,8 @@
           },
           "required": {
             "type": "integer",
-            "maximum": 1,
-            "minimum": 0,
+            "maximum": 1.0,
+            "minimum": 0.0,
             "title": "Required",
             "default": 0
           },
@@ -9418,7 +10904,7 @@
             "description": "所有文件字节数之和"
           },
           "success_rate": {
-            "default": 0,
+            "default": 0.0,
             "title": "Success Rate",
             "type": "number",
             "description": "成功率百分比（completed/total×100，保留 2 位）"
@@ -9467,25 +10953,25 @@
             "description": "参与统计的文件数"
           },
           "avg_seconds": {
-            "default": 0,
+            "default": 0.0,
             "title": "Avg Seconds",
             "type": "number",
             "description": "平均耗时（秒）"
           },
           "min_seconds": {
-            "default": 0,
+            "default": 0.0,
             "title": "Min Seconds",
             "type": "number",
             "description": "最短耗时（秒）"
           },
           "max_seconds": {
-            "default": 0,
+            "default": 0.0,
             "title": "Max Seconds",
             "type": "number",
             "description": "最长耗时（秒）"
           },
           "total_seconds": {
-            "default": 0,
+            "default": 0.0,
             "title": "Total Seconds",
             "type": "number",
             "description": "累计耗时（秒）"
@@ -9580,6 +11066,11 @@
             "title": "Stage Durations",
             "type": "array",
             "description": "六阶段耗时，按管线执行顺序固定返回 6 项"
+          },
+          "token_usage": {
+            "additionalProperties": true,
+            "title": "Token Usage",
+            "type": "object"
           },
           "range": {
             "$ref": "#/components/schemas/StatsRangeEnum",
@@ -9967,6 +11458,24 @@
             "default": null,
             "title": "Input Params"
           },
+          "config_versions": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "additionalProperties": {
+                    "type": "integer"
+                  },
+                  "type": "object"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Config Versions"
+          },
           "error": {
             "anyOf": [
               {
@@ -10303,6 +11812,11 @@
             "type": "string",
             "description": "字段 ID"
           },
+          "version": {
+            "default": 1,
+            "title": "Version",
+            "type": "integer"
+          },
           "field_name": {
             "anyOf": [
               {
@@ -10363,6 +11877,19 @@
             "default": null,
             "title": "Source Refs",
             "description": "溯源（结构见 source-refs 指南）"
+          },
+          "token_usage": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Token Usage"
           }
         },
         "required": [
@@ -10385,6 +11912,11 @@
             "title": "Rule Id",
             "type": "string",
             "description": "规则 ID"
+          },
+          "version": {
+            "default": 1,
+            "title": "Version",
+            "type": "integer"
           },
           "rule_name": {
             "anyOf": [
@@ -10459,6 +11991,19 @@
             "default": null,
             "title": "Source Refs",
             "description": "溯源（judge 启用网络搜索时含 _web_search）"
+          },
+          "token_usage": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Token Usage"
           }
         },
         "required": [
@@ -10484,6 +12029,24 @@
             "pattern": "^[a-zA-Z0-9_-]+$",
             "title": "Type Id",
             "type": "string"
+          },
+          "version": {
+            "default": 1,
+            "title": "Version",
+            "type": "integer"
+          },
+          "version_name": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Version Name"
           },
           "field_name": {
             "maxLength": 200,
@@ -10722,6 +12285,52 @@
             "default": null,
             "title": "Depend Fields"
           },
+          "extra_params": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Extra Params"
+          },
+          "available_versions": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Available Versions",
+            "type": "array"
+          },
+          "default_version": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Default Version"
+          },
+          "version_names": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "title": "Version Names",
+            "type": "object"
+          },
           "created_at": {
             "anyOf": [
               {
@@ -10762,6 +12371,11 @@
       },
       "ExtractionTestResponse": {
         "properties": {
+          "version": {
+            "default": 1,
+            "title": "Version",
+            "type": "integer"
+          },
           "search_results": {
             "default": [],
             "items": {
@@ -10853,6 +12467,19 @@
             ],
             "default": null,
             "title": "Debug Events"
+          },
+          "token_usage": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Token Usage"
           }
         },
         "title": "ExtractionTestResponse",
@@ -10873,6 +12500,24 @@
             "pattern": "^[a-zA-Z0-9_-]+$",
             "title": "Type Id",
             "type": "string"
+          },
+          "version": {
+            "default": 1,
+            "title": "Version",
+            "type": "integer"
+          },
+          "version_name": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Version Name"
           },
           "rule_name": {
             "maxLength": 200,
@@ -10912,6 +12557,19 @@
             ],
             "default": null,
             "title": "Depend Fields"
+          },
+          "extra_params": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Extra Params"
           },
           "web_search": {
             "anyOf": [
@@ -10959,6 +12617,39 @@
             "title": "Priority",
             "type": "integer"
           },
+          "available_versions": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Available Versions",
+            "type": "array"
+          },
+          "default_version": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Default Version"
+          },
+          "version_names": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "title": "Version Names",
+            "type": "object"
+          },
           "created_at": {
             "anyOf": [
               {
@@ -11000,6 +12691,11 @@
       },
       "AnalysisTestResponse": {
         "properties": {
+          "version": {
+            "default": 1,
+            "title": "Version",
+            "type": "integer"
+          },
           "input_values": {
             "additionalProperties": {
               "type": "string"
@@ -11026,6 +12722,19 @@
             "title": "Reason",
             "type": "string",
             "description": "理由"
+          },
+          "token_usage": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Token Usage"
           }
         },
         "title": "AnalysisTestResponse",
@@ -11083,61 +12792,6 @@
         "title": "SearchResultItem",
         "type": "object",
         "description": "向量检索命中项。"
-      },
-      "AgentConversationUpdateRequest": {
-        "properties": {
-          "title": {
-            "type": "string",
-            "maxLength": 200,
-            "minLength": 1,
-            "title": "Title"
-          }
-        },
-        "additionalProperties": false,
-        "type": "object",
-        "required": [
-          "title"
-        ],
-        "title": "AgentConversationUpdateRequest"
-      },
-      "AgentRunRequest": {
-        "properties": {
-          "file_ids": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array",
-            "maxItems": 20,
-            "minItems": 1,
-            "title": "File Ids"
-          },
-          "question": {
-            "type": "string",
-            "maxLength": 12000,
-            "minLength": 1,
-            "title": "Question"
-          },
-          "conversation_id": {
-            "anyOf": [
-              {
-                "type": "string",
-                "maxLength": 36,
-                "minLength": 1
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Conversation Id"
-          }
-        },
-        "additionalProperties": false,
-        "type": "object",
-        "required": [
-          "file_ids",
-          "question"
-        ],
-        "title": "AgentRunRequest"
       }
     },
     "securitySchemes": {

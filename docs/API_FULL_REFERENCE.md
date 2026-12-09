@@ -154,6 +154,8 @@ PDF 上传
   - [4.8 GET /extraction/fields/{field_id}/versions 查询字段全部版本](#4-8-get-/extraction/fields/fieldid/versions-查询字段全部版本)
   - [4.9 GET /extraction/fields/{field_id}/versions/{version} 查询指定版本](#4-9-get-/extraction/fields/fieldid/versions/version-查询指定版本)
   - [4.10 PATCH /extraction/fields/{field_id}/versions/{version}/name 修改字段版本名称](#4-10-patch-/extraction/fields/fieldid/versions/version/name-修改字段版本名称)
+  - [4.11 PUT /extraction/fields/{field_id}/default-version 设置字段固定默认版本](#4-11-put-/extraction/fields/fieldid/default-version-设置字段固定默认版本)
+  - [4.12 DELETE /extraction/fields/{field_id}/versions/{version} 删除字段历史版本](#4-12-delete-/extraction/fields/fieldid/versions/version-删除字段历史版本)
 - [5. 逻辑分析接口 /analysis](#5-逻辑分析接口-/analysis)
   - [5.1 GET /analysis/rules 查询分析规则](#5-1-get-/analysis/rules-查询分析规则)
   - [5.2 POST /analysis/rules 新增/更新分析规则](#5-2-post-/analysis/rules-新增/更新分析规则)
@@ -166,6 +168,8 @@ PDF 上传
   - [5.9 GET /analysis/rules/{rule_id}/versions 查询规则版本列表](#5-9-get-/analysis/rules/ruleid/versions-查询规则版本列表)
   - [5.10 GET /analysis/rules/{rule_id}/versions/{version} 查询规则版本详情](#5-10-get-/analysis/rules/ruleid/versions/version-查询规则版本详情)
   - [5.11 PATCH /analysis/rules/{rule_id}/versions/{version}/name 修改规则版本名称](#5-11-patch-/analysis/rules/ruleid/versions/version/name-修改规则版本名称)
+  - [5.12 PUT /analysis/rules/{rule_id}/default-version 设置规则固定默认版本](#5-12-put-/analysis/rules/ruleid/default-version-设置规则固定默认版本)
+  - [5.13 DELETE /analysis/rules/{rule_id}/versions/{version} 删除规则历史版本](#5-13-delete-/analysis/rules/ruleid/versions/version-删除规则历史版本)
 - [6. 文档类型接口 /doctype](#6-文档类型接口-/doctype)
   - [6.1 GET /doctype/list 查询文档类型列表](#6-1-get-/doctype/list-查询文档类型列表)
   - [6.2 POST /doctype 新增/更新文档类型](#6-2-post-/doctype-新增/更新文档类型)
@@ -241,6 +245,7 @@ PDF 上传
   - [16.5 POST /agent/stream 流式问答](#16-5-post-/agent/stream-流式问答)
   - [16.6 GET /agent/skills 查询 Skill](#16-6-get-/agent/skills-查询-skill)
   - [16.7 GET /agent/conversations/{conversation_id}/attachments/{attachment_id} 读取页图](#16-7-get-/agent/conversationsconversation_id/attachmentsattachment_id-读取页图)
+  - [16.8 POST /agent/conversations/{conversation_id}/suggestions 生成推荐追问](#16-8-post-/agent/conversationsconversation_id/suggestions-生成推荐追问)
 - [17. 健康检查、手册读取与服务页面](#17-健康检查-手册读取与服务页面)
   - [17.1 GET /health 存活检查](#17-1-get-/health-存活检查)
   - [17.2 GET /api-reference 读取总手册](#17-2-get-/api-reference-读取总手册)
@@ -263,7 +268,7 @@ PDF 上传
 
 ### 1.2 通用响应信封
 
-大多数 JSON 接口返回 `ResponseWrapper`；例外包括 /agent/files、/health、/invocations/{log_id}/result.json 的裸 JSON，SSE、PDF、HTML 与重定向也不包信封。
+大多数 JSON 接口返回 `ResponseWrapper`；例外包括智能体 `/agent/*` 业务接口、`/health`、`/invocations/{log_id}/result.json` 的裸 JSON，SSE、PDF、图片二进制、HTML 与重定向也不包信封。
 
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|:--:|---|
@@ -495,6 +500,8 @@ curl -X POST 'http://localhost:5019/file/FILE_ID/retry/analyzing?mode=sync' \
 | GET | `/extraction/fields/{field_id}/versions` | [4.8 GET /extraction/fields/{field_id}/versions 查询字段全部版本](#4-8-get-/extraction/fields/fieldid/versions-查询字段全部版本) | 是 |
 | GET | `/extraction/fields/{field_id}/versions/{version}` | [4.9 GET /extraction/fields/{field_id}/versions/{version} 查询指定版本](#4-9-get-/extraction/fields/fieldid/versions/version-查询指定版本) | 是 |
 | PATCH | `/extraction/fields/{field_id}/versions/{version}/name` | [4.10 PATCH /extraction/fields/{field_id}/versions/{version}/name 修改字段版本名称](#4-10-patch-/extraction/fields/fieldid/versions/version/name-修改字段版本名称) | 是 |
+| PUT | `/extraction/fields/{field_id}/default-version` | [4.11 PUT /extraction/fields/{field_id}/default-version 设置字段固定默认版本](#4-11-put-/extraction/fields/fieldid/default-version-设置字段固定默认版本) | 是 |
+| DELETE | `/extraction/fields/{field_id}/versions/{version}` | [4.12 DELETE /extraction/fields/{field_id}/versions/{version} 删除字段历史版本](#4-12-delete-/extraction/fields/fieldid/versions/version-删除字段历史版本) | 是 |
 | DELETE | `/extraction/fields/{field_id}` | [4.4 DELETE /extraction/fields/{field_id} 删除字段配置](#4-4-delete-/extraction/fields/fieldid-删除字段配置) | 是 |
 | GET | `/extraction/fields/{field_id}/check` | [4.5 GET /extraction/fields/{field_id}/check 检查字段 ID 是否存在](#4-5-get-/extraction/fields/fieldid/check-检查字段-id-是否存在) | 是 |
 | POST | `/extraction/test` | [4.6 POST /extraction/test 字段提取同步调试](#4-6-post-/extraction/test-字段提取同步调试) | 是 |
@@ -504,6 +511,8 @@ curl -X POST 'http://localhost:5019/file/FILE_ID/retry/analyzing?mode=sync' \
 | GET | `/analysis/rules/{rule_id}/versions` | [5.9 GET /analysis/rules/{rule_id}/versions 查询规则版本列表](#5-9-get-/analysis/rules/ruleid/versions-查询规则版本列表) | 是 |
 | GET | `/analysis/rules/{rule_id}/versions/{version}` | [5.10 GET /analysis/rules/{rule_id}/versions/{version} 查询规则版本详情](#5-10-get-/analysis/rules/ruleid/versions/version-查询规则版本详情) | 是 |
 | PATCH | `/analysis/rules/{rule_id}/versions/{version}/name` | [5.11 PATCH /analysis/rules/{rule_id}/versions/{version}/name 修改规则版本名称](#5-11-patch-/analysis/rules/ruleid/versions/version/name-修改规则版本名称) | 是 |
+| PUT | `/analysis/rules/{rule_id}/default-version` | [5.12 PUT /analysis/rules/{rule_id}/default-version 设置规则固定默认版本](#5-12-put-/analysis/rules/ruleid/default-version-设置规则固定默认版本) | 是 |
+| DELETE | `/analysis/rules/{rule_id}/versions/{version}` | [5.13 DELETE /analysis/rules/{rule_id}/versions/{version} 删除规则历史版本](#5-13-delete-/analysis/rules/ruleid/versions/version-删除规则历史版本) | 是 |
 | DELETE | `/analysis/rules/{rule_id}` | [5.3 DELETE /analysis/rules/{rule_id} 删除分析规则](#5-3-delete-/analysis/rules/ruleid-删除分析规则) | 是 |
 | GET | `/analysis/rules/{rule_id}/check` | [5.4 GET /analysis/rules/{rule_id}/check 检查规则 ID 是否存在](#5-4-get-/analysis/rules/ruleid/check-检查规则-id-是否存在) | 是 |
 | POST | `/analysis/test` | [5.5 POST /analysis/test 逻辑分析同步调试](#5-5-post-/analysis/test-逻辑分析同步调试) | 是 |
@@ -559,6 +568,7 @@ curl -X POST 'http://localhost:5019/file/FILE_ID/retry/analyzing?mode=sync' \
 | POST | `/agent/stream` | [16.5 POST /agent/stream 流式问答](#16-5-post-/agent/stream-流式问答) | 是 |
 | GET | `/agent/skills` | [16.6 GET /agent/skills 查询 Skill](#16-6-get-/agent/skills-查询-skill) | 是 |
 | GET | `/agent/conversations/{conversation_id}/attachments/{attachment_id}` | [16.7 GET /agent/conversations/{conversation_id}/attachments/{attachment_id} 读取页图](#16-7-get-/agent/conversationsconversation_id/attachmentsattachment_id-读取页图) | 是 |
+| POST | `/agent/conversations/{conversation_id}/suggestions` | [16.8 POST /agent/conversations/{conversation_id}/suggestions 生成推荐追问](#16-8-post-/agent/conversationsconversation_id/suggestions-生成推荐追问) | 是 |
 | GET | `/health` | [17.1 GET /health 存活检查](#17-1-get-/health-存活检查) | 否 |
 
 ## 3. 文件处理接口 `/file`
@@ -2502,6 +2512,52 @@ curl -X PATCH 'http://localhost:5019/extraction/fields/company_name/versions/2/n
 {"code":200,"message":"success","data":{"field_id":"company_name","version":2,"name":"2026 年报正式版"}}
 ```
 
+### 4.11 `PUT /extraction/fields/{field_id}/default-version` 设置字段固定默认版本
+
+固定该字段在未显式指定 `field_versions` 时默认执行的版本号；传 `version: null` 则取消固定，恢复为自动跟随最新版本 `latest_version`。
+
+| 参数 | 位置 | 类型 | 必填 | 约束 | 说明 |
+|---|---|---|:--:|---|---|
+| `field_id` | path | string | 是 | — | 全局字段 ID |
+| `version` | body | integer/null | 是 | `null` 或 ≥1 整数 | 指定固定默认版本；传 `null` 恢复跟随最新版 |
+
+```bash
+curl -X PUT 'http://localhost:5019/extraction/fields/company_name/default-version' \
+  -H 'Authorization: Bearer <API_KEY>' -H 'Content-Type: application/json' \
+  -d '{"version":1}'
+```
+
+```json
+{"code":200,"message":"success","data":{"field_id":"company_name","default_version":1}}
+```
+
+| `data` 字段 | 类型 | 说明 |
+|---|---|---|
+| `field_id` | string | 字段 ID |
+| `default_version` | integer/null | 更新后的默认版本号；`null` 表示跟随最新版本 |
+
+错误状态码：字段或指定版本不存在返回 HTTP 404；请求体格式或版本号不合法返回 HTTP 422。
+
+### 4.12 `DELETE /extraction/fields/{field_id}/versions/{version}` 删除字段历史版本
+
+删除字段的单个历史版本快照。**禁止删除当前最新版本（`latest_version`）或已固定的默认版本（`default_version`）**；已写入的 `extraction_result` 业务结果不会级联删除。
+
+| 参数 | 位置 | 类型 | 必填 | 说明 |
+|---|---|---|:--:|---|
+| `field_id` | path | string | 是 | 全局字段 ID |
+| `version` | path | integer | 是 | 要删除的历史版本号 |
+
+```bash
+curl -X DELETE 'http://localhost:5019/extraction/fields/company_name/versions/1' \
+  -H 'Authorization: Bearer <API_KEY>'
+```
+
+```json
+{"code":200,"message":"指标 company_name 版本 V1 已删除","data":null}
+```
+
+错误状态码：试图删除最新版本或固定默认版本返回 HTTP 409；字段或指定版本不存在返回 HTTP 404；非整数版本号返回 HTTP 422。
+
 ---
 
 ## 5. 逻辑分析接口 `/analysis`
@@ -3397,6 +3453,52 @@ curl -X PATCH 'http://localhost:5019/analysis/rules/profit_margin/versions/1/nam
 ```json
 {"code":200,"message":"success","data":{"rule_id":"profit_margin","version":1,"name":"财报基础版"}}
 ```
+
+### 5.12 `PUT /analysis/rules/{rule_id}/default-version` 设置规则固定默认版本
+
+固定该规则在未显式指定 `rule_versions` 时默认执行的版本号；传 `version: null` 则取消固定，恢复为自动跟随最新版本 `latest_version`。
+
+| 参数 | 位置 | 类型 | 必填 | 约束 | 说明 |
+|---|---|---|:--:|---|---|
+| `rule_id` | path | string | 是 | — | 全局规则 ID |
+| `version` | body | integer/null | 是 | `null` 或 ≥1 整数 | 指定固定默认版本；传 `null` 恢复跟随最新版 |
+
+```bash
+curl -X PUT 'http://localhost:5019/analysis/rules/profit_margin/default-version' \
+  -H 'Authorization: Bearer <API_KEY>' -H 'Content-Type: application/json' \
+  -d '{"version":1}'
+```
+
+```json
+{"code":200,"message":"success","data":{"rule_id":"profit_margin","default_version":1}}
+```
+
+| `data` 字段 | 类型 | 说明 |
+|---|---|---|
+| `rule_id` | string | 规则 ID |
+| `default_version` | integer/null | 更新后的默认版本号；`null` 表示跟随最新版本 |
+
+错误状态码：规则或指定版本不存在返回 HTTP 404；请求体格式或版本号不合法返回 HTTP 422。
+
+### 5.13 `DELETE /analysis/rules/{rule_id}/versions/{version}` 删除规则历史版本
+
+删除规则的单个历史版本快照。**禁止删除当前最新版本（`latest_version`）或已固定的默认版本（`default_version`）**；已写入的 `analysis_result` 业务结果不会级联删除。
+
+| 参数 | 位置 | 类型 | 必填 | 说明 |
+|---|---|---|:--:|---|
+| `rule_id` | path | string | 是 | 全局规则 ID |
+| `version` | path | integer | 是 | 要删除的历史版本号 |
+
+```bash
+curl -X DELETE 'http://localhost:5019/analysis/rules/profit_margin/versions/1' \
+  -H 'Authorization: Bearer <API_KEY>'
+```
+
+```json
+{"code":200,"message":"规则 profit_margin 版本 V1 已删除","data":null}
+```
+
+错误状态码：试图删除最新版本或固定默认版本返回 HTTP 409；规则或指定版本不存在返回 HTTP 404；非整数版本号返回 HTTP 422。
 
 ## 6. 文档类型接口 `/doctype`
 
@@ -6270,7 +6372,7 @@ output_schema 是生成提示词的字段树，不是对模型最终结果逐项
 | `max_tokens` | integer | `4096` | ≥1；单次模型最大输出 Token |
 | `max_rounds` | integer | `25` | ≥1；≤100；Agent 工具调用轮数上限，达到后尝试禁用工具整理回答 |
 | `context_max_tokens` | integer | `24000` | ≥4000；≤1000000；Agent 预计请求 Token 总预算，包括工具定义与输出开销 |
-| `context_compress_threshold` | integer | `18000` | ≥1000；≤1000000；历史摘要触发阈值，不得大于 context_max_tokens |
+| `context_compress_threshold` | integer | `20000` | ≥1000；≤1000000；后台增量证据台账摘要触发阈值，不得大于 `context_max_tokens`；建议设为 `context_max_tokens` 的 80%-85%（触发前会先自动卸载已消费 PDF 页图并按滞回水位折叠旧工具正文） |
 | `context_recent_tool_rounds` | integer | `4` | ≥1；≤50；历史摘要时优先保留的最近完整工具轮数 |
 | `tool_result_max_chars` | integer | `20000` | ≥1000；≤200000；单次工具文本字符上限 |
 | `tool_result_max_tokens` | integer | `10000` | ≥500；≤200000；单次工具文本 Token 上限，同时受字符上限约束 |
@@ -6469,7 +6571,7 @@ agent:
   max_rounds: 25
   max_tokens: 4096
   context_max_tokens: 24000
-  context_compress_threshold: 18000
+  context_compress_threshold: 20000
   tool_result_max_chars: 20000
   tool_result_max_tokens: 10000
 vl_model:
@@ -8597,36 +8699,90 @@ curl 'http://localhost:5019/agent/files?page=1&page_size=20' -H 'Authorization: 
 
 ### 16.2 `GET /agent/conversations` 会话列表
 
-按最近更新时间倒序分页；响应为裸 JSON，不包统一信封。仅返回列表所需的会话 ID、标题及创建/更新时间，不返回问答 JSON。
+按 `updated_at DESC, created_at DESC, conversation_id DESC` 分页返回最近活跃的智能体会话；响应为**裸 JSON 对象**，不包统一信封。仅返回列表展示所需的会话元数据，不加载问答与事件正文。
 
 | 参数 | 位置 | 类型 | 必填 | 默认 / 约束 | 说明 |
 |---|---|---|:--:|---|---|
 | `page` | query | integer | 否 | 1，≥1 | 页码 |
-| `page_size` | query | integer | 否 | 30，1–100 | 页大小 |
+| `page_size` | query | integer | 否 | 30，1–100 | 每页条数 |
+
+```bash
+curl 'http://localhost:5019/agent/conversations?page=1&page_size=30' \
+  -H 'Authorization: Bearer <API_KEY>'
+```
 
 ```json
 {"items":[{"conversation_id":"<CONVERSATION_ID>","title":"付款期限核对","created_at":"2026-11-25T16:00:00","updated_at":"2026-11-25T16:04:00"}],"total":1,"page":1,"page_size":30}
 ```
 
+| 输出 | 类型 | 说明 |
+|---|---|---|
+| `items` | object[] | 当前页会话列表 |
+| `items[].conversation_id` | string | 会话 UUID |
+| `items[].title` | string | 会话标题（首问规则前缀、AI 总结或用户手动标题） |
+| `items[].created_at` / `updated_at` | datetime string/null | ISO 格式创建与最后活动时间（保留期 30 天按 `updated_at` 滚动计算） |
+| `total` / `page` / `page_size` | integer | 会话总数、当前页码、每页条数 |
+
 ### 16.3 `GET /agent/conversations/{conversation_id}` 会话详情
 
-读取单条会话；不存在时返回 404。详情包含标题状态、引用文件，以及按 `event_id` 升序排列的完整事件历史。`model_state` 是服务端续聊所需的内部事件，工作台不会显示它，也不会作为请求 history 回传。
+读取单条会话完整详情；响应为**裸 JSON 对象**，会话不存在时返回 HTTP 404。详情包含标题与编辑状态、该会话聚合出的引用文件清单，以及按 `event_id` 升序排列的完整无损事件时间线。
 
-```json
-{"conversation_id":"<CONVERSATION_ID>","title":"付款期限核对","title_edited":false,"created_at":"2026-11-25T16:00:00","updated_at":"2026-11-25T16:04:00","history":[{"event_id":1,"turn_id":"turn-1","type":"message","created_at":"2026-11-25T16:00:01","payload":{"role":"user","text":"合同的付款期限是多少？","files":[{"file_id":"<FILE_ID>","file_name":"contract.pdf"}]}},{"event_id":2,"turn_id":"turn-1","type":"done","created_at":"2026-11-25T16:00:20","payload":{"rounds":1}},{"event_id":3,"turn_id":"turn-1","type":"model_state","created_at":"2026-11-25T16:00:20","payload":{"messages":[...]}}],"files":[{"file_id":"<FILE_ID>","file_name":"contract.pdf"}]}
+| 参数 | 位置 | 类型 | 必填 | 说明 |
+|---|---|---|:--:|---|
+| `conversation_id` | path | string | 是 | 目标会话 ID |
+
+```bash
+curl 'http://localhost:5019/agent/conversations/<CONVERSATION_ID>' \
+  -H 'Authorization: Bearer <API_KEY>'
 ```
 
-`history[]` 每项包含 `event_id`、`turn_id`、`type`、`payload` 和 `created_at`；按 `event_id` 排序即可无损重建可见对话、思考、Skill 激活、工具调用与结果、上下文状态和终态。`model_state` 保存服务端续聊消息，工作台不渲染它。页图字节不内嵌在详情 JSON 中，工具结果只返回会话授权的附件 URL。
+```json
+{"conversation_id":"<CONVERSATION_ID>","title":"付款期限核对","title_edited":false,"created_at":"2026-11-25T16:00:00","updated_at":"2026-11-25T16:04:00","history":[{"event_id":1,"turn_id":"turn-1","type":"message","created_at":"2026-11-25T16:00:01","payload":{"role":"user","text":"合同的付款期限是多少？","files":[{"file_id":"<FILE_ID>","file_name":"contract.pdf"}]}},{"event_id":2,"turn_id":"turn-1","type":"done","created_at":"2026-11-25T16:00:20","payload":{"rounds":1,"turn_id":"turn-1","duration_ms":3420,"token_usage":{"kind":"agent_run","actual":{"prompt_tokens":7000,"completion_tokens":100,"total_tokens":7100}}}},{"event_id":3,"turn_id":"turn-1","type":"suggested_questions","created_at":"2026-11-25T16:00:22","payload":{"questions":["违约金是否存在上限约定？","验收周期与付款节点如何衔接？"]}},{"event_id":4,"turn_id":"turn-1","type":"model_state","created_at":"2026-11-25T16:00:20","payload":{"messages":[...],"enabled_skills":[...]}}],"files":[{"file_id":"<FILE_ID>","file_name":"contract.pdf"}]}
+```
+
+| 输出 | 类型 | 说明 |
+|---|---|---|
+| `conversation_id` | string | 会话 ID |
+| `title` | string | 当前标题 |
+| `title_edited` | boolean | 是否已被用户手动编辑（为 `true` 时不再自动改名） |
+| `created_at` / `updated_at` | datetime string/null | 创建与最后更新时间 |
+| `files` | object[] | 会话所有轮次聚合去重后的引用文件列表（`file_id`、`file_name`） |
+| `history` | object[] | 按 `event_id` 升序排列的完整时间线事件数组 |
+| `history[].event_id` | integer | 单调递增事件序号 |
+| `history[].turn_id` | string | 所属研究轮次 ID（历史迁移数据为 `legacy-*`） |
+| `history[].type` | string | 事件类型：可见流事件（`message`/`status`/`context_ready`/`context_window`/`context_compact`/`round_start`/`thinking`/`token`/`tool_call_delta`/`tool_call`/`skill_activated`/`tool_result`/`retry`/`synthesis_start`/`done`/`error`/`cancelled`/`suggested_questions`）及内部事件 `model_state` |
+| `history[].payload` | object | 事件载荷；`model_state` 保存服务端续聊所需的 `messages` 与 `enabled_skills`，工作台不渲染也不回传 |
+| `history[].created_at` | datetime string/null | 事件写入时间 |
+
+页图二进制不内嵌在详情 JSON 中，`tool_result.images[]` 仅返回受会话鉴权的附件 ID 与读取 URL。
 
 ### 16.4 `PATCH /agent/conversations/{conversation_id}` 更新会话
 
-请求体只允许设置标题：
+仅用于手动修改会话标题，拒绝额外未知字段（`extra="forbid"`）。响应为**裸 JSON 对象**；会话不存在返回 HTTP 404，标题为空或超长返回 HTTP 422。
 
-| 字段 | 类型 | 约束 | 说明 |
-|---|---|---|---|
-| `title` | string | 1–200 字符，去首尾空白后不能为空 | 设置标题并标记为用户手动编辑；此后不再触发 AI 改名 |
+| 参数 | 位置 | 类型 | 必填 | 约束 | 说明 |
+|---|---|---|:--:|---|---|
+| `conversation_id` | path | string | 是 | — | 目标会话 ID |
+| `title` | body | string | 是 | 1–200 字符，去首尾空白后非空 | 折叠多余空白后保存，并置 `title_edited=true`；此后不再触发 AI 自动改名 |
 
-问答、研究事件和文件引用由服务端在研究过程中自动持久化，不经此接口写入。手动标题保存后，自动标题任务不会覆盖用户输入。
+```bash
+curl -X PATCH 'http://localhost:5019/agent/conversations/<CONVERSATION_ID>' \
+  -H 'Authorization: Bearer <API_KEY>' -H 'Content-Type: application/json' \
+  -d '{"title":"采购合同付款与违约核对"}'
+```
+
+```json
+{"conversation_id":"<CONVERSATION_ID>","title":"采购合同付款与违约核对","title_edited":true,"created_at":"2026-11-25T16:00:00","updated_at":"2026-11-25T16:05:10"}
+```
+
+| 输出 | 类型 | 说明 |
+|---|---|---|
+| `conversation_id` | string | 会话 ID |
+| `title` | string | 规范化后的新标题 |
+| `title_edited` | boolean | 固定更新为 `true` |
+| `created_at` / `updated_at` | datetime string/null | 创建时间与本次更新后的最后活动时间 |
+
+问答、研究事件和文件引用由服务端在 `/agent/stream` 执行期间自动持久化，不经此接口写入。
 
 ### 16.5 `POST /agent/stream` 流式问答
 
@@ -8655,7 +8811,7 @@ data: {"type":"status","message":"正在读取文档检索上下文"}
 
 data: {"type":"context_ready","files":[{"file_id":"<FILE_ID>","file_name":"report.pdf","chunk_count":12,"table_count":3,"section_count":5}]}
 
-data: {"type":"context_window","estimated_tokens":2200,"estimated_request_tokens":7000,"max_tokens":24000}
+data: {"type":"context_window","estimated_tokens":2200,"estimated_request_tokens":7000,"max_tokens":24000,"calibration_ratio":1.0}
 
 data: {"type":"round_start","round":1,"max_rounds":25}
 
@@ -8663,7 +8819,7 @@ data: {"type":"token","round":1,"text":"根据报告，营业收入为……"}
 
 data: {"type":"conversation_title","conversation_id":"<CONVERSATION_ID>","title":"合同付款期限核对"}
 
-data: {"type":"done","rounds":0,"usage":{"prompt_tokens":7000,"completion_tokens":100,"total_tokens":7100}}
+data: {"type":"done","rounds":0,"usage":{"prompt_tokens":7000,"completion_tokens":100,"total_tokens":7100},"turn_id":"<TURN_ID>","token_usage":{"kind":"agent_run","actual":{"prompt_tokens":7000,"completion_tokens":100,"total_tokens":7100},"estimated":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0},"actual_calls":1,"estimated_calls":0,"actual_total_known_calls":1,"estimated_total_known_calls":0,"by_category":{"agent":{"actual":{"prompt_tokens":7000,"completion_tokens":100,"total_tokens":7100},"estimated":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0},"actual_calls":1,"estimated_calls":0,"actual_total_known_calls":1,"estimated_total_known_calls":0}}},"duration_ms":2180}
 ```
 
 上例为无需工具调用的简化成功序列；是否输出思考、工具及 usage 取决于模型。`rounds` 统计工具调用轮次数，直接回答时为 0；它与 `round_start.round` 的模型轮号口径不同。
@@ -8674,8 +8830,8 @@ data: {"type":"done","rounds":0,"usage":{"prompt_tokens":7000,"completion_tokens
 | `conversation_title` | `conversation_id,title` | string/string；第 1、3、5 个用户问题的 AI 标题生成完成后发送；手动编辑后不再生成 |
 | `status` | `message` | string，处理状态 |
 | `context_ready` | `files[]` | 各文件 file_id/file_name:string，chunk_count/table_count/section_count:integer |
-| `context_window` | `estimated_tokens,estimated_request_tokens,max_tokens` | integer，当前历史估算、含工具定义/输出预算的请求估算、上下文上限 |
-| `context_compact` | `state,task_id,estimated_tokens?` | state:string，为 started/waiting/completed/skipped/cancelled；task_id:integer，是本次压缩序号；仅 completed/skipped 含 estimated_tokens:integer；不对应 /analysis/tasks 任务 |
+| `context_window` | `estimated_tokens,estimated_request_tokens,max_tokens,calibration_ratio` | integer/integer/integer/number；经校准的当前历史估算、含工具定义与输出预留的请求估算、上下文上限，以及根据上游真实 `prompt_tokens` 动态平滑计算的校准系数（默认 `1.0`，范围 `0.75–1.50`） |
+| `context_compact` | `state,task_id,estimated_tokens?` | state:string，为 started/waiting/completed/skipped/cancelled；task_id:integer，是本次后台台账压缩序号；仅 completed/skipped 含 estimated_tokens:integer；不对应 /analysis/tasks 任务 |
 | `round_start` | `round,max_rounds` | integer，模型轮号与配置的工具迭代上限 |
 | `thinking` / `token` | `round,text` | integer/string，推理增量或回答文本增量 |
 | `tool_call_delta` | `round,index,id,name_delta,arguments_delta` | integer/integer/string/string/string，按 index 聚合；name_delta/arguments_delta 为追加增量，id 已是当前累计 ID，应以最新值覆盖 |
@@ -8684,8 +8840,8 @@ data: {"type":"done","rounds":0,"usage":{"prompt_tokens":7000,"completion_tokens
 | `tool_result` | `round,tool_call_id,name,content,images` | integer/string/string/string/object[]；页图只返回附件 ID 和会话内 URL，不含 Base64 |
 | `retry` | `round,attempt,message` | integer/integer/string，模型连接重试 |
 | `synthesis_start` | `round` | integer，达到工具迭代上限后整理证据 |
-| `done` | `rounds,usage` | integer/object或null，正常结束；usage 为最后可用模型轮的供应商用量对象，不保证整次运行累计 |
-| `error` | `message` | string，流内错误并结束；不能假定随后一定有 done |
+| `done` | `rounds,usage,turn_id,token_usage,duration_ms` | integer/object或null/string/object/integer，正常结束；`usage` 为最后可用模型轮的供应商用量，`turn_id` 为本轮 ID（可用于请求推荐追问），`token_usage` 为本轮整次运行的累计 Token 快照（区分 `actual`/`estimated` 与 `by_category`），`duration_ms` 为整轮耗时毫秒数 |
+| `error` | `message,turn_id,token_usage,duration_ms` | string/string/object/integer，流内错误并结束；同样附带本轮 `turn_id`、`token_usage` 与 `duration_ms`；不能假定随后一定有 `done` |
 | `persistence_error` | `message` | string，事件无法完整保存时停止本轮；不能将其视为成功完成 |
 
 `history_state` 是服务端内部保存续聊状态用的事件，不通过 SSE 下发。`tool_result.images[]` 当前由 `pdf_reader` 生成，结构如下；客户端应使用会话附件 URL 读取页图。
@@ -8714,7 +8870,10 @@ data: {"type":"round_start","round":2,"max_rounds":25}
 data: {"type":"token","round":2,"text":"第一页显示营业收入为……"}
 ```
 
-上下文整理可能插入以下事件；waiting 仅在预计请求超出上限、需要等待摘要时产生，结束时仍有未完成摘要可能发 cancelled。skipped 表示该摘要完成但未修改当前历史。
+上下文整理采用三级渐进策略（不删除数据库可回放事件，仅作用于模型工作内存与 `model_state`）：
+1. **视觉页图即时卸载**：已被视觉模型消费过的 `pdf_reader` 页图在下一轮前自动卸载为带 `file_id` 与页码的可回查文本占位，尚未被消费的末尾页图保留；
+2. **零成本确定性观察遮蔽**：采用滞回分批机制（高水位触发一次压回低水位，保护前缀缓存），将较早且已消费的大体积工具结果原地折叠为保留原生定位坐标的精简 JSON 信封（豁免 `activate_skill`、`calculator`、报错及短输出）；`read_table` 对无合并单元格的常规 HTML 表格自动转为紧凑 Markdown，合并表剥离冗余属性；跨轮追问自动折叠已完成旧回合的中间工具正文；
+3. **后台锚定增量证据台账**：前两级减负后预计请求仍达到 `agent.context_compress_threshold`（建议设为上限的 80%-85%）时，由同一模型（自动关闭思考链）在后台将新增滑出段增量合并进 4 分区结构化台账；`waiting` 仅在预计请求超出上限、需要等待摘要时产生（超限时批量计算最小切分组数一次腾出余量），结束时仍有未完成摘要可能发 `cancelled`，`skipped` 表示摘要完成但未修改当前历史。运行中激活的 Skill 通过工具结果尾部追加而不改写头部稳定前缀，SSE `tool_result.content` 仍返回简洁 `{"activated": "<name>"}`。
 
 ```text
 data: {"type":"context_compact","state":"started","task_id":1}
@@ -8736,17 +8895,76 @@ data: {"type":"error","message":"Agent 模型返回了无法解析的流式数�
 
 ### 16.6 `GET /agent/skills` 查询 Skill
 
-返回当前有效 Skill 的元数据数组，不返回 Skill 正文。Skill 按标准目录 `xijuan_agent/skills/<skill-name>/SKILL.md` 动态发现；模型初始收到名称和描述，调用 `activate_skill` 后才读取正文并启用对应工具。
+动态扫描 `xijuan_agent/skills/<skill-name>/SKILL.md` 并返回当前有效 Skill 的元数据数组（**裸 JSON 数组**），不返回 Skill 正文。模型初始仅收到名称和描述，调用 `activate_skill` 后才读取正文并启用其 `allowed-tools`（多 Skill 可叠加启用，工具取并集）。
 
-当前 `document-research` 的 `allowed-tools` 为 `search_context search_rule search_chunk_db search_bm25 search_vector_db search_page list_sections read_section list_tables read_table`。其中包含 `list_sections/read_section`，不包含 `search_section` 或 `search_table`。`web_search` 和 `pdf_reader` 是共享工具，无需激活该 Skill。
+当前内置 2 个标准 Skill 与 3 个无需激活的共享工具：
+- **`document-research`**：文档多工具证据检索与精读；`allowed-tools` 为 `search_context search_rule search_chunk_db search_bm25 search_vector_db search_page list_sections read_section list_tables read_table`（章节与表格均采用“先列目录、再按索引精读”，不含 `search_section` 或 `search_table`）。
+- **`workflow-config-advisor`**：基于现场实测为同类文档推荐可落地的字段抽取与逻辑分析工作流配置；共用上述 10 个文档工具。
+- **共享工具**（无需激活 Skill 即可直接调用）：`web_search`（博查联网搜索）、`pdf_reader`（原页视觉阅读，单次最多 8 页）、`calculator`（高精度十进制数学与统计计算）。
+
+```bash
+curl 'http://localhost:5019/agent/skills' -H 'Authorization: Bearer <API_KEY>'
+```
 
 ```json
-[{"name":"document-research","description":"按需检索文档证据，并精读章节或表格。"}]
+[
+  {"name":"document-research","description":"根据证据需求选择检索工具，搜索、比较、核验并读取引用 PDF 的正文、章节和表格证据。"},
+  {"name":"workflow-config-advisor","description":"基于对当前引用 PDF 的现场检索测试，为同类文档推荐可落地的字段抽取与逻辑分析工作流配置（包含来源类型、检索/匹配方式、关键词与正则、上下文字数/停用词/阈值等参数、占位符、提示词及多文档泛化建议）。当用户希望设计、推荐、优化或排查文档抽取配置、分析规则或整套同类文件工作流时使用。"}
+]
 ```
+
+| 输出 | 类型 | 说明 |
+|---|---|---|
+| `[].name` | string | Skill 标识（与目录名一致，小写字母/数字/连字符） |
+| `[].description` | string | Skill 适用场景与能力说明 |
 
 ### 16.7 `GET /agent/conversations/{conversation_id}/attachments/{attachment_id}` 读取页图
 
-返回指定会话拥有的 PDF 页图原始字节，`Content-Type` 为 `image/jpeg`、`image/png` 或 `image/webp`。附件 ID 同时按会话 ID 限定；附件不存在或不属于该会话时返回 404。页图不以内嵌 Base64 形式放入事件历史或会话详情 JSON。
+返回指定会话拥有的 PDF 页图原始二进制字节；需统一鉴权，且严格校验附件归属 `conversation_id`，附件不存在或不属于该会话时返回 HTTP 404。页图不以内嵌 Base64 形式放入事件历史或会话详情 JSON。
+
+| 参数 | 位置 | 类型 | 必填 | 说明 |
+|---|---|---|:--:|---|
+| `conversation_id` | path | string | 是 | 所属会话 ID |
+| `attachment_id` | path | string | 是 | 页图附件整数 ID（来源于 `tool_result.images[].attachment_id`） |
+
+```bash
+curl 'http://localhost:5019/agent/conversations/<CONVERSATION_ID>/attachments/42' \
+  -H 'Authorization: Bearer <API_KEY>' --output page-1.jpg
+```
+
+| 响应头 | 示例值 | 说明 |
+|---|---|---|
+| `Content-Type` | `image/jpeg` / `image/png` / `image/webp` | 原始图片 MIME 类型 |
+| `Cache-Control` | `private, max-age=3600` | 仅限私有客户端缓存 1 小时 |
+| `X-Content-Type-Options` | `nosniff` | 禁止浏览器 MIME 嗅探 |
+
+### 16.8 `POST /agent/conversations/{conversation_id}/suggestions` 生成推荐追问
+
+基于指定已完成轮次（`done`）的用户问题、智能体最终回答、引用文件名与已激活 Skill，调用 `agent` 模型（自动关闭思考开关）生成至多 3 条具体中文追问，并作为 `suggested_questions` 事件持久化到该轮历史；**同一轮次重复请求直接返回已保存结果，不重复调用模型**。响应为**裸 JSON 对象**。
+
+| 参数 | 位置 | 类型 | 必填 | 约束 | 说明 |
+|---|---|---|:--:|---|---|
+| `conversation_id` | path | string | 是 | — | 目标会话 ID |
+| `turn_id` | body | string/null | 否 | 可省略整个请求体；非空时长度 1–100 | 指定轮次 ID；省略时默认取该会话最新一个已完成（`done`）的轮次 |
+
+请求体拒绝多余字段（`extra="forbid"`）。
+
+```bash
+curl -X POST 'http://localhost:5019/agent/conversations/<CONVERSATION_ID>/suggestions' \
+  -H 'Authorization: Bearer <API_KEY>' -H 'Content-Type: application/json' \
+  -d '{"turn_id":"<TURN_ID>"}'
+```
+
+```json
+{"turn_id":"<TURN_ID>","questions":["违约金是否存在最高比例上限？","验收周期与付款节点是如何衔接的？","核对付款条款所在的原始 PDF 页图"]}
+```
+
+| 输出 | 类型 | 说明 |
+|---|---|---|
+| `turn_id` | string/null | 命中的目标轮次 ID；会话中尚无任何已完成轮次时为 `null` |
+| `questions` | string[] | 最多 3 条推荐追问；目标轮次尚未 `done`、无有效最终回答、未配置 `agent` 模型或模型生成失败时优雅降级返回空数组 `[]` |
+
+错误状态码：会话不存在返回 HTTP 404；请求体格式或字段不合法返回 HTTP 422。
 
 ---
 
