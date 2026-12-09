@@ -136,6 +136,28 @@ def test_agent_extra_params_are_merged_and_cannot_replace_request_structure():
         AgentConfig(extra_params={"messages": []})
 
 
+def test_request_payload_merges_multiple_and_mid_system_messages_to_front():
+    config = AgentConfig()
+    original = [
+        {"role": "system", "content": "主系统指令"},
+        {"role": "system", "content": "Skill 正文"},
+        {"role": "system", "content": "[xijuan_agent_memory]\n证据台账"},
+        {"role": "user", "content": "问题一", "_agent_tool_round": 1},
+        {"role": "system", "content": "意外位于中间的系统提示"},
+        {"role": "assistant", "content": "回答一"},
+    ]
+    payload = agent._request_payload(original, config, [])
+    sent = payload["messages"]
+
+    # 只保留唯一一条 system 且位于索引 0，按原序合并，非 system 消息保序且剥离内部字段
+    assert [m["role"] for m in sent] == ["system", "user", "assistant"]
+    assert sent[0]["content"] == "主系统指令\n\nSkill 正文\n\n[xijuan_agent_memory]\n证据台账\n\n意外位于中间的系统提示"
+    assert sent[1] == {"role": "user", "content": "问题一"}
+    assert sent[2] == {"role": "assistant", "content": "回答一"}
+    # 不原地修改输入列表
+    assert len(original) == 6 and original[1]["role"] == "system"
+
+
 def test_agent_stream_route_is_registered():
     from scripts.gen_openapi import build_app
 

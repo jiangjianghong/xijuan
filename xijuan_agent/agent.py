@@ -94,15 +94,47 @@ def _tool_schemas(
     return schemas
 
 
+def _merge_system_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """出站归一化：剥离 `_agent_*` 字段，并将全部 system 消息按序合并为唯一的 `messages[0]`。
+
+    兼容 Qwen / Llama 等严格校验 `System message must be at the beginning` 的本地 Jinja 模板，
+    同时保持稳定前缀（主指令 -> 已归位 Skill -> 记忆台账）的先后顺序不破坏 KV Cache。
+    """
+    system_parts: list[str] = []
+    has_system = False
+    other_messages: list[dict[str, Any]] = []
+    for message in messages:
+        cleaned = {key: value for key, value in message.items() if not key.startswith("_agent_")}
+        if cleaned.get("role") == "system":
+            has_system = True
+            content = cleaned.get("content")
+            if isinstance(content, str):
+                text = content
+            elif isinstance(content, list):
+                text = "\n".join(
+                    str(item.get("text") or "")
+                    for item in content
+                    if isinstance(item, dict) and item.get("type") == "text"
+                )
+            elif content is None:
+                text = ""
+            else:
+                text = str(content)
+            if text:
+                system_parts.append(text)
+        else:
+            other_messages.append(cleaned)
+    if not has_system:
+        return other_messages
+    return [{"role": "system", "content": "\n\n".join(system_parts)}, *other_messages]
+
+
 def _request_payload(
     messages: list[dict[str, Any]], config: AgentConfig, tool_schemas: list[dict[str, Any]]
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "model": config.model,
-        "messages": [
-            {key: value for key, value in message.items() if not key.startswith("_agent_")}
-            for message in messages
-        ],
+        "messages": _merge_system_messages(messages),
         "stream": True,
         "temperature": config.temperature,
         "max_tokens": config.max_tokens,
