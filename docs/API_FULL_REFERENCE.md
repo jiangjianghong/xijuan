@@ -392,7 +392,7 @@ queued -> parsing -> tableing -> chunking -> embedding -> extracting -> analyzin
 |  | `max_context_lines` | integer >= 1 或 null | 表名前文行数上限；`null` 时使用 3 行 |
 |  | `temperature` | number >= 0 或 null | `null` 时继承本次调用的 extraction.temperature |
 |  | `top_p` | number 0..1 或 null | `null` 时继承本次调用的 extraction.top_p；继承结果仍为 `null` 时不发送 |
-|  | `extra_params` | object 或 null | 按键合并到请求顶层；未设置 `enable_thinking` 时仅继承 extraction 中该键，其它参数不继承 |
+|  | `extra_params` | object 或 null | 按键合并到请求顶层；未设置思考参数（`enable_thinking`/`reasoning_effort`/`thinking`）时继承 extraction 中的 `enable_thinking` 与 `reasoning_effort`，其它参数不继承 |
 | `vl_model` | `base_url` / `api_key` / `model` | string | VL API 根地址、Key、模型名 |
 |  | `temperature` | number >= 0 | VL 采样温度 |
 |  | `max_tokens` | integer >= 1 | VL 最大输出 token 数 |
@@ -434,7 +434,7 @@ queued -> parsing -> tableing -> chunking -> embedding -> extracting -> analyzin
 | `POST /extraction/test`、`POST /extraction/test/stream` | JSON 请求体顶层 `model_config`，与字段 `config` 并列 |
 | `POST /analysis/test`、`POST /analysis/test/stream` | JSON 请求体顶层 `model_config`；`re_extract=true` 时临时抽取也使用其中的抽取/VL/Embedding 配置 |
 
-覆盖按字段进行：未传分组或字段继续读取服务器设置。`extra_params` 的键须为字符串，除 model/messages/stream 外可传供应商 JSON 参数，按键浅合并到请求顶层，覆盖 `temperature`、`top_p` 等标准参数；`model`、`messages`、`stream` 由系统控制。请求附加参数与服务器默认按键合并，空对象不会清空已有键，嵌套对象不深合并。字段/规则级 extra_params 之后仍能覆盖同名参数。比如 `{"enable_thinking":true}` 会作为顶层参数发送，`{"extra_body":{"enable_thinking":true}}` 会保留嵌套结构。`api_key` 直接传字符串，空字符串表示本次调用不使用密钥，不接受设置读取接口的 `{configured: bool}` 或设置更新的 secrets 操作。兼容 `embedding.model_name` 及 extraction/table_name_validation 的 `llm_base_url`、`llm_model`、`llm_api_key`、`llm_timeout`、`llm_retry_count` 别名；别名与规范字段值冲突时拒绝请求。
+覆盖按字段进行：未传分组或字段继续读取服务器设置。`extra_params` 的键须为字符串，除 model/messages/stream 外可传供应商 JSON 参数，按键浅合并到请求顶层，覆盖 `temperature`、`top_p` 等标准参数；`model`、`messages`、`stream` 由系统控制。请求附加参数与服务器默认按键合并，空对象不会清空已有键，嵌套对象不深合并。字段/规则级 extra_params 之后仍能覆盖同名参数。比如 `{"reasoning_effort":"low"}` 或 `{"enable_thinking":true}` 会作为顶层参数发送，`{"extra_body":{"enable_thinking":true}}` 会保留嵌套结构。`api_key` 直接传字符串，空字符串表示本次调用不使用密钥，不接受设置读取接口的 `{configured: bool}` 或设置更新的 secrets 操作。兼容 `embedding.model_name` 及 extraction/table_name_validation 的 `llm_base_url`、`llm_model`、`llm_api_key`、`llm_timeout`、`llm_retry_count` 别名；别名与规范字段值冲突时拒绝请求。
 
 配置仅在本次调用及其子任务中生效，不修改 YAML、进程设置或文件记录；后续重试若要继续使用相同模型，需要再次传入。不同请求独立隔离，仍共用服务器的全局和任务并发限制。`concurrency`、旧模型并发字段及 `vl_model.pdf_storage_dir` 不允许覆盖。Embedding 与设置一样只开放 `base_url`、`model`（或 `model_name`）、`api_key`；所选模型需要与现有 Milvus 向量数据及集合维度匹配。
 
@@ -6420,7 +6420,7 @@ output_schema 是生成提示词的字段树，不是对模型最终结果逐项
 | `max_concurrency` | integer/null | `null` | ≥1；旧输入，在未设置 concurrency.task_table_validation 时迁移；设置读取不返回此键 |
 | `temperature` | number/null | `null` | ≥0；表名识别采样温度；null 继承 extraction.temperature |
 | `top_p` | number/null | `null` | ≥0；≤1；null 继承 extraction.top_p；继承后仍为 null 才不发 top_p |
-| `extra_params` | object/null | `null` | 仅 enable_thinking 未设置时继承 extraction 的该键，其他附加参数不继承 |
+| `extra_params` | object/null | `null` | 仅本组未设置思考参数（`enable_thinking`/`reasoning_effort`/`thinking`）时继承 extraction 的 `enable_thinking`/`reasoning_effort`，其他附加参数不继承 |
 
 #### analysis — 配置参数
 
@@ -6588,7 +6588,7 @@ trusted_proxies[] 与 network 使用相同的严格 IP/CIDR 归一化；适用�
 
 请求 model_config 只覆盖六个允许的模型组，范围见 1.7；不覆盖 Agent、web_search、concurrency，也不写回 YAML。extra_params 的常见优先级为：服务器分组 → 请求分组 → 字段/规则 → 单次调用参数，后一层按键覆盖。VL 也读取抽取字段的附加参数。extra_params 键必须为字符串，除 model/messages/stream 外不设固定供应商白名单；可嵌套 extra_body。合并不递归，后层同名键替换整个值；请求传空对象不会清空服务器已有键。
 
-table_name_validation 仅在本组未设置 enable_thinking 时继承 extraction 的该键，不继承 extraction.extra_body 等其它参数。旧 extraction.enable_thinking/extra_body/llm_extra_body、table_name_validation.extra_body/llm_extra_body、analysis.enable_thinking/extra_body、vl_model.extra_body 不再生效，需手工迁移到 extra_params。兼容别名仅限 embedding.model_name 和 extraction/table_name_validation 的 llm_base_url/llm_model/llm_api_key/llm_timeout/llm_retry_count。YAML 同时提供规范键与旧键时规范键优先；请求级两者冲突会拒绝。
+table_name_validation 仅在本组未设置思考参数（`enable_thinking`/`reasoning_effort`/`thinking`）时继承 extraction 的 `enable_thinking` 与 `reasoning_effort`，不继承 extraction.extra_body 等其它参数。旧 extraction.enable_thinking/extra_body/llm_extra_body、table_name_validation.extra_body/llm_extra_body、analysis.enable_thinking/extra_body、vl_model.extra_body 不再生效，需手工迁移到 extra_params。兼容别名仅限 embedding.model_name 和 extraction/table_name_validation 的 llm_base_url/llm_model/llm_api_key/llm_timeout/llm_retry_count。YAML 同时提供规范键与旧键时规范键优先；请求级两者冲突会拒绝。
 
 抽取/表名/分析/Agent/VL 追加 /chat/completions，Embedding 追加 /embeddings，Rerank 追加 /rerank，web_search 使用完整 URL。密钥为空时行为有差异：请求级 api_key 显式空字符串不发模型鉴权头；文本客户端未覆盖且服务器密钥为空时保留 Bearer EMPTY 兼容逻辑。正式向量化显式传密钥，空值不发头；其它直接调用 Embedding 客户端的空配置可能使用 EMPTY。Agent/VL/Rerank 空密钥不发头；博查仍组装 Bearer 头。
 

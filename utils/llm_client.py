@@ -30,10 +30,19 @@ def _resolve_extra_params(config_group, fallback_cfg, call_extra_params):
         model_override(config_group, "extra_params"),
         metric_extra_params(config_group),
     )
-    if config_group == "table_name_validation" and "enable_thinking" not in params:
-        inherited_thinking = fallback_cfg.extra_params.get("enable_thinking")
-        if inherited_thinking is not None:
-            params["enable_thinking"] = inherited_thinking
+    if config_group == "table_name_validation":
+        has_own_thinking = any(
+            key in params for key in ("enable_thinking", "reasoning_effort", "thinking")
+        )
+        if not has_own_thinking:
+            fallback_extra = merge_extra_params(
+                getattr(get_config().extraction, "extra_params", None),
+                getattr(fallback_cfg, "extra_params", None),
+            )
+            for key in ("enable_thinking", "reasoning_effort"):
+                inherited = fallback_extra.get(key)
+                if inherited is not None:
+                    params[key] = inherited
     return merge_extra_params(params, call_extra_params)
 
 

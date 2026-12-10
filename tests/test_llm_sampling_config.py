@@ -95,20 +95,49 @@ async def test_table_validation_sampling_overrides_or_inherits_extraction(monkey
     assert payloads[0]["extra_body"] == {"table": True}
 
 
-def test_table_validation_explicit_null_does_not_inherit_thinking():
+def test_table_validation_explicit_null_does_not_inherit_thinking(monkeypatch):
     cfg = AppConfig()
-    cfg.extraction.extra_params = {"enable_thinking": True}
+    cfg.extraction.extra_params = {"enable_thinking": True, "reasoning_effort": "high"}
     cfg.table_name_validation.extra_params = {"enable_thinking": None}
+    monkeypatch.setattr(llm_client, "get_config", lambda: cfg)
 
     params = llm_client._resolve_extra_params(
         "table_name_validation",
-        cfg.table_name_validation,
         cfg.extraction,
         None,
     )
 
     assert "enable_thinking" in params
     assert params["enable_thinking"] is None
+    assert "reasoning_effort" not in params
+
+
+def test_table_validation_inherits_reasoning_effort_and_respects_own_override(monkeypatch):
+    from utils.model_config import model_config_context, resolve_model_config
+
+    cfg = AppConfig()
+    cfg.extraction.extra_params = {"reasoning_effort": "low", "extraction_only": 1}
+    cfg.table_name_validation.extra_params = None
+    monkeypatch.setattr(llm_client, "get_config", lambda: cfg)
+
+    # 1. table_name_validation 未设思考参数时，继承 extraction 的 reasoning_effort，不继承其它键
+    params = llm_client._resolve_extra_params("table_name_validation", cfg.extraction, None)
+    assert params == {"reasoning_effort": "low"}
+
+    # 2. 请求级 model_config.extraction.extra_params 覆盖 reasoning_effort 时，table_name_validation 同步继承
+    with model_config_context({"extraction": {"extra_params": {"reasoning_effort": "medium"}}}):
+        resolved = resolve_model_config(cfg)
+        params2 = llm_client._resolve_extra_params("table_name_validation", resolved.extraction, None)
+        assert params2 == {"reasoning_effort": "medium"}
+
+    # 3. 请求级 table_name_validation 显式设置 reasoning_effort=none 时，不从 extraction 继承且无冲突
+    with model_config_context({
+        "extraction": {"extra_params": {"enable_thinking": True, "reasoning_effort": "high"}},
+        "table_name_validation": {"extra_params": {"reasoning_effort": "none"}},
+    }):
+        resolved = resolve_model_config(cfg)
+        params3 = llm_client._resolve_extra_params("table_name_validation", resolved.extraction, None)
+        assert params3 == {"reasoning_effort": "none"}
 
 
 async def test_extra_params_merge_at_request_root_and_override_sampling(monkeypatch):
