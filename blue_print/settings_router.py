@@ -8,6 +8,13 @@ from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from model.schemas import ResponseWrapper
+from service.model_probe_service import (
+    MODEL_PROBE_GROUPS,
+    ModelProbeError,
+    fetch_model_list,
+    resolve_probe_target,
+    test_model_connection,
+)
 from service.settings_auth_service import (
     AuthenticationError,
     LoginRateLimitedError,
@@ -46,6 +53,52 @@ class SettingsPatchRequest(BaseModel):
     base_version: str = Field(..., min_length=1)
     changes: dict[str, dict[str, Any]] = Field(default_factory=dict)
     secrets: dict[str, SecretOperation] = Field(default_factory=dict)
+
+
+class ModelProbeFallbackDraft(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    base_url: str | None = None
+    model: str | None = None
+    api_key: SecretOperation | None = None
+
+
+class ModelListProbeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    group: Literal[
+        "embedding",
+        "extraction",
+        "table_name_validation",
+        "analysis",
+        "agent",
+        "agent_helper",
+        "rerank",
+        "vl_model",
+    ]
+    base_url: str | None = None
+    api_key: SecretOperation = Field(default_factory=lambda: SecretOperation(action="keep"))
+    fallback: ModelProbeFallbackDraft | None = None
+
+
+class ModelTestProbeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    group: Literal[
+        "embedding",
+        "extraction",
+        "table_name_validation",
+        "analysis",
+        "agent",
+        "agent_helper",
+        "rerank",
+        "vl_model",
+    ]
+    base_url: str | None = None
+    model: str | None = None
+    api_key: SecretOperation = Field(default_factory=lambda: SecretOperation(action="keep"))
+    extra_params: dict[str, Any] | None = None
+    fallback: ModelProbeFallbackDraft | None = None
 
 
 def get_settings_service() -> SettingsService:
@@ -147,6 +200,57 @@ async def update_config(
     except ConfigWriteError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     return ResponseWrapper(message="配置已保存并即时生效", data=data)
+
+
+@router.post("/models/list", response_model=ResponseWrapper)
+async def list_provider_models(
+    payload: ModelListProbeRequest,
+    _: str = Depends(require_settings_session),
+):
+    """使用当前草稿或已保存配置向 `{base_url}/models` 拉取可选模型列表。"""
+    fb = payload.fallback
+    try:
+        target = resolve_probe_target(
+            group=payload.group,
+            base_url=payload.base_url,
+            api_key_action=payload.api_key.action,
+            api_key_value=payload.api_key.value,
+            fallback_base_url=fb.base_url if fb else None,
+            fallback_api_key_action=fb.api_key.action if (fb and fb.api_key) else None,
+            fallback_api_key_value=fb.api_key.value if (fb and fb.api_key) else None,
+            require_model=False,
+        )
+    except ModelProbeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    result = await fetch_model_list(target)
+    return ResponseWrapper(data=result)
+
+
+@router.post("/models/test", response_model=ResponseWrapper)
+async def test_provider_model(
+    payload: ModelTestProbeRequest,
+    _: str = Depends(require_settings_session),
+):
+    """按分组真实协议（Chat / VL / Embedding / Rerank）测试当前草稿连通性与参数可用性。"""
+    fb = payload.fallback
+    try:
+        target = resolve_probe_target(
+            group=payload.group,
+            base_url=payload.base_url,
+            model=payload.model,
+            api_key_action=payload.api_key.action,
+            api_key_value=payload.api_key.value,
+            extra_params=payload.extra_params,
+            fallback_base_url=fb.base_url if fb else None,
+            fallback_model=fb.model if fb else None,
+            fallback_api_key_action=fb.api_key.action if (fb and fb.api_key) else None,
+            fallback_api_key_value=fb.api_key.value if (fb and fb.api_key) else None,
+            require_model=True,
+        )
+    except ModelProbeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    result = await test_model_connection(target)
+    return ResponseWrapper(data=result)
 
 
 @auth_router.post("/logout", response_model=ResponseWrapper)

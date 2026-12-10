@@ -174,7 +174,12 @@ def test_agent_request_accepts_only_server_owned_continuation_fields():
     request = AgentRunRequest(
         file_ids=["a"], question="问题", conversation_id="conversation-1",
     )
-    assert set(request.model_dump()) == {"file_ids", "question", "conversation_id"}
+    assert set(request.model_dump()) == {"file_ids", "question", "conversation_id", "reasoning_effort"}
+    assert request.reasoning_effort is None
+    for effort in ("none", "low", "medium", "high"):
+        assert AgentRunRequest(file_ids=["a"], question="问题", reasoning_effort=effort).reasoning_effort == effort
+    with pytest.raises(ValueError):
+        AgentRunRequest(file_ids=["a"], question="问题", reasoning_effort="extreme")
     with pytest.raises(ValueError):
         AgentRunRequest(file_ids=["a"], question="问题", history=[])
     with pytest.raises(ValueError):
@@ -1064,3 +1069,137 @@ async def test_summary_disables_thinking_uses_incremental_ledger_and_calibrates_
     assert "<existing_ledger>" in summary_msgs[-1]["content"]
     assert "合同总价 500 万元" in summary_msgs[-1]["content"]
     assert "<new_segment>" in summary_msgs[-1]["content"]
+
+
+def test_resolve_agent_helper_config_inheritance_and_auto_disable_thinking():
+    from utils.config import (
+        AgentHelperConfig,
+        apply_lightweight_thinking_override,
+        resolve_agent_helper_config,
+    )
+
+    primary = AgentConfig(
+        base_url="http://gateway.local:3000/v1",
+        model="qwen3-max",
+        api_key="primary-key",
+        timeout=180,
+        retry_count=2,
+        temperature=0.2,
+        max_tokens=4096,
+        extra_params={
+            "enable_thinking": True,
+            "reasoning_effort": "high",
+            "thinking": {"type": "enabled", "budget_tokens": 2048},
+            "chat_template_kwargs": {"enable_thinking": True, "keep": 1},
+        },
+    )
+
+    # 1. 全留空：继承主模型全部字段，并标记需要自动关闭思考
+    eff, inherited = resolve_agent_helper_config(primary, AgentHelperConfig())
+    assert inherited is True
+    assert eff.base_url == primary.base_url
+    assert eff.model == primary.model
+    assert eff.api_key == "primary-key"
+    light = dict(eff.extra_params)
+    apply_lightweight_thinking_override(light, eff.extra_params)
+    assert light["enable_thinking"] is False
+    assert light["reasoning_effort"] == "none"
+    assert light["thinking"] == {"type": "disabled"}
+    assert light["chat_template_kwargs"] == {"enable_thinking": False, "keep": 1}
+
+    # 2. 仅指定独立辅助模型名：复用同源 base_url/api_key，不继承主模型 extra_params
+    eff2, inherited2 = resolve_agent_helper_config(primary, AgentHelperConfig(model="qwen3-flash"))
+    assert inherited2 is False
+    assert eff2.base_url == primary.base_url
+    assert eff2.model == "qwen3-flash"
+    assert eff2.api_key == "primary-key"
+    assert eff2.extra_params == {}
+
+    # 3. 更换不同源 base_url 且未填 api_key：不继承主模型 api_key（防止密钥外泄）
+    eff3, inherited3 = resolve_agent_helper_config(
+        primary,
+        AgentHelperConfig(base_url="http://other-host:8000/v1", model="fast-helper"),
+    )
+    assert inherited3 is False
+    assert eff3.base_url == "http://other-host:8000/v1"
+    assert eff3.api_key == ""
+
+    # 4. 辅助模型显式指定 extra_params：严格尊重辅助模型自身配置
+    eff4, inherited4 = resolve_agent_helper_config(
+        primary,
+        AgentHelperConfig(extra_params={"reasoning_effort": "low"}),
+    )
+    assert inherited4 is False
+    assert eff4.model == primary.model
+    assert eff4.extra_params == {"reasoning_effort": "low"}
+
+
+@pytest.mark.asyncio
+async def test_stream_agent_reasoning_effort_overrides_primary_only_not_helper(monkeypatch):
+    import asyncio
+    from utils.config import AgentHelperConfig
+
+    primary = AgentConfig(
+        base_url="http://primary.local/v1",
+        model="primary-model",
+        api_key="primary-key",
+        context_max_tokens=4000,
+        context_compress_threshold=1000,
+        context_recent_tool_rounds=1,
+        max_tokens=100,
+        extra_params={"reasoning_effort": "low", "custom_flag": 1},
+    )
+    helper = AgentHelperConfig(
+        model="helper-fast-model",
+        extra_params={"reasoning_effort": "none"},
+    )
+    _patch_stream_dependencies(monkeypatch, primary)
+    monkeypatch.setattr(agent, "get_config", lambda: SimpleNamespace(agent=primary, agent_helper=helper))
+
+    seen_primary = []
+    seen_summary = []
+
+    async def fake_turn(messages, turn_config, *, round_number, tool_schemas):
+        if round_number == 0:
+            seen_summary.append((turn_config.model, dict(turn_config.extra_params)))
+            yield {"type": "token", "text": "## 2. 已确认事实与证据索引\n- 摘要已更新"}
+            return
+        seen_primary.append((turn_config.model, dict(turn_config.extra_params)))
+        if round_number == 1:
+            yield {
+                "type": "turn_complete",
+                "message": {"role": "assistant", "content": None, "tool_calls": [{
+                    "id": "call_1", "function": {"name": "web_search", "arguments": '{"query":"test"}'},
+                }]},
+                "usage": {"prompt_tokens": 1200, "completion_tokens": 40},
+            }
+        else:
+            await asyncio.sleep(0)
+            yield {
+                "type": "turn_complete",
+                "message": {"role": "assistant", "content": "最终答案"},
+                "usage": {"prompt_tokens": 1100, "completion_tokens": 30},
+            }
+
+    async def fake_execute(_name, _args, _context):
+        return ToolOutput("新证据" * 1800)
+
+    monkeypatch.setattr(agent, "_stream_turn", fake_turn)
+    monkeypatch.setattr(agent, "execute_tool", fake_execute)
+
+    prior_history = [
+        {"role": "user", "content": "旧问题"},
+        {"role": "assistant", "content": "旧回答"},
+    ]
+    events = [json.loads(item.split("\n", 1)[0][6:]) async for item in agent.stream_agent(
+        ["file-1"], "继续查", prior_history, [], reasoning_effort="high",
+    )]
+
+    assert events[-1]["type"] == "done"
+    assert seen_primary
+    for model_name, extra in seen_primary:
+        assert model_name == "primary-model"
+        assert extra["reasoning_effort"] == "high"
+        assert extra["custom_flag"] == 1
+    assert seen_summary
+    assert seen_summary[0] == ("helper-fast-model", {"reasoning_effort": "none"})

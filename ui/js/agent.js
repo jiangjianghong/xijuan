@@ -12,7 +12,14 @@
     const SYSTEM_TOOLS = [
         ["activate_skill", "激活技能", "sparkles"],
     ];
-    const ids = ["tool-catalog", "skill-catalog", "skill-total", "reference-summary", "reference-count", "source-caption", "workspace-note", "context-usage", "context-meter", "context-fill", "conversation", "conversation-status", "conversation-title", "edit-title", "title-input", "save-title", "cancel-title", "conversation-list", "conversation-total", "load-more-conversations", "chat-scroll", "chat-inner", "welcome", "composer", "composer-files", "composer-guidance", "question", "attach-files", "send-button", "stop-button", "new-chat", "file-picker", "close-picker", "cancel-picker", "add-picker", "file-search", "file-list", "picker-count", "picker-total", "rail-add-files", "welcome-add-files", "toggle-rail", "close-rail", "rail-backdrop", "reference-panel", "jump-latest", "export-chat", "new-chat-dialog", "cancel-new-chat", "confirm-new-chat", "mermaid-preview-dialog", "mermaid-preview-canvas", "mermaid-zoom-out", "mermaid-zoom-reset", "mermaid-zoom-in", "mermaid-preview-download", "mermaid-preview-copy", "close-mermaid-preview", "toast"];
+    const THINKING_STORAGE_KEY = "xijuan_agent_thinking_pref";
+    const REASONING_LEVELS = [
+        { value: "none", label: "关" },
+        { value: "low", label: "低" },
+        { value: "medium", label: "中" },
+        { value: "high", label: "高" },
+    ];
+    const ids = ["tool-catalog", "skill-catalog", "skill-total", "reference-summary", "reference-count", "source-caption", "workspace-note", "context-usage", "context-meter", "context-fill", "conversation", "conversation-status", "conversation-title", "edit-title", "title-input", "save-title", "cancel-title", "conversation-list", "conversation-total", "load-more-conversations", "chat-scroll", "chat-inner", "welcome", "composer", "composer-files", "composer-guidance", "question", "attach-files", "thinking-control", "thinking-toggle", "thinking-slider-panel", "send-button", "stop-button", "new-chat", "file-picker", "close-picker", "cancel-picker", "add-picker", "file-search", "file-list", "picker-count", "picker-total", "rail-add-files", "welcome-add-files", "toggle-rail", "close-rail", "rail-backdrop", "reference-panel", "jump-latest", "export-chat", "new-chat-dialog", "cancel-new-chat", "confirm-new-chat", "mermaid-preview-dialog", "mermaid-preview-canvas", "mermaid-zoom-out", "mermaid-zoom-reset", "mermaid-zoom-in", "mermaid-preview-download", "mermaid-preview-copy", "close-mermaid-preview", "toast"];
     const els = Object.fromEntries(ids.map(id => [id, document.getElementById(id)]));
     const state = {
         conversationFiles: [], transcript: [], skillCatalog: [], conversationId: null, conversationTitle: "文档研究",
@@ -25,6 +32,7 @@
         suggestionsController: null, suggestionsVersion: 0,
         mermaidPreview: { svg: "", source: "", zoom: 1, baseWidth: 720 },
         followOutput: true, scrollFrame: null, hasStarted: false,
+        thinkingEnabled: false, thinkingLevel: "none", thinkingPanelOpen: false,
     };
     const COPY_ICON_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
     const CHECK_ICON_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>';
@@ -123,6 +131,67 @@
             els["title-input"].select();
         }
     }
+    function loadThinkingPreference() {
+        try {
+            const raw = window.localStorage?.getItem(THINKING_STORAGE_KEY);
+            if (!raw) return;
+            const parsed = JSON.parse(raw);
+            if (parsed && typeof parsed === "object") {
+                state.thinkingEnabled = Boolean(parsed.enabled);
+                if (REASONING_LEVELS.some(item => item.value === parsed.level)) {
+                    state.thinkingLevel = parsed.level;
+                }
+            }
+        } catch {}
+    }
+    function saveThinkingPreference() {
+        try {
+            window.localStorage?.setItem(THINKING_STORAGE_KEY, JSON.stringify({
+                enabled: state.thinkingEnabled,
+                level: state.thinkingLevel,
+            }));
+        } catch {}
+    }
+    function renderThinkingControl() {
+        const control = els["thinking-control"];
+        if (!control) return;
+        const idx = Math.max(0, REASONING_LEVELS.findIndex(item => item.value === state.thinkingLevel));
+        const active = REASONING_LEVELS[idx] || REASONING_LEVELS[0];
+        const isLit = state.thinkingEnabled && active.value !== "none";
+        control.dataset.active = String(isLit);
+        control.dataset.open = String(state.thinkingPanelOpen);
+        control.dataset.selected = String(state.thinkingEnabled);
+        if (els["thinking-toggle"]) {
+            els["thinking-toggle"].setAttribute("aria-expanded", String(state.thinkingPanelOpen));
+            els["thinking-toggle"].title = state.thinkingEnabled
+                ? `思考强度：${active.label}（${active.value}）；点击展开调整`
+                : "点击设置思考强度（当前跟随系统设置）";
+        }
+        if (els["thinking-slider-panel"]) {
+            els["thinking-slider-panel"].hidden = !state.thinkingPanelOpen;
+            els["thinking-slider-panel"].classList.remove("is-dragging");
+            els["thinking-slider-panel"].style.setProperty("--seg-pos", String(idx));
+        }
+        control.querySelectorAll(".thinking-tick").forEach(btn => {
+            const isSelected = state.thinkingEnabled && btn.dataset.level === active.value;
+            btn.classList.toggle("is-active", isSelected);
+            btn.setAttribute("aria-checked", String(isSelected));
+        });
+    }
+    function setThinkingPanelOpen(open) {
+        const next = Boolean(open);
+        if (state.thinkingPanelOpen === next) return;
+        state.thinkingPanelOpen = next;
+        renderThinkingControl();
+    }
+    function setThinkingPreference(enabled, level = state.thinkingLevel) {
+        state.thinkingEnabled = Boolean(enabled);
+        if (REASONING_LEVELS.some(item => item.value === level)) {
+            state.thinkingLevel = level;
+        }
+        saveThinkingPreference();
+        renderThinkingControl();
+    }
     function syncComposer() {
         const running = !!state.controller;
         const backgroundRun = backgroundRunFor();
@@ -133,6 +202,10 @@
         els["send-button"].classList.toggle("hidden", running);
         els["stop-button"].classList.toggle("hidden", !running);
         for (const id of ["attach-files", "rail-add-files", "welcome-add-files"]) els[id].disabled = busy;
+        if (els["thinking-toggle"]) els["thinking-toggle"].disabled = busy;
+        if (busy && state.thinkingPanelOpen) setThinkingPanelOpen(false);
+        els["thinking-slider-panel"]?.classList.toggle("is-disabled", busy);
+        els["thinking-control"]?.querySelectorAll(".thinking-tick").forEach(button => { button.disabled = busy; });
         els["export-chat"].disabled = running || !state.transcript.length;
         els["composer-guidance"].textContent = running ? "正在查阅资料；你可以随时停止研究" : backgroundRun ? "该对话仍在后台研究；完成后会自动载入回答" : loadingConversation ? "正在载入历史对话" : state.conversationFiles.length ? `已引用 ${state.conversationFiles.length} 份文档，可继续追问` : "添加文档后，即可开始有据可循的研究";
         els["send-button"].title = !hasQuestion ? "请输入研究问题" : !state.conversationFiles.length ? "先选择研究文档" : "发送问题（Ctrl / ⌘ + Enter）";
@@ -1214,7 +1287,12 @@
         try {
             const response = await fetch("/agent/stream", {
                 method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json", "X-Requested-With": "XMLHttpRequest" },
-                body: JSON.stringify({ ...(state.conversationId ? { conversation_id: state.conversationId } : {}), file_ids: fileIds, question }), signal: controller.signal,
+                body: JSON.stringify({
+                    ...(state.conversationId ? { conversation_id: state.conversationId } : {}),
+                    file_ids: fileIds,
+                    question,
+                    ...(state.thinkingEnabled ? { reasoning_effort: state.thinkingLevel } : {}),
+                }), signal: controller.signal,
             });
             if (run.discarded) return;
             if (!response.ok) {
@@ -1786,6 +1864,94 @@
         if (!event.isComposing && (event.ctrlKey || event.metaKey) && event.key === "Enter") { event.preventDefault(); els.composer.requestSubmit(); }
     });
     for (const id of ["attach-files", "rail-add-files", "welcome-add-files"]) els[id].addEventListener("click", openPicker);
+    els["thinking-toggle"]?.addEventListener("click", () => setThinkingPanelOpen(!state.thinkingPanelOpen));
+    document.addEventListener("pointerdown", event => {
+        if (!state.thinkingPanelOpen) return;
+        if (!els["thinking-control"]?.contains(event.target)) {
+            setThinkingPanelOpen(false);
+        }
+    });
+    document.addEventListener("keydown", event => {
+        if (event.key === "Escape" && state.thinkingPanelOpen) {
+            setThinkingPanelOpen(false);
+            els["thinking-toggle"]?.focus();
+        }
+    });
+    (() => {
+        const panel = els["thinking-slider-panel"];
+        if (!panel) return;
+        const ticks = [...panel.querySelectorAll(".thinking-tick")];
+        const count = REASONING_LEVELS.length;
+        let dragState = null;
+        let suppressClick = false;
+        const currentIdx = () => Math.max(0, REASONING_LEVELS.findIndex(item => item.value === state.thinkingLevel));
+        const posFromClientX = clientX => {
+            const rect = panel.getBoundingClientRect();
+            const pad = 2;
+            const innerW = Math.max(1, rect.width - pad * 2);
+            const segW = innerW / count;
+            return Math.max(0, Math.min(count - 1, (clientX - rect.left - pad - segW / 2) / segW));
+        };
+        panel.addEventListener("pointerdown", event => {
+            if (!state.thinkingPanelOpen || isCurrentConversationBusy() || event.button > 0) return;
+            dragState = { pointerId: event.pointerId, startX: event.clientX, moved: false, captured: false, floatPos: posFromClientX(event.clientX) };
+        });
+        panel.addEventListener("pointermove", event => {
+            if (!dragState || event.pointerId !== dragState.pointerId) return;
+            if (!dragState.moved && Math.abs(event.clientX - dragState.startX) < 4) return;
+            if (!dragState.captured) {
+                dragState.captured = true;
+                try { panel.setPointerCapture(event.pointerId); } catch {}
+            }
+            dragState.moved = true;
+            els["thinking-control"].dataset.selected = "true";
+            panel.classList.add("is-dragging");
+            const floatPos = posFromClientX(event.clientX);
+            dragState.floatPos = floatPos;
+            panel.style.setProperty("--seg-pos", floatPos.toFixed(4));
+            const nearest = Math.round(floatPos);
+            ticks.forEach(btn => btn.classList.toggle("is-active", Number(btn.dataset.levelIndex) === nearest));
+        });
+        const finishDrag = (event, cancelled = false) => {
+            if (!dragState || event.pointerId !== dragState.pointerId) return;
+            const wasMoved = dragState.moved;
+            const wasCaptured = dragState.captured;
+            const targetIdx = Math.round(dragState.floatPos);
+            if (wasCaptured) {
+                try { panel.releasePointerCapture(event.pointerId); } catch {}
+            }
+            dragState = null;
+            panel.classList.remove("is-dragging");
+            if (wasMoved) {
+                suppressClick = true;
+                setTimeout(() => { suppressClick = false; }, 0);
+                if (cancelled) renderThinkingControl();
+                else setThinkingPreference(true, REASONING_LEVELS[targetIdx]?.value || "none");
+            }
+        };
+        panel.addEventListener("pointerup", e => finishDrag(e, false));
+        panel.addEventListener("pointercancel", e => finishDrag(e, true));
+        ticks.forEach(button => {
+            button.addEventListener("click", () => {
+                if (suppressClick || button.disabled) return;
+                setThinkingPreference(true, button.dataset.level || "none");
+            });
+            button.addEventListener("keydown", event => {
+                if (button.disabled) return;
+                if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+                    event.preventDefault();
+                    const next = Math.min(count - 1, currentIdx() + 1);
+                    setThinkingPreference(true, REASONING_LEVELS[next].value);
+                    ticks[next]?.focus();
+                } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+                    event.preventDefault();
+                    const prev = Math.max(0, currentIdx() - 1);
+                    setThinkingPreference(true, REASONING_LEVELS[prev].value);
+                    ticks[prev]?.focus();
+                }
+            });
+        });
+    })();
     for (const id of ["close-picker", "cancel-picker"]) els[id].addEventListener("click", () => closeDialog(els["file-picker"]));
     els["add-picker"].addEventListener("click", addSelectedFiles);
     els["load-more-conversations"].addEventListener("click", () => loadConversations(true));
@@ -1893,6 +2059,7 @@
             submit({ preventDefault() {} });
         }
     });
+    loadThinkingPreference(); renderThinkingControl();
     renderCatalog(); renderReferences(); toggleRail(false); refreshIcons();
     if (typeof window.fetch === "function") { loadConversations(); loadSkillCatalog(); }
 })();

@@ -9,9 +9,31 @@ const SettingsManager = {
     loading: false,
     saving: false,
     secretState: {},
+    modelListsByGroup: {},
+    modelListsByBaseUrl: {},
+    probeBusy: {},
     scrollFrame: null,
     pendingGroup: null,
     lastJump: null,
+
+    MODEL_PROBE_GROUPS: new Set([
+        'embedding', 'extraction', 'table_name_validation',
+        'analysis', 'agent', 'agent_helper', 'rerank', 'vl_model',
+    ]),
+    INHERIT_PARENT_GROUPS: {
+        table_name_validation: 'extraction',
+        agent_helper: 'agent',
+    },
+    THINKING_GROUPS: new Set([
+        'extraction', 'table_name_validation', 'analysis',
+        'agent', 'agent_helper', 'vl_model',
+    ]),
+    REASONING_LEVELS: [
+        { value: 'none', label: '关闭' },
+        { value: 'low', label: '低' },
+        { value: 'medium', label: '中' },
+        { value: 'high', label: '高' },
+    ],
 
     GROUPS: [
         { id: 'access_control', label: '接口访问控制', icon: 'shield-check', description: '管理调用程序的密钥与免密访问来源，操作后即时生效' },
@@ -21,11 +43,12 @@ const SettingsManager = {
         { id: 'mineru', label: 'MinerU', icon: 'file-scan', description: 'PDF 解析服务与上传限制' },
         { id: 'chunking', label: '文本分块', icon: 'split', description: '文本切分长度、重叠与分隔符' },
         { id: 'tokenizer', label: 'Token 计算', icon: 'hash', description: '本地 tiktoken 编码标准，供上下文预算和 Token 分块使用' },
-        { id: 'table_name_validation', label: '表格名校验', icon: 'table-properties', description: '独立的表格名称识别模型配置' },
+        { id: 'table_name_validation', label: '表格名校验', icon: 'table-properties', description: '独立的表格名称识别模型配置，留空项继承字段提取' },
         { id: 'extraction', label: '字段提取', icon: 'scan-text', description: '字段提取使用的语言模型' },
         { id: 'analysis', label: '逻辑分析', icon: 'waypoints', description: '独立的分析模型与计算精度，需单独配置服务地址和模型名称' },
         { id: 'embedding', label: '向量化', icon: 'binary', description: 'Embedding 服务连接与只读运行参数' },
-        { id: 'agent', label: '智能体 Agent', icon: 'bot', description: '工具调用、文本回答和 PDF 图片共用的 OpenAI 兼容模型；最大迭代轮数即时生效' },
+        { id: 'agent', label: '智能体主模型', icon: 'bot', description: '负责工具调用、研究回答与 PDF 视觉阅读的主模型；最大迭代轮数与上下文参数即时生效' },
+        { id: 'agent_helper', label: '智能体辅助模型', icon: 'sparkles', description: '专用于后台证据台账摘要、会话自动标题与推荐追问；留空项自动继承智能体主模型' },
         { id: 'vl_model', label: 'VL 视觉模型', icon: 'scan-eye', description: '视觉模型、图像限制与并发' },
         { id: 'rerank', label: 'Rerank 重排', icon: 'list-filter', description: 'Cohere-compatible 候选结果重排模型' },
         { id: 'web_search', label: '博查网络搜索', icon: 'search', description: 'Judge 规则使用的联网搜索服务' },
@@ -108,6 +131,16 @@ const SettingsManager = {
             ['context_recent_tool_rounds', '保留工具调用组', 'number', { min: 1, max: 50, unit: '组，默认 4；预算不足时允许整理最近组' }],
             ['tool_result_max_chars', '单次工具结果上限', 'number', { min: 1000, max: 200000, unit: '字符，默认 20000；适用于工具文本结果，PDF 页图不按字符截断' }],
             ['tool_result_max_tokens', '单次工具 Token 上限', 'number', { min: 500, max: 200000, unit: '工具文本结果的 Token 安全上限' }],
+        ],
+        agent_helper: [
+            ['base_url', '服务地址', 'url', { nullable: true, unit: '留空继承主模型' }],
+            ['model', '模型名称', 'text', { nullable: true, unit: '留空继承主模型' }],
+            ['api_key', 'API Key', 'secret'],
+            ['timeout', '请求超时', 'number', { min: 1, unit: '秒，留空继承主模型', nullable: true }],
+            ['retry_count', '连接重试次数', 'number', { min: 1, nullable: true }],
+            ['temperature', '温度', 'number', { min: 0, step: 0.1, nullable: true }],
+            ['max_tokens', '单次最大输出 Token', 'number', { min: 1, nullable: true }],
+            ['extra_params', '附加参数', 'json', { rows: 5, nullable: true }],
         ],
         rerank: [
             ['base_url', '服务地址', 'url'], ['model', '模型名称', 'text'],
@@ -270,10 +303,18 @@ const SettingsManager = {
         AccessControl.unmount();
         const body = document.getElementById('settings-form-body');
         body.innerHTML = this.GROUPS.map(group => this.renderGroup(group)).join('');
-        body.querySelectorAll('.settings-fields input, .settings-fields select, .settings-fields textarea').forEach(el => {
-            el.addEventListener('input', () => this.setDirty(true));
+        body.querySelectorAll('.settings-fields input[data-path], .settings-fields select[data-path], .settings-fields textarea[data-path]').forEach(el => {
+            el.addEventListener('input', () => {
+                this.setDirty(true);
+                const [group, field] = (el.dataset.path || '').split('.');
+                if (field === 'extra_params' && this.THINKING_GROUPS.has(group)) {
+                    this.syncThinkingControlFromJson(group);
+                }
+            });
             el.addEventListener('change', () => this.setDirty(true));
         });
+        this.bindModelComboboxes(body);
+        this.bindThinkingControls(body);
         if (this.isActive() && !Auth.locked) {
             AccessControl.mount();
             this.scheduleGroupSync();
@@ -286,14 +327,65 @@ const SettingsManager = {
         const content = group.id === 'access_control'
             ? document.getElementById('access-settings-template').innerHTML
             : `<div class="settings-fields">${fields}</div>`;
+        const isModelGroup = this.MODEL_PROBE_GROUPS.has(group.id);
+        const actions = isModelGroup
+            ? `<div class="settings-section-actions">
+                <button type="button" class="btn btn-secondary settings-probe-btn" data-fetch-models="${group.id}" onclick="SettingsManager.fetchModels('${group.id}')">
+                    <i data-lucide="refresh-cw" class="w-4 h-4"></i><span>获取模型</span>
+                </button>
+                <button type="button" class="btn btn-secondary settings-probe-btn" data-test-model="${group.id}" onclick="SettingsManager.testModel('${group.id}')">
+                    <i data-lucide="zap" class="w-4 h-4"></i><span>测试连接</span>
+                </button>
+            </div>`
+            : '';
+        const feedback = isModelGroup
+            ? `<div class="settings-probe-feedback" data-probe-feedback="${group.id}" role="status" hidden></div>`
+            : '';
         return `<section class="settings-section" id="settings-group-${group.id}" data-settings-group="${group.id}"
             aria-labelledby="settings-title-${group.id}">
             <header class="settings-section-header">
-                <div class="settings-section-icon"><i data-lucide="${group.icon}" class="w-5 h-5"></i></div>
-                <div><h2 id="settings-title-${group.id}" tabindex="-1">${group.label}</h2><p>${group.description}</p></div>
+                <div class="settings-section-title-wrap">
+                    <div class="settings-section-icon"><i data-lucide="${group.icon}" class="w-5 h-5"></i></div>
+                    <div><h2 id="settings-title-${group.id}" tabindex="-1">${group.label}</h2><p>${group.description}</p></div>
+                </div>
+                ${actions}
             </header>
+            ${feedback}
             ${content}
         </section>`;
+    },
+
+    renderThinkingControl(group, extraParams) {
+        const rawEffort = extraParams && typeof extraParams === 'object' ? extraParams.reasoning_effort : undefined;
+        const levelIndex = this.REASONING_LEVELS.findIndex(item => item.value === rawEffort);
+        const enabled = levelIndex >= 0;
+        const activeIndex = enabled ? levelIndex : 2; // 默认开启时落在 medium（中）
+        const activeValue = this.REASONING_LEVELS[activeIndex].value;
+        const ticks = this.REASONING_LEVELS.map((item, idx) =>
+            `<button type="button" class="thinking-seg-btn${enabled && idx === activeIndex ? ' is-active' : ''}" role="radio" aria-checked="${enabled && idx === activeIndex ? 'true' : 'false'}" data-thinking-tick="${group}" data-level-index="${idx}" data-level-value="${item.value}">${item.label}</button>`
+        ).join('');
+        const hintHtml = enabled
+            ? `当前为传入 <code>reasoning_effort = ${activeValue}</code>，已与下方「附加参数」JSON 双向同步。`
+            : `当前为不传入（跟随模型/网关默认，避免与自定义附加参数冲突）；开启左侧开关后与下方「附加参数」双向同步。`;
+        return `<div class="settings-field settings-thinking-field" data-thinking-group="${group}" data-enabled="${enabled ? 'true' : 'false'}" data-active-index="${activeIndex}">
+            <div class="settings-thinking-bar">
+                <div class="settings-thinking-meta">
+                    <span class="settings-thinking-label">思考强度 <code>reasoning_effort</code></span>
+                    <div class="settings-thinking-switch-wrap">
+                        <label class="settings-toggle settings-toggle-sm" title="切换是否向请求传入 reasoning_effort">
+                            <input type="checkbox" data-thinking-enable="${group}"${enabled ? ' checked' : ''} aria-label="是否传入 reasoning_effort">
+                            <span></span>
+                        </label>
+                        <span class="settings-thinking-state${enabled ? ' is-on' : ''}" data-thinking-state="${group}">${enabled ? '当前为传入' : '当前为不传入'}</span>
+                    </div>
+                </div>
+                <div class="thinking-segmented${enabled ? '' : ' is-disabled'}" data-thinking-slider-wrap="${group}" role="radiogroup" aria-label="思考强度档位" style="--seg-pos: ${activeIndex};">
+                    <span class="thinking-segmented-thumb" aria-hidden="true"></span>
+                    ${ticks}
+                </div>
+            </div>
+            <p class="settings-field-hint" data-thinking-hint="${group}">${hintHtml}</p>
+        </div>`;
     },
 
     renderField(group, definition, value) {
@@ -303,6 +395,10 @@ const SettingsManager = {
         const readonly = options.readonly ? ' readonly disabled' : '';
         const nullable = options.nullable ? ' data-nullable="true"' : '';
         const inputId = `setting-${group}-${name}`;
+        let prefixHtml = '';
+        if (name === 'extra_params' && this.THINKING_GROUPS.has(group)) {
+            prefixHtml = this.renderThinkingControl(group, value);
+        }
         let control;
         if (type === 'boolean') {
             control = `<label class="settings-toggle"><input id="${inputId}" data-path="${path}" type="checkbox"${value ? ' checked' : ''}${readonly}><span></span></label>`;
@@ -318,20 +414,454 @@ const SettingsManager = {
         } else if (type === 'json') {
             const shown = value == null ? '' : JSON.stringify(value, null, 2);
             control = `<textarea id="${inputId}" data-path="${path}" data-type="json" class="form-textarea settings-json" rows="${options.rows || 3}"${nullable}${readonly}>${this.escape(shown)}</textarea>`;
+        } else if (name === 'model' && this.MODEL_PROBE_GROUPS.has(group)) {
+            control = `<div class="settings-model-combobox" data-model-combobox="${group}">
+                <input id="${inputId}" data-path="${path}" data-type="text" class="form-input settings-model-input" type="text" autocomplete="off" placeholder="可手动输入或点击「获取模型」下拉选择" value="${this.escape(value == null ? '' : value)}"${nullable}${readonly}>
+                <button type="button" class="settings-model-toggle" data-model-toggle="${group}" aria-label="展开可选模型列表" title="展开可选模型列表"><i data-lucide="chevron-down" class="w-4 h-4"></i></button>
+                <div class="settings-model-dropdown" data-model-dropdown="${group}" role="listbox" hidden></div>
+            </div>`;
         } else {
             const attrs = type === 'number'
                 ? `type="number" data-type="number"${options.min != null ? ` min="${options.min}"` : ''}${options.step != null ? ` step="${options.step}"` : ' step="1"'}`
                 : `${type === 'url' ? 'type="url"' : 'type="text"'} data-type="text"`;
             control = `<input id="${inputId}" data-path="${path}" class="form-input" ${attrs} value="${this.escape(value == null ? '' : value)}"${nullable}${readonly}>`;
         }
-        return `<div class="settings-field${options.readonly ? ' is-readonly' : ''}">
+        return `${prefixHtml}<div class="settings-field${options.readonly ? ' is-readonly' : ''}${type === 'json' ? ' settings-field-wide' : ''}">
             <label for="${inputId}">${label}${options.readonly ? '<span class="settings-readonly-badge">只读</span>' : ''}</label>
             <div class="settings-control-row">${control}${options.unit ? `<span class="settings-unit">${options.unit}</span>` : ''}</div>
             ${options.hint ? `<p class="settings-field-hint">${this.escape(options.hint)}</p>` : ''}
         </div>`;
     },
 
+    getCachedModelsForGroup(group) {
+        if (Array.isArray(this.modelListsByGroup[group]) && this.modelListsByGroup[group].length) {
+            return this.modelListsByGroup[group];
+        }
+        const baseInput = document.querySelector(`[data-path="${group}.base_url"]`);
+        let baseUrl = (baseInput?.value || '').trim().replace(/\/+$/, '');
+        if (!baseUrl && this.INHERIT_PARENT_GROUPS[group]) {
+            const parentInput = document.querySelector(`[data-path="${this.INHERIT_PARENT_GROUPS[group]}.base_url"]`);
+            baseUrl = (parentInput?.value || '').trim().replace(/\/+$/, '');
+        }
+        if (baseUrl && Array.isArray(this.modelListsByBaseUrl[baseUrl])) {
+            return this.modelListsByBaseUrl[baseUrl];
+        }
+        return [];
+    },
+
+    renderModelDropdown(group, filterText = '') {
+        const dropdown = document.querySelector(`[data-model-dropdown="${group}"]`);
+        if (!dropdown) return;
+        const models = this.getCachedModelsForGroup(group);
+        const query = filterText.trim().toLowerCase();
+        const input = document.querySelector(`[data-path="${group}.model"]`);
+        const currentVal = (input?.value || '').trim();
+        if (!models.length) {
+            dropdown.innerHTML = `<div class="settings-model-empty">暂无缓存模型，请点击右上角「获取模型」拉取</div>`;
+            return;
+        }
+        const filtered = query ? models.filter(id => id.toLowerCase().includes(query)) : models;
+        if (!filtered.length) {
+            dropdown.innerHTML = `<div class="settings-model-empty">未匹配到包含 “${this.escape(filterText.trim())}” 的模型（可直接手动保存）</div>`;
+            return;
+        }
+        dropdown.innerHTML = filtered.slice(0, 200).map(id =>
+            `<button type="button" class="settings-model-option${id === currentVal ? ' is-selected' : ''}" role="option" data-model-option="${group}" data-model-value="${this.escape(id)}">${this.escape(id)}</button>`
+        ).join('');
+    },
+
+    openModelDropdown(group, filterText = '') {
+        document.querySelectorAll('.settings-model-dropdown').forEach(el => {
+            if (el.dataset.modelDropdown !== group) el.hidden = true;
+        });
+        const dropdown = document.querySelector(`[data-model-dropdown="${group}"]`);
+        if (!dropdown) return;
+        this.renderModelDropdown(group, filterText);
+        dropdown.hidden = false;
+    },
+
+    closeAllModelDropdowns() {
+        document.querySelectorAll('.settings-model-dropdown').forEach(el => { el.hidden = true; });
+    },
+
+    bindModelComboboxes(root) {
+        root.querySelectorAll('[data-model-combobox]').forEach(box => {
+            const group = box.dataset.modelCombobox;
+            const input = box.querySelector(`[data-path="${group}.model"]`);
+            const toggle = box.querySelector(`[data-model-toggle="${group}"]`);
+            const dropdown = box.querySelector(`[data-model-dropdown="${group}"]`);
+            if (!input || !toggle || !dropdown) return;
+
+            input.addEventListener('focus', () => {
+                if (this.getCachedModelsForGroup(group).length) {
+                    this.openModelDropdown(group, '');
+                }
+            });
+            input.addEventListener('input', () => {
+                if (!dropdown.hidden || this.getCachedModelsForGroup(group).length) {
+                    this.openModelDropdown(group, input.value);
+                }
+            });
+            input.addEventListener('keydown', (event) => {
+                if (event.key === 'Escape') this.closeAllModelDropdowns();
+            });
+            toggle.addEventListener('click', async () => {
+                if (!dropdown.hidden) {
+                    dropdown.hidden = true;
+                    return;
+                }
+                if (!this.getCachedModelsForGroup(group).length) {
+                    await this.fetchModels(group, { openDropdown: true });
+                    return;
+                }
+                this.openModelDropdown(group, '');
+                input.focus();
+            });
+            dropdown.addEventListener('mousedown', (event) => {
+                const option = event.target.closest('[data-model-option]');
+                if (!option) return;
+                event.preventDefault();
+                input.value = option.dataset.modelValue || '';
+                input.dispatchEvent(new Event('input', { bubbles: true }));
+                dropdown.hidden = true;
+            });
+        });
+        if (!this._boundOutsideClick) {
+            this._boundOutsideClick = true;
+            document.addEventListener('click', (event) => {
+                if (!event.target.closest('[data-model-combobox]')) {
+                    this.closeAllModelDropdowns();
+                }
+            });
+        }
+    },
+
+    bindThinkingControls(root) {
+        const count = this.REASONING_LEVELS.length;
+        root.querySelectorAll('[data-thinking-group]').forEach(container => {
+            const group = container.dataset.thinkingGroup;
+            const toggle = container.querySelector(`[data-thinking-enable="${group}"]`);
+            const track = container.querySelector(`[data-thinking-slider-wrap="${group}"]`);
+            const ticks = [...container.querySelectorAll(`[data-thinking-tick="${group}"]`)];
+            if (!toggle || !track) return;
+
+            const currentIndex = () => {
+                const raw = Number(container.dataset.activeIndex);
+                return Number.isFinite(raw) ? Math.max(0, Math.min(count - 1, raw)) : 2;
+            };
+
+            const selectIndex = (idx) => {
+                const clamped = Math.max(0, Math.min(count - 1, idx));
+                const level = this.REASONING_LEVELS[clamped]?.value || 'medium';
+                this.applyThinkingControlToJson(group, true, level);
+                this.updateThinkingControlVisual(group, true, clamped);
+            };
+
+            toggle.addEventListener('change', () => {
+                const enabled = toggle.checked;
+                const idx = currentIndex();
+                const level = this.REASONING_LEVELS[idx]?.value || 'medium';
+                this.applyThinkingControlToJson(group, enabled, level);
+                this.updateThinkingControlVisual(group, enabled, idx);
+            });
+
+            // 指针拖拽跟手滑动 + 松手弹性吸附
+            let dragState = null;
+            let suppressClick = false;
+            const posFromClientX = (clientX) => {
+                const rect = track.getBoundingClientRect();
+                const pad = 3;
+                const innerW = Math.max(1, rect.width - pad * 2);
+                const segW = innerW / count;
+                const rel = (clientX - rect.left - pad - segW / 2) / segW;
+                return Math.max(0, Math.min(count - 1, rel));
+            };
+
+            track.addEventListener('pointerdown', (event) => {
+                if (event.button > 0) return;
+                dragState = {
+                    pointerId: event.pointerId,
+                    startX: event.clientX,
+                    moved: false,
+                    captured: false,
+                    floatPos: posFromClientX(event.clientX),
+                };
+            });
+
+            track.addEventListener('pointermove', (event) => {
+                if (!dragState || event.pointerId !== dragState.pointerId) return;
+                if (!dragState.moved && Math.abs(event.clientX - dragState.startX) < 4) return;
+                if (!dragState.captured) {
+                    dragState.captured = true;
+                    try { track.setPointerCapture(event.pointerId); } catch (_) {}
+                }
+                dragState.moved = true;
+                track.classList.remove('is-disabled');
+                track.classList.add('is-dragging');
+                const floatPos = posFromClientX(event.clientX);
+                dragState.floatPos = floatPos;
+                track.style.setProperty('--seg-pos', floatPos.toFixed(4));
+                const nearest = Math.round(floatPos);
+                ticks.forEach(btn => {
+                    const idx = Number(btn.dataset.levelIndex);
+                    btn.classList.toggle('is-active', idx === nearest);
+                });
+            });
+
+            const finishDrag = (event, cancelled = false) => {
+                if (!dragState || event.pointerId !== dragState.pointerId) return;
+                const wasMoved = dragState.moved;
+                const wasCaptured = dragState.captured;
+                const targetIdx = Math.round(dragState.floatPos);
+                if (wasCaptured) {
+                    try { track.releasePointerCapture(event.pointerId); } catch (_) {}
+                }
+                dragState = null;
+                track.classList.remove('is-dragging');
+                if (wasMoved) {
+                    suppressClick = true;
+                    setTimeout(() => { suppressClick = false; }, 0);
+                    if (cancelled) this.updateThinkingControlVisual(group, toggle.checked, currentIndex());
+                    else selectIndex(targetIdx);
+                }
+            };
+            track.addEventListener('pointerup', (e) => finishDrag(e, false));
+            track.addEventListener('pointercancel', (e) => finishDrag(e, true));
+
+            ticks.forEach(tick => {
+                tick.addEventListener('click', () => {
+                    if (suppressClick) return;
+                    selectIndex(Number(tick.dataset.levelIndex));
+                });
+                tick.addEventListener('keydown', (event) => {
+                    if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
+                        event.preventDefault();
+                        const next = Math.min(count - 1, currentIndex() + 1);
+                        selectIndex(next);
+                        ticks[next]?.focus();
+                    } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
+                        event.preventDefault();
+                        const prev = Math.max(0, currentIndex() - 1);
+                        selectIndex(prev);
+                        ticks[prev]?.focus();
+                    }
+                });
+            });
+        });
+    },
+
+    updateThinkingControlVisual(group, enabled, levelIndex) {
+        const container = document.querySelector(`[data-thinking-group="${group}"]`);
+        if (!container) return;
+        const toggle = container.querySelector(`[data-thinking-enable="${group}"]`);
+        const stateBadge = container.querySelector(`[data-thinking-state="${group}"]`);
+        const track = container.querySelector(`[data-thinking-slider-wrap="${group}"]`);
+        const hintEl = container.querySelector(`[data-thinking-hint="${group}"]`);
+        const clamped = Math.max(0, Math.min(this.REASONING_LEVELS.length - 1, Number.isFinite(levelIndex) ? levelIndex : 2));
+        const activeValue = this.REASONING_LEVELS[clamped].value;
+
+        container.dataset.enabled = enabled ? 'true' : 'false';
+        container.dataset.activeIndex = String(clamped);
+        if (toggle) toggle.checked = enabled;
+        if (stateBadge) {
+            stateBadge.textContent = enabled ? '当前为传入' : '当前为不传入';
+            stateBadge.classList.toggle('is-on', enabled);
+        }
+        if (track) {
+            track.classList.toggle('is-disabled', !enabled);
+            track.classList.remove('is-dragging');
+            track.style.setProperty('--seg-pos', String(clamped));
+        }
+        container.querySelectorAll(`[data-thinking-tick="${group}"]`).forEach(btn => {
+            const idx = Number(btn.dataset.levelIndex);
+            const active = enabled && idx === clamped;
+            btn.classList.toggle('is-active', active);
+            btn.setAttribute('aria-checked', active ? 'true' : 'false');
+        });
+        if (hintEl) {
+            hintEl.innerHTML = enabled
+                ? `当前为传入 <code>reasoning_effort = ${activeValue}</code>，已与下方「附加参数」JSON 双向同步。`
+                : `当前为不传入（跟随模型/网关默认，避免与自定义附加参数冲突）；开启左侧开关后与下方「附加参数」双向同步。`;
+        }
+    },
+
+    applyThinkingControlToJson(group, enabled, level) {
+        const textarea = document.querySelector(`[data-path="${group}.extra_params"]`);
+        if (!textarea) return;
+        const raw = textarea.value.trim();
+        let obj = {};
+        if (raw) {
+            try {
+                const parsed = JSON.parse(raw);
+                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                    obj = { ...parsed };
+                } else {
+                    Toast.error('附加参数不是有效 JSON 对象，请先修正格式后再切换思考强度');
+                    return;
+                }
+            } catch (_) {
+                Toast.error('附加参数 JSON 格式有误，请先修正后再切换思考强度');
+                return;
+            }
+        }
+        if (enabled) {
+            obj.reasoning_effort = level;
+            textarea.value = JSON.stringify(obj, null, 2);
+        } else {
+            delete obj.reasoning_effort;
+            const isNullable = textarea.dataset.nullable === 'true';
+            textarea.value = (isNullable && Object.keys(obj).length === 0) ? '' : JSON.stringify(obj, null, 2);
+        }
+        this.setDirty(true);
+    },
+
+    syncThinkingControlFromJson(group) {
+        const textarea = document.querySelector(`[data-path="${group}.extra_params"]`);
+        if (!textarea) return;
+        const raw = textarea.value.trim();
+        if (!raw) {
+            this.updateThinkingControlVisual(group, false, 2);
+            return;
+        }
+        try {
+            const parsed = JSON.parse(raw);
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+            const idx = this.REASONING_LEVELS.findIndex(item => item.value === parsed.reasoning_effort);
+            if (idx >= 0) this.updateThinkingControlVisual(group, true, idx);
+            else this.updateThinkingControlVisual(group, false, 2);
+        } catch (_) {
+            // 用户正在输入半截 JSON 时暂不覆盖控件
+        }
+    },
+
+    readSecretOperation(path) {
+        const state = this.secretState[path] || { action: 'keep' };
+        if (state.action === 'replace') {
+            const input = document.querySelector(`[data-secret-path="${path}"] .settings-secret-input`);
+            return { action: 'replace', value: (input?.value || '').trim() };
+        }
+        if (state.action === 'clear') return { action: 'clear' };
+        return { action: 'keep' };
+    },
+
+    buildProbePayload(group, includeModelAndExtra = false) {
+        const baseInput = document.querySelector(`[data-path="${group}.base_url"]`);
+        const modelInput = document.querySelector(`[data-path="${group}.model"]`);
+        const extraInput = document.querySelector(`[data-path="${group}.extra_params"]`);
+        const payload = {
+            group,
+            base_url: (baseInput?.value || '').trim() || null,
+            api_key: this.readSecretOperation(`${group}.api_key`),
+        };
+        if (includeModelAndExtra) {
+            payload.model = (modelInput?.value || '').trim() || null;
+            if (extraInput) {
+                const raw = extraInput.value.trim();
+                if (raw) {
+                    try { payload.extra_params = JSON.parse(raw); }
+                    catch (_) { throw new Error('附加参数 JSON 格式不正确，请修正后再测试'); }
+                }
+            }
+        }
+        const parentGroup = this.INHERIT_PARENT_GROUPS[group];
+        if (parentGroup) {
+            const parentBase = document.querySelector(`[data-path="${parentGroup}.base_url"]`);
+            const parentModel = document.querySelector(`[data-path="${parentGroup}.model"]`);
+            payload.fallback = {
+                base_url: (parentBase?.value || '').trim() || null,
+                model: (parentModel?.value || '').trim() || null,
+                api_key: this.readSecretOperation(`${parentGroup}.api_key`),
+            };
+        }
+        return payload;
+    },
+
+    setProbeFeedback(group, variant, text) {
+        const box = document.querySelector(`[data-probe-feedback="${group}"]`);
+        if (!box) return;
+        box.hidden = false;
+        box.dataset.variant = variant;
+        box.textContent = text;
+    },
+
+    setProbeButtonsBusy(group, busy) {
+        this.probeBusy[group] = busy;
+        document.querySelectorAll(`[data-fetch-models="${group}"], [data-test-model="${group}"]`).forEach(btn => {
+            btn.disabled = busy;
+        });
+    },
+
+    async fetchModels(group, options = {}) {
+        if (this.probeBusy[group]) return;
+        let payload;
+        try { payload = this.buildProbePayload(group, false); }
+        catch (error) {
+            this.setProbeFeedback(group, 'error', error.message);
+            return;
+        }
+        this.setProbeButtonsBusy(group, true);
+        this.setProbeFeedback(group, 'info', '正在拉取模型列表…');
+        try {
+            const result = await API.listSettingsModels(payload);
+            if (result.ok) {
+                const models = Array.isArray(result.models) ? result.models : [];
+                this.modelListsByGroup[group] = models;
+                const effectiveBase = (payload.base_url || payload.fallback?.base_url || '').replace(/\/+$/, '');
+                if (effectiveBase && models.length) {
+                    this.modelListsByBaseUrl[effectiveBase] = models;
+                }
+                const inheritNote = result.inherited_from ? `（已继承 ${result.inherited_from} 服务地址）` : '';
+                this.setProbeFeedback(
+                    group,
+                    models.length ? 'ok' : 'warning',
+                    `${result.message}${inheritNote}（${result.latency_ms} ms）`
+                );
+                if (models.length && (options.openDropdown !== false)) {
+                    this.openModelDropdown(group, '');
+                }
+            } else {
+                this.setProbeFeedback(group, 'error', result.message || '获取模型列表失败');
+            }
+        } catch (error) {
+            if (error.status === 401) this.openLogin();
+            else this.setProbeFeedback(group, 'error', error.message || '获取模型列表失败');
+        } finally {
+            this.setProbeButtonsBusy(group, false);
+        }
+    },
+
+    async testModel(group) {
+        if (this.probeBusy[group]) return;
+        let payload;
+        try { payload = this.buildProbePayload(group, true); }
+        catch (error) {
+            this.setProbeFeedback(group, 'error', error.message);
+            return;
+        }
+        this.setProbeButtonsBusy(group, true);
+        this.setProbeFeedback(group, 'info', '正在发送最小探活请求测试模型连接…');
+        try {
+            const result = await API.testSettingsModel(payload);
+            const inheritNote = result.inherited_from ? ` [继承自 ${result.inherited_from}]` : '';
+            if (result.ok) {
+                if (result.warning) {
+                    this.setProbeFeedback(group, 'warning', `${result.message}${inheritNote} ⚠ ${result.warning}`);
+                } else {
+                    this.setProbeFeedback(group, 'ok', `${result.message}${inheritNote}`);
+                }
+            } else {
+                this.setProbeFeedback(group, 'error', `${result.message || '测试失败'}${inheritNote}`);
+            }
+        } catch (error) {
+            if (error.status === 401) this.openLogin();
+            else this.setProbeFeedback(group, 'error', error.message || '模型连接测试失败');
+        } finally {
+            this.setProbeButtonsBusy(group, false);
+        }
+    },
+
     renderSecret(path, label, status) {
+        status = status || { configured: false };
         this.secretState[path] = { action: 'keep' };
         const safePath = path.replace('.', '-');
         return `<div class="settings-field settings-secret-field" data-secret-path="${path}">
@@ -461,6 +991,7 @@ const SettingsManager = {
         document.querySelectorAll('#settings-form [data-path]').forEach(control => {
             if (control.disabled) return;
             const [group, field] = control.dataset.path.split('.');
+            if (!values[group]) values[group] = {};
             try { values[group][field] = this.parseControl(control); }
             catch (error) { error.control = control; throw error; }
         });
@@ -485,8 +1016,8 @@ const SettingsManager = {
         this.GROUPS.forEach(group => {
             (this.FIELDS[group.id] || []).forEach(([field, , type, options = {}]) => {
                 if (type === 'secret' || options.readonly) return;
-                const oldValue = this.original[group.id][field];
-                const newValue = values[group.id][field];
+                const oldValue = this.original[group.id]?.[field];
+                const newValue = values[group.id]?.[field];
                 if (JSON.stringify(oldValue) !== JSON.stringify(newValue)) {
                     if (!changes[group.id]) changes[group.id] = {};
                     changes[group.id][field] = newValue;
@@ -558,6 +1089,7 @@ const SettingsManager = {
         this.render();
         const rebasedValues = structuredClone(latest.config);
         Object.entries(changes).forEach(([group, fields]) => {
+            if (!rebasedValues[group]) rebasedValues[group] = {};
             Object.assign(rebasedValues[group], fields);
         });
         this.restoreDraft({ version: latest.version, values: rebasedValues, secrets: draft.secrets });
@@ -567,8 +1099,8 @@ const SettingsManager = {
     },
 
     restoreDraft(draft) {
-        Object.entries(draft.values).forEach(([group, fields]) => {
-            Object.entries(fields).forEach(([field, value]) => {
+        Object.entries(draft.values || {}).forEach(([group, fields]) => {
+            Object.entries(fields || {}).forEach(([field, value]) => {
                 const control = document.querySelector(`[data-path="${group}.${field}"]`);
                 if (!control || control.disabled) return;
                 if (control.type === 'checkbox') control.checked = Boolean(value);
@@ -583,6 +1115,7 @@ const SettingsManager = {
                 document.querySelector(`[data-secret-path="${path}"] .settings-secret-input`).value = operation.value;
             }
         });
+        this.THINKING_GROUPS.forEach(group => this.syncThinkingControlFromJson(group));
         this.setDirty(true);
     },
 

@@ -203,6 +203,8 @@ PDF 上传
   - [8.9 PATCH /settings/access/{kind}/{entry_id} 启用/禁用条目](#8-9-patch-/settings/access/kind/entryid-启用/禁用条目)
   - [8.10 DELETE /settings/access/{kind}/{entry_id} 删除条目](#8-10-delete-/settings/access/kind/entryid-删除条目)
   - [8.11 POST /settings/access/keys/{entry_id}/rotate 重新生成密钥](#8-11-post-/settings/access/keys/entryid/rotate-重新生成密钥)
+  - [8.12 POST /settings/models/list 获取模型列表](#8-12-post-/settings/models/list-获取模型列表)
+  - [8.13 POST /settings/models/test 测试模型连接](#8-13-post-/settings/models/test-测试模型连接)
 - [9. 运行时监控接口 /runtime](#9-运行时监控接口-/runtime)
   - [9.1 GET /runtime/concurrency 查询并发池状态](#9-1-get-/runtime/concurrency-查询并发池状态)
 - [10. 业务调用日志接口 /invocations](#10-业务调用日志接口-/invocations)
@@ -556,6 +558,8 @@ curl -X POST 'http://localhost:5019/file/FILE_ID/retry/analyzing?mode=sync' \
 | PATCH | `/settings/access/{kind}/{entry_id}` | [8.9 PATCH /settings/access/{kind}/{entry_id} 启用/禁用条目](#8-9-patch-/settings/access/kind/entryid-启用/禁用条目) | 是 |
 | DELETE | `/settings/access/{kind}/{entry_id}` | [8.10 DELETE /settings/access/{kind}/{entry_id} 删除条目](#8-10-delete-/settings/access/kind/entryid-删除条目) | 是 |
 | POST | `/settings/access/keys/{entry_id}/rotate` | [8.11 POST /settings/access/keys/{entry_id}/rotate 重新生成密钥](#8-11-post-/settings/access/keys/entryid/rotate-重新生成密钥) | 是 |
+| POST | `/settings/models/list` | [8.12 POST /settings/models/list 获取模型列表](#8-12-post-/settings/models/list-获取模型列表) | 是 |
+| POST | `/settings/models/test` | [8.13 POST /settings/models/test 测试模型连接](#8-13-post-/settings/models/test-测试模型连接) | 是 |
 | GET | `/runtime/concurrency` | [9.1 GET /runtime/concurrency 查询并发池状态](#9-1-get-/runtime/concurrency-查询并发池状态) | 是 |
 | GET | `/invocations` | [10.1 GET /invocations 分页查询调用日志](#10-1-get-/invocations-分页查询调用日志) | 是 |
 | GET | `/invocations/{log_id}/result.json` | [10.3 GET /invocations/{log_id}/result.json 下载结果快照](#10-3-get-/invocations/logid/result-json-下载结果快照) | 是 |
@@ -4660,7 +4664,7 @@ curl 'http://localhost:5019/settings/config' -H 'Authorization: Bearer <API_KEY>
 | `data.readonly.embedding` | string[] | 固定包含 `embedding_dim,batch_size,timeout,retry_count` |
 | `data.options.tokenizer.encoding` | object[] | 当前本地 Tokenizer 可选编码；每项 value/label 均为 string，分别为保存值和显示文字 |
 
-开放组为 `mineru, chunking, tokenizer, embedding, extraction, table_name_validation, analysis, agent, rerank, vl_model, web_search, callback, storage, concurrency`。不返回 `server/mysql/milvus/settings/access_control`。旧并发字段 `table_name_validation.max_concurrency`、`analysis.max_concurrency`、`vl_model.global_max_concurrency` 不出现在配置读取结果中；新并发设置见 `concurrency`。
+开放组为 `mineru, chunking, tokenizer, embedding, extraction, table_name_validation, analysis, agent, agent_helper, rerank, vl_model, web_search, callback, storage, concurrency`。不返回 `server/mysql/milvus/settings/access_control`。旧并发字段 `table_name_validation.max_concurrency`、`analysis.max_concurrency`、`vl_model.global_max_concurrency` 不出现在配置读取结果中；新并发设置见 `concurrency`。
 
 以下为**响应结构节选**；实际 `config` 同时包含上述全部开放组。
 
@@ -4682,7 +4686,7 @@ curl 'http://localhost:5019/settings/config' -H 'Authorization: Bearer <API_KEY>
 | `secrets.<path>.action` | body | string | 是 | `keep/replace/clear` | 保留、替换、清空 |
 | `secrets.<path>.value` | body | string/null | 否 | `null` | `replace` 必须提供非空白字符串；其他动作不使用 |
 
-`embedding` 只可写 `base_url/model/api_key`（`model_name` 为 `model` 别名），API Key 仍须放 `secrets`。其他开放组接受各自模型定义中的字段，并对完整配置联合校验。支持 `extraction/table_name_validation` 的 `llm_base_url/llm_model/llm_api_key/llm_timeout/llm_retry_count` 兼容别名；建议只使用规范键。密钥操作可用路径：`analysis.api_key, agent.api_key, embedding.api_key, extraction.api_key, rerank.api_key, table_name_validation.api_key, vl_model.api_key, web_search.api_key`。
+`embedding` 只可写 `base_url/model/api_key`（`model_name` 为 `model` 别名），API Key 仍须放 `secrets`。其他开放组接受各自模型定义中的字段，并对完整配置联合校验。支持 `extraction/table_name_validation` 的 `llm_base_url/llm_model/llm_api_key/llm_timeout/llm_retry_count` 兼容别名；建议只使用规范键。密钥操作可用路径：`analysis.api_key, agent.api_key, agent_helper.api_key, embedding.api_key, extraction.api_key, rerank.api_key, table_name_validation.api_key, vl_model.api_key, web_search.api_key`。
 
 ```bash
 curl -X PATCH 'http://localhost:5019/settings/config' \
@@ -4855,6 +4859,80 @@ curl -X POST 'http://localhost:5019/settings/access/keys/0123456789abcdef/rotate
 ```json
 {"code":200,"message":"success","data":{"version":"<NEW_VERSION>","api_keys":[{"id":"0123456789abcdef","name":"业务系统","enabled":true,"hint":"xj_…Wxyz","created_at":"2026-11-25T09:00:00Z","expires_at":null}],"ip_allowlist":[],"key":"<NEW_FULL_API_KEY>"}}
 ```
+
+### 8.12 `POST /settings/models/list` 获取模型列表
+
+根据设置页当前表单草稿（或已保存配置）向模型服务发送 `GET {base_url}/models`，拉取可用模型 ID 列表供前端下拉选择。需统一鉴权；不修改落盘配置。
+
+| 参数 | 位置 | 类型 | 必填 | 默认 / 约束 | 说明 |
+|---|---|---|:--:|---|---|
+| `group` | body | string | 是 | 见下 | 允许值：`embedding`、`extraction`、`table_name_validation`、`analysis`、`agent`、`agent_helper`、`rerank`、`vl_model` |
+| `base_url` | body | string/null | 否 | `null` | 草稿服务地址；`table_name_validation`/`agent_helper` 留空时自动继承父组 |
+| `api_key` | body | object/null | 否 | `{"action":"keep"}` | 密钥草稿操作：`keep`（使用已保存密钥）/ `replace`（附 `value`）/ `clear`（不发鉴权头） |
+| `fallback` | body | object/null | 否 | `null` | 继承父组草稿（仅 `table_name_validation -> extraction`、`agent_helper -> agent` 生效），含 `base_url`、`model`、`api_key` |
+
+安全保护：若草稿修改了 `base_url` 的协议、主机或端口，且 `api_key.action` 仍为 `keep`（并存在已保存密钥），服务端拒绝发送并返回 HTTP 400，防止将旧服务密钥外泄到新地址；此时需显式使用 `replace` 提供新密钥或 `clear` 清空。
+
+```bash
+curl -X POST 'http://localhost:5019/settings/models/list' \
+  -H 'Authorization: Bearer <API_KEY>' -H 'Content-Type: application/json' \
+  -d '{"group":"agent","base_url":"http://localhost:3000/v1","api_key":{"action":"keep"}}'
+```
+
+```json
+{"code":200,"message":"success","data":{"ok":true,"models":["deepseek-chat","qwen3-max"],"total":2,"status_code":200,"latency_ms":84,"message":"已获取 2 个可用模型","inherited_from":null}}
+```
+
+| 输出 | 类型 | 说明 |
+|---|---|---|
+| `data.ok` | boolean | 请求是否成功 |
+| `data.models` | string[] | 去重并按字典序排序的模型 ID 列表 |
+| `data.total` | integer | 模型总数 |
+| `data.status_code` | integer/null | 上游 HTTP 状态码（网络异常或超时时省略） |
+| `data.latency_ms` | integer | 探测耗时（毫秒） |
+| `data.message` | string | 面向用户的状态或错误提示（如不支持 `/models` 的 Rerank 网关会提示手动填写） |
+| `data.inherited_from` | string/null | 当继承父组地址/密钥时返回父组名称（如 `agent`、`extraction`） |
+
+### 8.13 `POST /settings/models/test` 测试模型连接
+
+根据草稿或已保存配置，按分组协议发送最小探活请求验证连通性与鉴权，不修改落盘配置。需统一鉴权。
+
+- `extraction` / `table_name_validation` / `analysis` / `agent` / `agent_helper`：发送最小 `/chat/completions`（`max_tokens: 16`），支持透传 `extra_params`（如 `reasoning_effort`）。
+- `vl_model`：发送携带 16×16 像素内嵌 PNG `image_url` 的多模态 `/chat/completions` 探活。
+- `embedding`：发送最小 `/embeddings` 探活，并核对返回向量维度与配置 `embedding_dim` 是否一致（不一致时在 `data.warning` 提示）。
+- `rerank`：发送最小 `/rerank` 探活（2 条文档）。
+
+| 参数 | 位置 | 类型 | 必填 | 默认 / 约束 | 说明 |
+|---|---|---|:--:|---|---|
+| `group` | body | string | 是 | 同 8.12 | 8 个模型分组之一 |
+| `base_url` | body | string/null | 否 | `null` | 草稿服务地址；支持继承父组 |
+| `model` | body | string/null | 否 | `null` | 待测试的模型名；`table_name_validation`/`agent_helper` 留空时继承父组 |
+| `api_key` | body | object/null | 否 | `{"action":"keep"}` | 同 8.12，受同源防泄密校验保护 |
+| `extra_params` | body | object/null | 否 | `null` | 附加参数草稿（聊天与 VL 分组测试时浅合并到请求体顶层，禁止覆盖 `model`/`messages`/`stream`） |
+| `fallback` | body | object/null | 否 | `null` | 继承父组草稿（同 8.12） |
+
+```bash
+curl -X POST 'http://localhost:5019/settings/models/test' \
+  -H 'Authorization: Bearer <API_KEY>' -H 'Content-Type: application/json' \
+  -d '{"group":"agent","base_url":"http://localhost:3000/v1","model":"qwen3-max","api_key":{"action":"keep"},"extra_params":{"reasoning_effort":"low"}}'
+```
+
+```json
+{"code":200,"message":"success","data":{"ok":true,"status_code":200,"latency_ms":412,"model_echo":"qwen3-max","reply_preview":"OK","has_reasoning":false,"warning":null,"message":"模型测试通过（412 ms）：OK","inherited_from":null}}
+```
+
+| 输出 | 类型 | 说明 |
+|---|---|---|
+| `data.ok` | boolean | 探活是否成功 |
+| `data.status_code` | integer/null | 上游 HTTP 状态码（网络异常或超时时省略） |
+| `data.latency_ms` | integer | 请求耗时（毫秒） |
+| `data.message` | string | 结果或错误摘要 |
+| `data.inherited_from` | string/null | 继承来源分组名或 `null` |
+| `data.model_echo` | string | 仅 Chat/VL 成功时返回：上游回显或请求的模型名 |
+| `data.reply_preview` | string | 仅 Chat/VL 成功时返回：回复正文前 80 字预览 |
+| `data.has_reasoning` | boolean | 仅 Chat/VL 成功时返回：是否检测到思考链字段 |
+| `data.embedding_dim` / `data.configured_dim` | integer | 仅 Embedding 成功时返回：实测向量维度与配置 `embedding_dim` |
+| `data.warning` | string/null | 非致命告警（例如 Embedding 维度不匹配，或思考链占满输出导致空正文） |
 
 ---
 
@@ -6325,7 +6403,7 @@ output_schema 是生成提示词的字段树，不是对模型最终结果逐项
 | `max_context_tokens` | integer | `4096` | ≥1；最终抽取提示词的本地 Token 估算上限，按当前编码计数并裁剪证据 |
 | `temperature` | number | `0.1` | ≥0；采样温度，非负；供应商可能另有限制 |
 | `top_p` | number/null | `null` | ≥0；≤1；采样概率 0–1，null 时不发送 |
-| `extra_params` | object | `{}` | 对象按键浅合并到模型请求顶层，禁止 model/messages/stream；允许供应商嵌套 extra_body |
+| `extra_params` | object | `{}` | 对象按键浅合并到模型请求顶层，禁止 model/messages/stream；允许供应商嵌套 extra_body，也支持 `reasoning_effort`（`none`/`low`/`medium`/`high`） |
 
 #### table_name_validation — 配置参数
 
@@ -6354,7 +6432,7 @@ output_schema 是生成提示词的字段树，不是对模型最终结果逐项
 | `retry_count` | integer | `3` | ≥1；包含首次请求的最大尝试次数；1 不重试，非 429 的 4xx 不重试 |
 | `temperature` | number | `0.1` | ≥0；采样温度，非负；供应商可能另有限制 |
 | `top_p` | number/null | `null` | ≥0；≤1；采样概率 0–1，null 时不发送 |
-| `extra_params` | object | `{}` | 对象按键浅合并到模型请求顶层，禁止 model/messages/stream；允许供应商嵌套 extra_body |
+| `extra_params` | object | `{}` | 对象按键浅合并到模型请求顶层，禁止 model/messages/stream；允许供应商嵌套 extra_body，也支持 `reasoning_effort`（`none`/`low`/`medium`/`high`） |
 | `max_context_tokens` | integer | `20000` | ≥1；judge/custom 最终提示词的本地 Token 估算上限；超限时停止请求，不截断依赖字段证据 |
 | `calc_precision` | integer | `2` | ≥0；`calc` 规则 numexpr 计算结果保留的小数位 |
 | `judge_timeout` | integer | `60` | ≥1；分析阶段单次 LLM 请求超时（秒）。覆盖 `judge` 与 `custom` 两种规则，正式与调试路径共用；`calc` 走 numexpr 不调模型，不受影响 |
@@ -6376,7 +6454,22 @@ output_schema 是生成提示词的字段树，不是对模型最终结果逐项
 | `context_recent_tool_rounds` | integer | `4` | ≥1；≤50；历史摘要时优先保留的最近完整工具轮数 |
 | `tool_result_max_chars` | integer | `20000` | ≥1000；≤200000；单次工具文本字符上限 |
 | `tool_result_max_tokens` | integer | `10000` | ≥500；≤200000；单次工具文本 Token 上限，同时受字符上限约束 |
-| `extra_params` | object | `{}` | 对象按键浅合并到模型请求顶层，禁止 model/messages/stream；允许供应商嵌套 extra_body |
+| `extra_params` | object | `{}` | 对象按键浅合并到模型请求顶层，禁止 model/messages/stream；允许供应商嵌套 extra_body，也支持 `reasoning_effort`（`none`/`low`/`medium`/`high`） |
+
+#### agent_helper — 配置参数
+
+智能体辅助模型分组，专用于后台证据台账摘要、会话自动标题与推荐追问。所有字段均允许为 `null`（留空自动继承 `agent` 主模型对应字段；若 `base_url` 换了不同源则不继承主模型 `api_key`）。当完全继承主模型（未配置独立 `model` 且未自定义 `extra_params`）时，系统自动关闭思考链以降低后台任务延迟与开销；配置了独立 `model` 或 `extra_params` 时严格尊重辅助模型自身设置。
+
+| 配置项 | 类型 | 内置默认 | 范围 / 含义 |
+|---|---|---|---|
+| `base_url` | string/null | `null` | 辅助模型 OpenAI-compatible 根地址；留空继承 `agent.base_url` |
+| `model` | string/null | `null` | 辅助模型名（推荐轻量快速模型）；留空继承 `agent.model` |
+| `api_key` | string/null | `null` | 辅助模型密钥；留空且与主模型同源时继承 `agent.api_key`；设置读取只返回 `configured` |
+| `timeout` | integer/null | `null` | ≥1；请求超时秒数，留空继承 `agent.timeout` |
+| `retry_count` | integer/null | `null` | ≥1；连接重试次数，留空继承 `agent.retry_count` |
+| `temperature` | number/null | `null` | ≥0；采样温度，留空继承 `agent.temperature` |
+| `max_tokens` | integer/null | `null` | ≥1；单次最大输出 Token，留空继承 `agent.max_tokens` |
+| `extra_params` | object/null | `null` | 附加参数浅合并到请求顶层，禁止 `model`/`messages`/`stream`；留空时仅在完全回退主模型场景自动注入关思考覆写 |
 
 #### rerank — 配置参数
 
@@ -6416,7 +6509,7 @@ output_schema 是生成提示词的字段树，不是对模型最终结果逐项
 | `temperature` | number | `0.1` | ≥0；采样温度，非负；供应商可能另有限制 |
 | `max_tokens` | integer | `4096` | ≥1；单次模型最大输出 Token |
 | `timeout` | integer | `180` | ≥1；单次外部调用超时秒数 |
-| `extra_params` | object | `{}` | 对象按键浅合并到模型请求顶层，禁止 model/messages/stream；允许供应商嵌套 extra_body |
+| `extra_params` | object | `{}` | 对象按键浅合并到模型请求顶层，禁止 model/messages/stream；允许供应商嵌套 extra_body，也支持 `reasoning_effort`（`none`/`low`/`medium`/`high`） |
 | `global_max_concurrency` | integer | `8` | ≥1；旧输入，在未设置 concurrency.global_vl 时迁移；设置读取不返回此键 |
 | `default_max_pixels` | integer | `4000000` | ≥1；单图默认像素上限，可被字段 `vl_config.max_pixels` 覆盖 |
 | `pdf_storage_dir` | string | `"uploads"` | 原始 PDF 目录，相对路径以项目根目录为基准；上传/预览/VL/Agent 页图/保留清理共用。改路径不迁移旧文件 |
@@ -6574,6 +6667,15 @@ agent:
   context_compress_threshold: 20000
   tool_result_max_chars: 20000
   tool_result_max_tokens: 10000
+agent_helper:
+  base_url: null
+  model: null
+  api_key: null
+  timeout: null
+  retry_count: null
+  temperature: null
+  max_tokens: null
+  extra_params: null
 vl_model:
   base_url: http://localhost:8000/v1
   model: vl-model
@@ -8793,8 +8895,9 @@ curl -X PATCH 'http://localhost:5019/agent/conversations/<CONVERSATION_ID>' \
 | `file_ids` | body | string[] | 是 | 1–20 项 | 去空白/空项并按首次出现去重，文件必须已处理完成 |
 | `question` | body | string | 是 | 长度 1–12000 | 去首尾空白后不得为空 |
 | `conversation_id` | body | string/null | 否 | `null`，最长 36 | 省略或 null 时创建新会话；否则追加到已存在会话 |
+| `reasoning_effort` | body | string/null | 否 | `null` | 可选请求级思考强度覆盖：`none`/`low`/`medium`/`high`；省略或 `null` 时不注入参数、完全遵循系统设置 `agent.extra_params`。仅作用于主模型，不影响 `agent_helper` 辅助模型 |
 
-续聊状态由服务端从会话事件恢复。模型连接、上下文预算和并发由服务端设置决定；请求体不接受 `history`、单文件 `file_id` 或请求级模型配置。
+续聊状态由服务端从会话事件恢复。模型连接、上下文预算和并发由服务端设置决定；请求体不接受 `history`、单文件 `file_id` 或请求级模型地址/密钥配置。
 
 ```bash
 curl -N 'http://localhost:5019/agent/stream' \
@@ -8873,7 +8976,7 @@ data: {"type":"token","round":2,"text":"第一页显示营业收入为……"}
 上下文整理采用三级渐进策略（不删除数据库可回放事件，仅作用于模型工作内存与 `model_state`）：
 1. **视觉页图即时卸载**：已被视觉模型消费过的 `pdf_reader` 页图在下一轮前自动卸载为带 `file_id` 与页码的可回查文本占位，尚未被消费的末尾页图保留；
 2. **零成本确定性观察遮蔽**：采用滞回分批机制（高水位触发一次压回低水位，保护前缀缓存），将较早且已消费的大体积工具结果原地折叠为保留原生定位坐标的精简 JSON 信封（豁免 `activate_skill`、`calculator`、报错及短输出）；`read_table` 对无合并单元格的常规 HTML 表格自动转为紧凑 Markdown，合并表剥离冗余属性；跨轮追问自动折叠已完成旧回合的中间工具正文；
-3. **后台锚定增量证据台账**：前两级减负后预计请求仍达到 `agent.context_compress_threshold`（建议设为上限的 80%-85%）时，由同一模型（自动关闭思考链）在后台将新增滑出段增量合并进 4 分区结构化台账；`waiting` 仅在预计请求超出上限、需要等待摘要时产生（超限时批量计算最小切分组数一次腾出余量），结束时仍有未完成摘要可能发 `cancelled`，`skipped` 表示摘要完成但未修改当前历史。运行中激活的 Skill 通过工具结果尾部追加而不改写头部稳定前缀，SSE `tool_result.content` 仍返回简洁 `{"activated": "<name>"}`。
+3. **后台锚定增量证据台账**：前两级减负后预计请求仍达到 `agent.context_compress_threshold`（建议设为上限的 80%-85%）时，由 `agent_helper` 辅助模型（未单独配置时自动继承主模型并关闭思考链）在后台将新增滑出段增量合并进 4 分区结构化台账；`waiting` 仅在预计请求超出上限、需要等待摘要时产生（超限时批量计算最小切分组数一次腾出余量），结束时仍有未完成摘要可能发 `cancelled`，`skipped` 表示摘要完成但未修改当前历史。运行中激活的 Skill 通过工具结果尾部追加而不改写头部稳定前缀，SSE `tool_result.content` 仍返回简洁 `{"activated": "<name>"}`。
 
 ```text
 data: {"type":"context_compact","state":"started","task_id":1}

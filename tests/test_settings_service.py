@@ -137,6 +137,7 @@ def test_public_config_only_exposes_allowed_groups_and_secret_status(config_path
         "table_name_validation",
         "analysis",
         "agent",
+        "agent_helper",
         "rerank",
         "vl_model",
         "web_search",
@@ -160,6 +161,7 @@ def test_public_config_only_exposes_allowed_groups_and_secret_status(config_path
     assert payload["config"]["embedding"]["api_key"] == {"configured": True}
     assert payload["config"]["rerank"]["api_key"] == {"configured": True}
     assert payload["config"]["agent"]["api_key"] == {"configured": False}
+    assert payload["config"]["agent_helper"]["api_key"] == {"configured": False}
     assert payload["readonly"]["embedding"] == [
         "embedding_dim",
         "batch_size",

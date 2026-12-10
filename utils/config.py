@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 from threading import RLock
 from typing import Any, Dict, List, Literal, Mapping
+from urllib.parse import urlparse
 
 import yaml
 from loguru import logger
@@ -35,6 +36,35 @@ def _validate_extra_params(value: Any) -> Any:
                 "extra_params 不允许覆盖请求结构字段: " + ", ".join(reserved)
             )
     return value
+
+
+def apply_lightweight_thinking_override(
+    target: Dict[str, Any],
+    source_extra: Mapping[str, Any] | None,
+) -> None:
+    """为摘要/标题/追问等轻量辅助请求关闭已显式配置的思考参数。"""
+    if not isinstance(source_extra, Mapping):
+        return
+    if "enable_thinking" in source_extra:
+        target["enable_thinking"] = False
+    if isinstance(source_extra.get("thinking"), Mapping) and "type" in source_extra["thinking"]:
+        target["thinking"] = {"type": "disabled"}
+    if "reasoning_effort" in source_extra:
+        target["reasoning_effort"] = "none"
+    chat_kwargs = source_extra.get("chat_template_kwargs")
+    if isinstance(chat_kwargs, Mapping) and "enable_thinking" in chat_kwargs:
+        merged_kwargs = dict(chat_kwargs)
+        merged_kwargs["enable_thinking"] = False
+        target["chat_template_kwargs"] = merged_kwargs
+
+
+def same_endpoint_origin(url_a: str, url_b: str) -> bool:
+    """判断两个服务地址是否属于同一协议/主机/端口，用于防止复用密钥外泄到新主机。"""
+    a = urlparse((url_a or "").strip())
+    b = urlparse((url_b or "").strip())
+    if not a.scheme or not a.netloc or not b.scheme or not b.netloc:
+        return (url_a or "").strip().rstrip("/") == (url_b or "").strip().rstrip("/")
+    return a.scheme.lower() == b.scheme.lower() and a.netloc.lower() == b.netloc.lower()
 
 
 def merge_extra_params(*values: Mapping[str, Any] | None) -> Dict[str, Any]:
@@ -273,7 +303,7 @@ class AnalysisConfig(BaseModel):
 
 
 class AgentConfig(BaseModel):
-    """Agent 工具调用、文字回答和 PDF 图片阅读共用的 OpenAI 兼容模型。"""
+    """Agent 主模型：工具调用、文字回答和 PDF 图片阅读共用的 OpenAI 兼容模型。"""
 
     base_url: str = ""
     model: str = ""
@@ -300,6 +330,87 @@ class AgentConfig(BaseModel):
         if self.context_compress_threshold > self.context_max_tokens:
             raise ValueError("context_compress_threshold 不能大于 context_max_tokens")
         return self
+
+
+class AgentHelperConfig(BaseModel):
+    """Agent 辅助模型：专用于后台上下文台账摘要、会话自动标题和推荐追问。
+
+    所有字段均允许留空；留空项自动继承主模型 `agent` 的对应配置。
+    """
+
+    base_url: str | None = None
+    model: str | None = None
+    api_key: str | None = None
+    timeout: int | None = Field(None, ge=1)
+    retry_count: int | None = Field(None, ge=1)
+    temperature: float | None = Field(None, ge=0)
+    max_tokens: int | None = Field(None, ge=1)
+    extra_params: Dict[str, Any] | None = None
+
+    @field_validator("extra_params", mode="before")
+    @classmethod
+    def validate_extra_params(cls, value: Any) -> Any:
+        return _validate_extra_params(value)
+
+
+def resolve_agent_helper_config(
+    primary: AgentConfig,
+    helper: AgentHelperConfig | None = None,
+) -> tuple[AgentConfig, bool]:
+    """解析智能体辅助模型的有效配置，返回 `(effective_config, inherited_primary_extra)`。
+
+    - 若辅助模型未单独指定 `base_url` / `model` 等，自动回退继承主模型；
+    - 仅在辅助模型留空 `base_url` 或与主模型同源时复用主模型 `api_key`，避免将主密钥发往异源主机；
+    - 当 `helper.extra_params` 为 None 且未单独指定辅助 `model`（完全回退主模型）时，
+      `inherited_primary_extra=True`，调用方应对继承来的思考参数执行轻量关闭覆写。
+    """
+    if not isinstance(primary, AgentConfig):
+        primary = AgentConfig(
+            base_url=getattr(primary, "base_url", "") or "",
+            model=getattr(primary, "model", "") or "",
+            api_key=getattr(primary, "api_key", "") or "",
+            timeout=getattr(primary, "timeout", 180),
+            retry_count=getattr(primary, "retry_count", 2),
+            temperature=getattr(primary, "temperature", 0.1),
+            max_tokens=getattr(primary, "max_tokens", 4096),
+            extra_params=dict(getattr(primary, "extra_params", None) or {}),
+        )
+    if helper is None:
+        return primary.model_copy(deep=True), True
+
+    helper_base = (helper.base_url or "").strip()
+    helper_model = (helper.model or "").strip()
+    effective_base = helper_base or primary.base_url
+    effective_model = helper_model or primary.model
+
+    if helper.api_key is not None and helper.api_key.strip():
+        effective_key = helper.api_key
+    elif not helper_base or same_endpoint_origin(helper_base, primary.base_url):
+        effective_key = primary.api_key
+    else:
+        effective_key = ""
+
+    if helper.extra_params is not None:
+        effective_extra = dict(helper.extra_params)
+        inherited_primary_extra = False
+    elif helper_model:
+        effective_extra = {}
+        inherited_primary_extra = False
+    else:
+        effective_extra = dict(primary.extra_params)
+        inherited_primary_extra = True
+
+    effective = primary.model_copy(update={
+        "base_url": effective_base,
+        "model": effective_model,
+        "api_key": effective_key,
+        "timeout": helper.timeout if helper.timeout is not None else primary.timeout,
+        "retry_count": helper.retry_count if helper.retry_count is not None else primary.retry_count,
+        "temperature": helper.temperature if helper.temperature is not None else primary.temperature,
+        "max_tokens": helper.max_tokens if helper.max_tokens is not None else primary.max_tokens,
+        "extra_params": effective_extra,
+    })
+    return effective, inherited_primary_extra
 
 
 class RerankConfig(BaseModel):
@@ -433,6 +544,7 @@ class AppConfig(BaseSettings):
     table_name_validation: TableNameValidationConfig = TableNameValidationConfig()
     analysis: AnalysisConfig = AnalysisConfig()
     agent: AgentConfig = AgentConfig()
+    agent_helper: AgentHelperConfig = AgentHelperConfig()
     rerank: RerankConfig = RerankConfig()
     concurrency: ConcurrencyConfig = ConcurrencyConfig()
     vl_model: VLModelConfig = VLModelConfig()

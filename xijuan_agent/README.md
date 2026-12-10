@@ -4,7 +4,7 @@
 
 ## 配置
 
-在系统设置的「智能体 Agent」分组配置模型地址、模型名称和 API Key。模型服务需兼容 `chat/completions` 流式输出、function calling，以及 OpenAI `image_url` data URL 图像输入。工具调用和 PDF 图片阅读共用该模型。
+在系统设置的「智能体主模型」（`agent`）分组配置主模型地址、模型名称和 API Key，并可在「智能体辅助模型」（`agent_helper`）分组独立配置用于后台证据台账摘要、会话自动标题与推荐追问的轻量模型（各项留空自动继承主模型，完全回退主模型时自动关闭思考链）。主模型服务需兼容 `chat/completions` 流式输出、function calling，以及 OpenAI `image_url` data URL 图像输入，工具调用和 PDF 图片阅读共用该主模型。设置页同时提供「获取模型」下拉选模、「测试连接」探活及可开关的 `reasoning_effort`（`none`/`low`/`medium`/`high`）思考强度滑钮。
 
 `agent.max_rounds` 默认为 25，可在设置页调整为 1 到 100。每次 `pdf_reader` 调用最多读取 8 页。原始 PDF 仍按现有 `vl_model.pdf_storage_dir` 配置存放，并受 PDF 保留策略管理。
 
@@ -24,7 +24,7 @@
 - `POST /agent/conversations/{conversation_id}/suggestions`：基于指定 `turn_id`（默认最新已完成的 `done` 轮次）的问答上下文生成至多 3 条推荐追问，并作为 `suggested_questions` 事件持久化到该轮历史；同一轮次重复请求直接返回缓存，不再调用模型。
 - `GET /agent/skills`：动态返回可用 Skill 的名称和描述，不返回正文。
 - `GET /agent/conversations/{conversation_id}/attachments/{attachment_id}`：读取仅属于该会话的 PDF 页图附件。
-- `POST /agent/stream`：SSE 智能体运行接口，请求体为 `{ "file_ids": ["..."], "question": "...", "conversation_id": "..." }`；首次请求可省略 `conversation_id`。服务端恢复模型状态并在 SSE 发送前持久化事件；文件尚未处理完成或同一会话已有运行轮次时返回 HTTP 409。
+- `POST /agent/stream`：SSE 智能体运行接口，请求体为 `{ "file_ids": ["..."], "question": "...", "conversation_id": "...", "reasoning_effort": "none|low|medium|high" }`；首次请求可省略 `conversation_id`，`reasoning_effort` 可选（不传则跟随系统设置，传入仅覆盖主模型、不影响辅助模型）。服务端恢复模型状态并在 SSE 发送前持久化事件；文件尚未处理完成或同一会话已有运行轮次时返回 HTTP 409。
 - 自动标题使用首个问题的前缀作为初始标题，在第 1、3、5 个用户问题后异步总结；总结输入只包含用户问题。用户手动编辑标题后，后续自动生成会停止。
 - SSE 事件包含 `conversation`、`conversation_title`、`status`、`context_ready`、`context_window`、`context_compact`、`token`、`thinking`、`tool_call_delta`、`tool_call`、`skill_activated`、`tool_result`、`done`、`error` 和 `persistence_error`。客户端中止连接时，服务端将安全续聊快照和 `cancelled` 终态保存到事件历史；重新打开对话会显示为已停止。服务端内部的 `history_state` 用于保存模型续聊状态，不下发给客户端。`context_window` 提供消息估算、含工具定义及输出预留的请求估算与总预算；`context_compact` 通过 `task_id` 更新同一条整理状态。
 
@@ -45,7 +45,7 @@
 
 文档在当前对话中持续引用，无需每条消息重新添加；新对话会清空文件范围。每次文档工具调用都会显式携带文件范围：批量检索、章节/表格列表传 `file_ids`（默认传入当前对话已添加的全部文件，结果标注 `file_id/file_name`）；章节、表格和 `pdf_reader` 精读传单个 `file_id`。服务端会拒绝不属于当前对话引用范围的 ID。章节和表格先列索引，再用 `file_id + index` 精确读取。各工具的参数、边界和结果语义定义在 `tools.py` 的 OpenAI function schemas 中。
 
-Agent 模型请求支持 `agent.extra_params`，设置页“附加参数”会把 JSON 对象合并到 Chat Completions 顶层请求中。流式响应里的 `reasoning_content`、`reasoning`、`analysis` 或 `thinking` 增量会通过 SSE 独立发送，工作台在默认收起的“思考过程”区域显示。
+Agent 模型请求支持 `agent.extra_params`，设置页“附加参数”会把 JSON 对象合并到 Chat Completions 顶层请求中；同时提供可开关的 `reasoning_effort` 4 档滑钮与附加参数双向同步，工作台输入框底部也提供独立的“思考”开关与 4 档滑钮（默认关闭不传参，开启后仅覆盖本次主模型请求的 `reasoning_effort`）。流式响应里的 `reasoning_content`、`reasoning`、`analysis` 或 `thinking` 增量会通过 SSE 独立发送，工作台在默认收起的“思考过程”区域显示。
 
 ## 工作台交互
 

@@ -510,7 +510,8 @@ def test_agent_openapi_documents_server_owned_history_contract():
     stream = paths["/agent/stream"]["post"]
     stream_ref = stream["requestBody"]["content"]["application/json"]["schema"]["$ref"]
     stream_request = components[stream_ref.rsplit("/", 1)[-1]]
-    assert set(stream_request["properties"]) == {"file_ids", "question", "conversation_id"}
+    assert set(stream_request["properties"]) == {"file_ids", "question", "conversation_id", "reasoning_effort"}
+    assert "reasoning_effort" not in stream_request["required"]
     assert "file_ids" in stream_request["required"]
     assert stream_request["properties"]["file_ids"]["minItems"] == 1
     assert "409" in stream["responses"]

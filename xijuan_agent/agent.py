@@ -5,13 +5,18 @@ from __future__ import annotations
 import asyncio
 import json
 from collections import defaultdict
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Literal
 
 import httpx
 from loguru import logger
 
 from utils.concurrency import get_limiter
-from utils.config import AgentConfig, get_config
+from utils.config import (
+    AgentConfig,
+    apply_lightweight_thinking_override,
+    get_config,
+    resolve_agent_helper_config,
+)
 from utils.tokenizer import encoding_name_for, truncate_text_to_tokens
 from utils.token_usage import has_token_usage_scope, record_token_usage
 from service.extraction_service import parse_sections
@@ -178,13 +183,7 @@ def _request_overhead(
 
 def _apply_lightweight_thinking_override(extra_params: dict[str, Any], config: AgentConfig) -> None:
     """为摘要等轻量辅助请求关闭已显式支持的思考开关，避免思考链耗尽输出预算。"""
-    source = getattr(config, "extra_params", None)
-    if not isinstance(source, dict):
-        return
-    if "enable_thinking" in source:
-        extra_params["enable_thinking"] = False
-    if isinstance(source.get("thinking"), dict) and "type" in source["thinking"]:
-        extra_params["thinking"] = {"type": "disabled"}
+    apply_lightweight_thinking_override(extra_params, getattr(config, "extra_params", None))
 
 
 def _fit_summary_input(
@@ -468,6 +467,8 @@ async def stream_agent(
     question: str,
     history: list[dict[str, Any]] | None = None,
     enabled_skills: list[LoadedSkill] | None = None,
+    *,
+    reasoning_effort: Literal["none", "low", "medium", "high"] | None = None,
 ) -> AsyncIterator[str]:
     """运行自动工具循环，并输出供工作台消费的 SSE 事件。"""
     from model.database import get_session_factory
@@ -476,7 +477,16 @@ async def stream_agent(
     from service.extraction_snapshot import load_extraction_snapshot
 
     runtime_config = get_config()
-    config = runtime_config.agent
+    primary_config = runtime_config.agent
+    if reasoning_effort is not None:
+        merged_extra = dict(primary_config.extra_params)
+        merged_extra["reasoning_effort"] = reasoning_effort
+        config = primary_config.model_copy(update={"extra_params": merged_extra})
+    else:
+        config = primary_config
+    helper_config, helper_inherited_extra = resolve_agent_helper_config(
+        primary_config, getattr(runtime_config, "agent_helper", None)
+    )
     encoding_name = encoding_name_for(runtime_config)
     skill_catalog = discover_skills()
     skills_by_name = {skill.name: skill for skill in skill_catalog}
@@ -555,15 +565,16 @@ async def stream_agent(
         async def summarize_old_history(
             existing_ledger: str, delta_transcript: str, target_tokens: int
         ) -> str:
-            summary_output = min(config.max_tokens, max(1600, target_tokens + 400))
-            summary_extra = dict(config.extra_params)
+            summary_output = min(helper_config.max_tokens, max(1600, target_tokens + 400))
+            summary_extra = dict(helper_config.extra_params)
             summary_extra.pop("max_tokens", None)
-            _apply_lightweight_thinking_override(summary_extra, config)
+            if helper_inherited_extra:
+                _apply_lightweight_thinking_override(summary_extra, helper_config)
             if "max_completion_tokens" in summary_extra:
                 summary_extra["max_completion_tokens"] = summary_output
-            summary_config = config.model_copy(update={
+            summary_config = helper_config.model_copy(update={
                 "max_tokens": summary_output,
-                "temperature": 0.1,
+                "temperature": 0.1 if helper_inherited_extra else helper_config.temperature,
                 "extra_params": summary_extra,
             })
             if existing_ledger:

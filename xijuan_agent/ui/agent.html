@@ -89,6 +89,18 @@
                     <textarea id="question" class="question" rows="2" maxlength="12000" placeholder="你想从文档中了解什么？" aria-describedby="composer-guidance" required></textarea>
                     <div class="composer-actions">
                         <button id="attach-files" class="attach-button" type="button"><i data-lucide="paperclip"></i><span>添加文档</span></button>
+                        <div class="thinking-control" id="thinking-control" data-active="false" data-open="false" data-selected="false">
+                            <button id="thinking-toggle" class="thinking-toggle" type="button" aria-expanded="false" aria-controls="thinking-slider-panel" title="设置思考强度">
+                                <i data-lucide="brain"></i><span>思考</span>
+                            </button>
+                            <div id="thinking-slider-panel" class="thinking-slider-panel" role="radiogroup" aria-label="思考强度" style="--seg-pos: 0;" hidden>
+                                <span class="thinking-seg-thumb" aria-hidden="true"></span>
+                                <button type="button" class="thinking-tick" role="radio" aria-checked="false" data-level-index="0" data-level="none">关</button>
+                                <button type="button" class="thinking-tick" role="radio" aria-checked="false" data-level-index="1" data-level="low">低</button>
+                                <button type="button" class="thinking-tick" role="radio" aria-checked="false" data-level-index="2" data-level="medium">中</button>
+                                <button type="button" class="thinking-tick" role="radio" aria-checked="false" data-level-index="3" data-level="high">高</button>
+                            </div>
+                        </div>
                         <span class="composer-spacer"></span>
                         <span class="composer-hint">Ctrl / ⌘ + Enter</span>
                         <button id="stop-button" class="stop-button hidden" type="button"><i data-lucide="square"></i>停止研究</button>

@@ -1140,3 +1140,59 @@ test('Mermaid 语法解析失败时优雅降级为源码展示并保留复制功
     assert.match(css, /\.mermaid-stage\s+svg\s+p[^{]*\{[^}]*margin:\s*0/);
   } finally { x.dom.window.close(); }
 });
+
+test('工作台思考开关默认关闭不传 reasoning_effort，开启后可切换四档并随请求发送', async () => {
+  const x = setup();
+  try {
+    x.state.conversationFiles = [file('a')];
+    const bodies = [];
+    x.w.fetch = async (url, options) => {
+      if (url === '/agent/stream') {
+        bodies.push(JSON.parse(options.body));
+        return stream([{ type: 'token', text: '收到' }, { type: 'done' }]);
+      }
+      return Response.json({ items: [], total: 0 });
+    };
+
+    // 1. 默认未设定：仅显示“思考”按钮（不高亮），滑块收起，不传 reasoning_effort
+    assert.equal(x.state.thinkingEnabled, false);
+    assert.equal(x.els['thinking-control'].dataset.active, 'false');
+    assert.equal(x.els['thinking-slider-panel'].hidden, true);
+    x.els.question.value = '默认问题';
+    await x.submit({ preventDefault() {} });
+    assert.equal(Object.hasOwn(bodies[0], 'reasoning_effort'), false);
+
+    // 2. 点击「思考」展开滑块，选择「高」档：“思考”高亮并传入 reasoning_effort = high
+    x.els['thinking-toggle'].click();
+    assert.equal(x.els['thinking-slider-panel'].hidden, false);
+    x.els['thinking-control'].querySelector('[data-level="high"]').click();
+    assert.equal(x.state.thinkingEnabled, true);
+    assert.equal(x.state.thinkingLevel, 'high');
+    assert.equal(x.els['thinking-control'].dataset.active, 'true');
+    assert.equal(x.els['thinking-slider-panel'].style.getPropertyValue('--seg-pos'), '3');
+
+    // 点击外部区域：滑块收起消失，但“思考”保持高亮（因当前为高）
+    x.els.question.dispatchEvent(new x.w.Event('pointerdown', { bubbles: true }));
+    assert.equal(x.els['thinking-slider-panel'].hidden, true);
+    assert.equal(x.els['thinking-control'].dataset.active, 'true');
+
+    x.els.question.value = '高强度思考问题';
+    await x.submit({ preventDefault() {} });
+    assert.equal(bodies[1].reasoning_effort, 'high');
+
+    // 3. 再次点击「思考」展开并设为「关」（none）：“思考”不高亮，但发请求传入 reasoning_effort = none
+    x.els['thinking-toggle'].click();
+    assert.equal(x.els['thinking-slider-panel'].hidden, false);
+    x.els['thinking-control'].querySelector('[data-level="none"]').click();
+    assert.equal(x.state.thinkingLevel, 'none');
+    assert.equal(x.els['thinking-control'].dataset.active, 'false');
+    assert.equal(x.els['thinking-slider-panel'].style.getPropertyValue('--seg-pos'), '0');
+
+    // 点击外部收起后提问
+    x.els.question.dispatchEvent(new x.w.Event('pointerdown', { bubbles: true }));
+    assert.equal(x.els['thinking-slider-panel'].hidden, true);
+    x.els.question.value = '关闭思考问题';
+    await x.submit({ preventDefault() {} });
+    assert.equal(bodies[2].reasoning_effort, 'none');
+  } finally { x.dom.window.close(); }
+});

@@ -7,7 +7,7 @@ import base64
 import json
 import time
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Literal
 
 import anyio
 from fastapi import APIRouter, HTTPException, Query, Response
@@ -58,6 +58,7 @@ class AgentRunRequest(BaseModel):
     file_ids: list[str] = Field(min_length=1, max_length=20)
     question: str = Field(min_length=1, max_length=12000)
     conversation_id: str | None = Field(default=None, min_length=1, max_length=36)
+    reasoning_effort: Literal["none", "low", "medium", "high"] | None = None
 
     @model_validator(mode="after")
     def normalize_references(self) -> "AgentRunRequest":
@@ -503,7 +504,15 @@ async def run_agent_stream(payload: AgentRunRequest):
         try:
             async with token_usage_scope("agent_run") as usage:
                 try:
-                    async for chunk in stream_agent(file_ids, question, messages, enabled_skills):
+                    agent_stream = (
+                        stream_agent(
+                            file_ids, question, messages, enabled_skills,
+                            reasoning_effort=payload.reasoning_effort,
+                        )
+                        if payload.reasoning_effort is not None
+                        else stream_agent(file_ids, question, messages, enabled_skills)
+                    )
+                    async for chunk in agent_stream:
                         event = _parse_sse_event(chunk)
                         if event is None or not isinstance(event.get("type"), str):
                             continue

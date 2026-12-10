@@ -38,6 +38,7 @@ def test_settings_script_defines_all_groups_and_secret_actions():
         "table_name_validation",
         "analysis",
         "agent",
+        "agent_helper",
         "rerank",
         "vl_model",
         "web_search",
@@ -54,6 +55,10 @@ def test_settings_script_defines_all_groups_and_secret_actions():
     assert "['context_compress_threshold', '后台整理阈值', 'number', { min: 1000, max: 1000000" in agent_fields
     assert "dynamic: true" in script
     assert "max_context_tokens" in script
+    assert "renderThinkingControl" in script
+    assert "fetchModels" in script
+    assert "testModel" in script
+    assert "settings-model-combobox" in script
 
 
 def test_api_client_exposes_settings_methods_and_error_status():
@@ -64,6 +69,8 @@ def test_api_client_exposes_settings_methods_and_error_status():
         "getSettingsSession",
         "getRuntimeSettings",
         "updateRuntimeSettings",
+        "listSettingsModels",
+        "testSettingsModel",
         "settingsLogout",
     ):
         assert method in script

@@ -30,6 +30,7 @@ OPEN_GROUPS = (
     "table_name_validation",
     "analysis",
     "agent",
+    "agent_helper",
     "rerank",
     "vl_model",
     "web_search",
@@ -44,6 +45,7 @@ EMBEDDING_READONLY = ["embedding_dim", "batch_size", "timeout", "retry_count"]
 SECRET_PATHS = {
     "analysis.api_key",
     "agent.api_key",
+    "agent_helper.api_key",
     "embedding.api_key",
     "extraction.api_key",
     "rerank.api_key",

@@ -121,7 +121,18 @@ agent:
   context_recent_tool_rounds: 4                         # 保留最近多少组工具调用的原始结果
   tool_result_max_chars: 20000                          # 每次工具调用的文本结果字符上限；不含 PDF 页图
   tool_result_max_tokens: 10000                         # 每次工具调用的文本结果 Token 上限；不含 PDF 页图
-  extra_params: {}                                      # Agent Chat Completions 附加参数，如 enable_thinking
+  extra_params: {}                                      # Agent Chat Completions 附加参数，如 {"reasoning_effort": "medium"}
+
+# 智能体辅助模型配置（后台证据台账摘要、会话自动标题、推荐追问；留空项自动继承 agent 主模型）
+agent_helper:
+  base_url: null                                        # 留空自动复用 agent.base_url
+  model: null                                           # 推荐填轻量快速的非思考模型；留空沿用主模型并自动关思考
+  api_key: null                                         # 留空且同源时复用 agent.api_key
+  timeout: null
+  retry_count: null
+  temperature: null
+  max_tokens: null
+  extra_params: null                                    # 可显式配置如 {"reasoning_effort": "none"}
 
 # 检索结果重排（Cohere-compatible /rerank）
 rerank:

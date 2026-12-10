@@ -89,6 +89,22 @@ const API = {
         return result.data;
     },
 
+    async listSettingsModels(payload) {
+        const result = await this.request('/settings/models/list', {
+            method: 'POST',
+            body: JSON.stringify(payload),
+        });
+        return result.data;
+    },
+
+    async testSettingsModel(payload) {
+        const result = await this.request('/settings/models/test', {
+            method: 'POST',
+            body: JSON.stringify(payload),
+        });
+        return result.data;
+    },
+
     async settingsLogout() {
         const result = await this.request('/auth/logout', { method: 'POST' });
         return result.data;

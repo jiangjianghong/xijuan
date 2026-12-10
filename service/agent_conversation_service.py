@@ -22,7 +22,11 @@ from model.tables import (
     AgentConversationEvent,
 )
 from utils.concurrency import get_limiter
-from utils.config import get_config
+from utils.config import (
+    apply_lightweight_thinking_override,
+    get_config,
+    resolve_agent_helper_config,
+)
 from utils.token_usage import estimate_messages_tokens, has_token_usage_scope, record_token_usage
 from utils.tokenizer import count_tokens, encoding_name_for
 
@@ -420,18 +424,31 @@ def _clean_title(value: str) -> str:
 
 def _apply_lightweight_thinking_override(payload: dict[str, Any], agent_config: Any) -> None:
     """为标题/追问等轻量辅助请求关闭已显式支持的思考开关，避免思考链耗尽输出预算。"""
-    extra_params = getattr(agent_config, "extra_params", None)
-    if not isinstance(extra_params, dict):
+    apply_lightweight_thinking_override(payload, getattr(agent_config, "extra_params", None))
+
+
+def _apply_helper_extra_params(
+    payload: dict[str, Any],
+    helper_config: Any,
+    inherited_primary_extra: bool,
+) -> None:
+    extra = getattr(helper_config, "extra_params", None)
+    if inherited_primary_extra:
+        _apply_lightweight_thinking_override(payload, helper_config)
         return
-    if "enable_thinking" in extra_params:
-        payload["enable_thinking"] = False
-    if isinstance(extra_params.get("thinking"), dict) and "type" in extra_params["thinking"]:
-        payload["thinking"] = {"type": "disabled"}
+    if not isinstance(extra, dict):
+        return
+    for key, value in extra.items():
+        if key in {"model", "messages", "stream", "max_tokens", "max_completion_tokens"}:
+            continue
+        payload[key] = value
 
 
 async def _request_title(questions: list[str]) -> str | None:
     config = get_config()
-    agent_config = config.agent
+    agent_config, inherited_primary_extra = resolve_agent_helper_config(
+        config.agent, getattr(config, "agent_helper", None)
+    )
     if not agent_config.base_url.strip() or not agent_config.model.strip():
         return None
 
@@ -454,9 +471,9 @@ async def _request_title(questions: list[str]) -> str | None:
             },
         ],
         "temperature": 0.2,
-        "max_tokens": 512,
+        "max_tokens": min(agent_config.max_tokens, 512),
     }
-    _apply_lightweight_thinking_override(payload, agent_config)
+    _apply_helper_extra_params(payload, agent_config, inherited_primary_extra)
     limiter = get_limiter("global_llm", config.concurrency.global_llm)
     timeout = httpx.Timeout(min(agent_config.timeout, 20), connect=min(agent_config.timeout, 20))
     async with limiter.context({"stage": "agent_title", "model": agent_config.model}):
@@ -671,7 +688,9 @@ async def _request_follow_up_questions(
     active_skills: list[str],
 ) -> list[str]:
     config = get_config()
-    agent_config = config.agent
+    agent_config, inherited_primary_extra = resolve_agent_helper_config(
+        config.agent, getattr(config, "agent_helper", None)
+    )
     if not agent_config.base_url.strip() or not agent_config.model.strip():
         return []
 
@@ -706,9 +725,9 @@ async def _request_follow_up_questions(
             },
         ],
         "temperature": 0.4,
-        "max_tokens": 1024,
+        "max_tokens": min(agent_config.max_tokens, 1024),
     }
-    _apply_lightweight_thinking_override(payload, agent_config)
+    _apply_helper_extra_params(payload, agent_config, inherited_primary_extra)
     limiter = get_limiter("global_llm", config.concurrency.global_llm)
     timeout = httpx.Timeout(min(agent_config.timeout, 15), connect=min(agent_config.timeout, 15))
     async with limiter.context({"stage": "agent_suggestions", "model": agent_config.model}):

@@ -966,6 +966,35 @@ ENRICHMENTS: Dict[str, Dict[str, Dict[str, Any]]] = {
             "description": "吊销当前会话令牌并清除 `xijuan_session` Cookie；会话已失效时返回 401。",
         }
     },
+    "/settings/models/list": {
+        "post": {
+            "summary": "获取模型服务可用模型列表",
+            "description": (
+                "根据设置页草稿或已保存配置向指定模型分组的上游服务发送 `GET {base_url}/models`，"
+                "返回去重排序后的模型 ID 列表供下拉选择，不修改落盘配置。\n\n"
+                "支持 8 个分组：`embedding`、`extraction`、`table_name_validation`、`analysis`、"
+                "`agent`、`agent_helper`、`rerank`、`vl_model`；`table_name_validation` 与 `agent_helper` "
+                "留空时支持继承父组草稿或已保存配置。\n\n"
+                "**安全保护**：当草稿更改了 `base_url` 的源（协议/主机/端口）且 `api_key.action=keep` 时，"
+                "返回 HTTP 400，避免已保存密钥泄漏到新主机。\n\n"
+                "**错误码**：400（参数缺失或跨源防泄密拒绝）/ 401（未鉴权）/ 422（分组或草稿格式无效）。"
+            ),
+        }
+    },
+    "/settings/models/test": {
+        "post": {
+            "summary": "测试模型服务连接与协议探活",
+            "description": (
+                "根据设置页草稿或已保存配置，按分组协议发送最小探活请求验证模型可用性，不修改落盘配置：\n"
+                "- 文本对话类（`extraction`/`table_name_validation`/`analysis`/`agent`/`agent_helper`）：最小 `/chat/completions`，可透传 `extra_params`。\n"
+                "- 视觉类（`vl_model`）：附带 16×16 内嵌 PNG `image_url` 的多模态 `/chat/completions`。\n"
+                "- 向量类（`embedding`）：最小 `/embeddings`，并校验返回维度与 `embedding_dim` 是否一致。\n"
+                "- 重排类（`rerank`）：最小 `/rerank`。\n\n"
+                "**安全保护**：跨源更改 `base_url` 且 `api_key.action=keep` 时返回 HTTP 400。\n\n"
+                "**错误码**：400（参数缺失或跨源防泄密拒绝）/ 401（未鉴权）/ 422（分组或参数无效）。"
+            ),
+        }
+    },
     "/log/files": {
         "get": {
             "summary": "应用日志文件列表",
@@ -1168,9 +1197,9 @@ ENRICHMENTS: Dict[str, Dict[str, Dict[str, Any]]] = {
                 "为当前消息加载 1–20 个已处理完成的文件，使用配置中的 Agent 模型自主迭代调用检索工具，"
                 "并通过 SSE（data JSON 的 type 字段区分）推送 token、thinking、工具调用、工具结果、PDF 页图和上下文状态。"
                 "省略 conversation_id 会先创建并持久化新会话，首事件返回会话 ID 与标题（第 1/3/5 问后异步 AI 总结标题）。"
-                "请求体只接收 file_ids、question 和可选 conversation_id；完整事件与模型续聊状态由服务端持久化并恢复。"
+                "请求体接收 file_ids、question、可选 conversation_id 和可选 reasoning_effort（none/low/medium/high，仅覆盖主模型、不传则跟随系统设置）；完整事件与模型续聊状态由服务端持久化并恢复。"
                 "上下文采用分级压缩（已消费 PDF 页图即时卸载、旧工具结果按滞回水位折叠为可回查坐标信封、"
-                "read_table 自动紧凑化 HTML 表格、超阈值后台锚定增量合并 4 分区证据台账，并结合真实 prompt_tokens 动态输出 calibration_ratio 校准系数）。"
+                "read_table 自动紧凑化 HTML 表格、超阈值由 agent_helper 辅助模型在后台锚定增量合并 4 分区证据台账，并结合真实 prompt_tokens 动态输出 calibration_ratio 校准系数）。"
                 "终态 done/error 附带 turn_id、整轮累计 token_usage 与 duration_ms。"
                 "模型未配置返回 HTTP 503；文件不存在返回 404；引用文件尚未处理完成或同一会话已有运行轮次返回 HTTP 409。"
                 "事件先持久化再推送 SSE；客户端中止连接时保存安全续聊快照及 cancelled 终态；持久化失败返回 persistence_error。"
@@ -2207,6 +2236,28 @@ RESPONSE_DATA: Dict[tuple, Any] = {
         "readonly": "object — 各分组的只读字段清单",
     },
     ("/settings/logout", "post"): {"authenticated": "boolean — 恒为 false"},
+    ("/settings/models/list", "post"): {
+        "ok": "boolean — 拉取是否成功",
+        "models": "array — 可用模型 ID 字符串列表",
+        "total": "integer — 模型总数",
+        "status_code": "integer — 上游 HTTP 状态码（网络失败或超时时省略）",
+        "latency_ms": "integer — 探测耗时（毫秒）",
+        "message": "string — 状态或错误说明",
+        "inherited_from": "string — 继承父组名称（未继承时为 null）",
+    },
+    ("/settings/models/test", "post"): {
+        "ok": "boolean — 连接测试是否成功",
+        "status_code": "integer — 上游 HTTP 状态码（网络失败或超时时省略）",
+        "latency_ms": "integer — 探活耗时（毫秒）",
+        "message": "string — 测试结果或错误摘要",
+        "inherited_from": "string — 继承父组名称（未继承时为 null）",
+        "model_echo": "string — Chat/VL 响应回显模型名",
+        "reply_preview": "string — Chat/VL 响应正文预览",
+        "has_reasoning": "boolean — Chat/VL 响应是否含思考链",
+        "embedding_dim": "integer — Embedding 实测向量维度",
+        "configured_dim": "integer — Embedding 当前配置向量维度",
+        "warning": "string — 非致命告警（无则为 null）",
+    },
 }
 
 
