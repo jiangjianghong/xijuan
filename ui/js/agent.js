@@ -19,7 +19,7 @@
         { value: "medium", label: "中" },
         { value: "high", label: "高" },
     ];
-    const ids = ["tool-catalog", "skill-catalog", "skill-total", "reference-summary", "reference-count", "source-caption", "workspace-note", "context-usage", "context-meter", "context-fill", "conversation", "conversation-status", "conversation-title", "edit-title", "title-input", "save-title", "cancel-title", "conversation-list", "conversation-total", "load-more-conversations", "chat-scroll", "chat-inner", "welcome", "composer", "composer-files", "composer-guidance", "question", "attach-files", "thinking-control", "thinking-toggle", "thinking-slider-panel", "send-button", "stop-button", "new-chat", "file-picker", "close-picker", "cancel-picker", "add-picker", "file-search", "file-list", "picker-count", "picker-total", "rail-add-files", "welcome-add-files", "toggle-rail", "close-rail", "rail-backdrop", "reference-panel", "jump-latest", "export-chat", "new-chat-dialog", "cancel-new-chat", "confirm-new-chat", "mermaid-preview-dialog", "mermaid-preview-canvas", "mermaid-zoom-out", "mermaid-zoom-reset", "mermaid-zoom-in", "mermaid-preview-download", "mermaid-preview-copy", "close-mermaid-preview", "toast"];
+    const ids = ["tool-catalog", "skill-catalog", "skill-total", "reference-summary", "reference-count", "source-caption", "workspace-note", "context-usage", "context-meter", "context-fill", "conversation", "conversation-status", "conversation-title", "edit-title", "title-input", "save-title", "cancel-title", "conversation-list", "conversation-total", "load-more-conversations", "chat-scroll", "chat-inner", "welcome", "composer", "composer-files", "composer-guidance", "question", "attach-files", "thinking-control", "thinking-toggle", "thinking-slider-panel", "send-button", "stop-button", "new-chat", "file-picker", "close-picker", "cancel-picker", "add-picker", "file-search", "file-list", "picker-count", "picker-total", "rail-add-files", "welcome-add-files", "toggle-rail", "close-rail", "rail-backdrop", "reference-panel", "jump-latest", "export-chat", "new-chat-dialog", "cancel-new-chat", "confirm-new-chat", "mermaid-preview-dialog", "mermaid-preview-canvas", "mermaid-zoom-out", "mermaid-zoom-reset", "mermaid-zoom-in", "mermaid-preview-fullscreen", "mermaid-preview-download", "mermaid-preview-copy", "close-mermaid-preview", "toast"];
     const els = Object.fromEntries(ids.map(id => [id, document.getElementById(id)]));
     const state = {
         conversationFiles: [], transcript: [], skillCatalog: [], conversationId: null, conversationTitle: "文档研究",
@@ -30,7 +30,7 @@
         pickerLoading: false, pickerVersion: 0, pickerController: null,
         controller: null, currentRun: null, backgroundRuns: new Map(), titleWatchers: new Map(), searchTimer: null, toastTimer: null,
         suggestionsController: null, suggestionsVersion: 0,
-        mermaidPreview: { svg: "", source: "", zoom: 1, baseWidth: 720 },
+        mermaidPreview: { svg: "", source: "", zoom: 1, baseWidth: 720, fullscreen: false, nativeFullscreen: false },
         followOutput: true, scrollFrame: null, hasStarted: false,
         thinkingEnabled: false, thinkingLevel: "none", thinkingPanelOpen: false,
     };
@@ -41,6 +41,7 @@
     const DIAGRAM_ICON_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><path d="M10 6.5h4a3.5 3.5 0 0 1 3.5 3.5v4"/></svg>';
     const ZOOM_ICON_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>';
     const DOWNLOAD_ICON_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>';
+    const EXIT_FULLSCREEN_ICON_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/></svg>';
     const MERMAID_SCRIPT_URL = "/ui/vendor/mermaid/mermaid.min.js";
     const MERMAID_CACHE_LIMIT = 80;
     const mermaidSvgCache = new Map();
@@ -784,11 +785,40 @@
         }
     }
     function serializeMermaidSvg(svgNode) {
+        const SVG_NS = "http://www.w3.org/2000/svg";
+        const XMLNS_NS = "http://www.w3.org/2000/xmlns/";
+        const XLINK_NS = "http://www.w3.org/1999/xlink";
         const clone = svgNode.cloneNode(true);
-        if (!clone.getAttribute("xmlns")) clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
-        if (!clone.getAttribute("xmlns:xlink")) clone.setAttribute("xmlns:xlink", "http://www.w3.org/1999/xlink");
+        // 清理 HTML5 解析阶段遗留的空命名空间 xmlns 属性，避免 XMLSerializer 重复输出 xmlns 导致 XML 解析失败
+        for (const el of [clone, ...clone.querySelectorAll("*")]) {
+            for (const attr of [...el.attributes]) {
+                if (!attr.namespaceURI && (attr.name === "xmlns" || attr.name === "xmlns:xlink")) {
+                    if (attr.name === "xmlns" && el.namespaceURI) el.removeAttributeNode(attr);
+                    else if (attr.name === "xmlns:xlink") el.removeAttributeNode(attr);
+                }
+            }
+        }
+        clone.setAttributeNS(XMLNS_NS, "xmlns", SVG_NS);
+        clone.setAttributeNS(XMLNS_NS, "xmlns:xlink", XLINK_NS);
+        const viewBox = clone.getAttribute("viewBox");
+        if (viewBox) {
+            const parts = viewBox.trim().split(/[\s,]+/).map(Number);
+            if (parts.length === 4 && Number.isFinite(parts[2]) && parts[2] > 0 && Number.isFinite(parts[3]) && parts[3] > 0) {
+                clone.setAttribute("width", String(Math.ceil(parts[2])));
+                clone.setAttribute("height", String(Math.ceil(parts[3])));
+                clone.style.removeProperty("width");
+                clone.style.removeProperty("height");
+                clone.style.removeProperty("max-width");
+            }
+        }
         clone.style.backgroundColor = "#ffffff";
-        return `<?xml version="1.0" encoding="UTF-8"?>\n${clone.outerHTML}`;
+        const exportStyle = document.createElementNS(SVG_NS, "style");
+        exportStyle.textContent = "foreignObject p { margin: 0; line-height: 1.45; }";
+        clone.insertBefore(exportStyle, clone.firstChild);
+        const serialized = typeof XMLSerializer === "function"
+            ? new XMLSerializer().serializeToString(clone)
+            : clone.outerHTML;
+        return `<?xml version="1.0" encoding="UTF-8"?>\n${serialized}`;
     }
     function downloadMermaidSvg(svgNode) {
         if (!svgNode) return;
@@ -827,6 +857,46 @@
             svg.style.maxWidth = "none";
         }
     }
+    function applyMermaidPreviewFullscreen(active) {
+        const isFullscreen = Boolean(active);
+        state.mermaidPreview.fullscreen = isFullscreen;
+        const dialog = els["mermaid-preview-dialog"];
+        if (dialog) {
+            dialog.classList.toggle("is-fullscreen", isFullscreen);
+            dialog.dataset.fullscreen = String(isFullscreen);
+        }
+        const button = els["mermaid-preview-fullscreen"];
+        if (button) {
+            const label = isFullscreen ? "退出全屏" : "全屏";
+            button.setAttribute("aria-pressed", String(isFullscreen));
+            button.setAttribute("aria-label", label);
+            button.setAttribute("title", label);
+            button.innerHTML = isFullscreen
+                ? `${EXIT_FULLSCREEN_ICON_SVG}<span>退出全屏</span>`
+                : `${ZOOM_ICON_SVG}<span>全屏</span>`;
+        }
+    }
+    function setMermaidPreviewFullscreen(active) {
+        const isFullscreen = Boolean(active);
+        const dialog = els["mermaid-preview-dialog"];
+        applyMermaidPreviewFullscreen(isFullscreen);
+        if (isFullscreen) {
+            if (dialog && document.fullscreenEnabled !== false && typeof dialog.requestFullscreen === "function" && document.fullscreenElement !== dialog) {
+                Promise.resolve(dialog.requestFullscreen())
+                    .then(() => {
+                        if (document.fullscreenElement === dialog) state.mermaidPreview.nativeFullscreen = true;
+                    })
+                    .catch(() => {
+                        state.mermaidPreview.nativeFullscreen = false;
+                    });
+            }
+            return;
+        }
+        state.mermaidPreview.nativeFullscreen = false;
+        if (dialog && document.fullscreenElement === dialog && typeof document.exitFullscreen === "function") {
+            Promise.resolve(document.exitFullscreen()).catch(() => {});
+        }
+    }
     function openMermaidPreview(block) {
         if (!block || block.dataset.state !== "ready") return;
         const svgNode = block.querySelector("[data-mermaid-stage] svg");
@@ -836,6 +906,8 @@
         state.mermaidPreview.svg = clone.outerHTML;
         state.mermaidPreview.source = source;
         state.mermaidPreview.baseWidth = measureSvgBaseWidth(svgNode);
+        state.mermaidPreview.nativeFullscreen = false;
+        applyMermaidPreviewFullscreen(false);
         els["mermaid-preview-canvas"].replaceChildren(clone);
         applyMermaidPreviewZoom(1);
         els["mermaid-preview-dialog"].classList.remove("is-closing");
@@ -1821,6 +1893,9 @@
     }
     function closeDialog(dialog) {
         if (!dialog.open || dialog.classList.contains("is-closing")) return;
+        if (dialog === els["mermaid-preview-dialog"] && document.fullscreenElement === dialog && typeof document.exitFullscreen === "function") {
+            Promise.resolve(document.exitFullscreen()).catch(() => {});
+        }
         if (reducedMotion()) { dialog.close(); return; }
         dialog.classList.add("is-closing");
         setTimeout(() => { dialog.close(); dialog.classList.remove("is-closing"); }, 180);
@@ -1972,13 +2047,34 @@
     });
     for (const dialog of [els["file-picker"], els["new-chat-dialog"], els["mermaid-preview-dialog"]]) {
         if (!dialog) continue;
-        dialog.addEventListener("cancel", event => { event.preventDefault(); closeDialog(dialog); });
+        dialog.addEventListener("cancel", event => {
+            if (dialog === els["mermaid-preview-dialog"] && state.mermaidPreview.fullscreen) {
+                event.preventDefault();
+                setMermaidPreviewFullscreen(false);
+                return;
+            }
+            event.preventDefault();
+            closeDialog(dialog);
+        });
         dialog.addEventListener("click", event => { if (event.target === dialog) { const r = dialog.getBoundingClientRect(); if (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom) closeDialog(dialog); } });
     }
+    els["mermaid-preview-dialog"]?.addEventListener("close", () => setMermaidPreviewFullscreen(false));
     els["close-mermaid-preview"]?.addEventListener("click", () => closeDialog(els["mermaid-preview-dialog"]));
     els["mermaid-zoom-out"]?.addEventListener("click", () => applyMermaidPreviewZoom(state.mermaidPreview.zoom - 0.25));
     els["mermaid-zoom-in"]?.addEventListener("click", () => applyMermaidPreviewZoom(state.mermaidPreview.zoom + 0.25));
     els["mermaid-zoom-reset"]?.addEventListener("click", () => applyMermaidPreviewZoom(1));
+    els["mermaid-preview-fullscreen"]?.addEventListener("click", () => setMermaidPreviewFullscreen(!state.mermaidPreview.fullscreen));
+    document.addEventListener("fullscreenchange", () => {
+        const dialog = els["mermaid-preview-dialog"];
+        if (!dialog) return;
+        if (document.fullscreenElement === dialog) {
+            state.mermaidPreview.nativeFullscreen = true;
+            applyMermaidPreviewFullscreen(true);
+        } else if (state.mermaidPreview.nativeFullscreen) {
+            state.mermaidPreview.nativeFullscreen = false;
+            applyMermaidPreviewFullscreen(false);
+        }
+    });
     els["mermaid-preview-download"]?.addEventListener("click", () => {
         const svg = els["mermaid-preview-canvas"]?.querySelector("svg");
         if (svg) downloadMermaidSvg(svg);

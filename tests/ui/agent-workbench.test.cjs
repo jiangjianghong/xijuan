@@ -1003,7 +1003,7 @@ test('历史对话回放仅在最新完成轮次展示已持久化的推荐追�
   } finally { x.dom.window.close(); }
 });
 
-test('Mermaid 围栏流式防闪烁、严格安全渲染、缓存复用与源码切换/复制/放大/下载 SVG', async () => {
+test('Mermaid 围栏流式防闪烁、严格安全渲染、缓存复用与源码切换/复制/放大/全屏/下载 SVG', async () => {
   const x = setup();
   try {
     let initConfig = null;
@@ -1012,7 +1012,14 @@ test('Mermaid 围栏流式防闪烁、严格安全渲染、缓存复用与源码
       initialize(cfg) { initConfig = cfg; },
       async render(id, code) {
         renderCalls += 1;
-        return { svg: `<svg id="${id}" viewBox="0 0 600 320"><text>${code.split('\n')[0]}</text></svg>` };
+        return {
+          svg: `<svg id="${id}" width="100%" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 320">`
+            + `<style>#${id} &gt; g { fill: #eaf1e9; }</style>`
+            + `<g class="edgePaths"><path d="M10,10 L100,100" /></g>`
+            + `<g class="edgeLabels"><g class="edgeLabel"><foreignObject width="60" height="24"><div xmlns="http://www.w3.org/1999/xhtml"><span class="edgeLabel"><p>通过<br>复核&nbsp;OK</p></span></div></foreignObject></g></g>`
+            + `<g class="nodes"><g class="node"><rect width="120" height="48"></rect><foreignObject width="110" height="40"><div xmlns="http://www.w3.org/1999/xhtml"><span class="nodeLabel"><p>${code.split('\n')[0]}<br>节点说明</p></span></div></foreignObject></g></g>`
+            + `</svg>`,
+        };
       },
     };
     let copiedText = null;
@@ -1024,6 +1031,36 @@ test('Mermaid 围栏流式防闪烁、严格安全渲染、缓存复用与源码
     x.w.Blob = class { constructor(parts) { downloadedBlobParts = parts; } };
     x.w.URL.createObjectURL = () => 'blob:mermaid-svg';
     x.w.URL.revokeObjectURL = () => {};
+
+    let fullscreenElement = null;
+    let requestFullscreenCalls = 0;
+    let exitFullscreenCalls = 0;
+    Object.defineProperty(x.w.document, 'fullscreenEnabled', { configurable: true, get: () => true });
+    Object.defineProperty(x.w.document, 'fullscreenElement', { configurable: true, get: () => fullscreenElement });
+    x.els['mermaid-preview-dialog'].requestFullscreen = async () => {
+      requestFullscreenCalls += 1;
+      fullscreenElement = x.els['mermaid-preview-dialog'];
+      x.w.document.dispatchEvent(new x.w.Event('fullscreenchange'));
+    };
+    x.w.document.exitFullscreen = async () => {
+      exitFullscreenCalls += 1;
+      fullscreenElement = null;
+      x.w.document.dispatchEvent(new x.w.Event('fullscreenchange'));
+    };
+
+    const assertValidDownloadedSvg = svgFile => {
+      assert.match(svgFile, /^<\?xml version="1\.0" encoding="UTF-8"\?>/);
+      assert.match(svgFile, /xmlns="http:\/\/www\.w3\.org\/2000\/svg"/);
+      assert.doesNotMatch(svgFile, /<br\s*>/i);
+      assert.doesNotMatch(svgFile, /&nbsp;/);
+      assert.match(svgFile, /foreignObject p \{ margin: 0; line-height: 1\.45; \}/);
+      const xmlDoc = new x.w.DOMParser().parseFromString(svgFile, 'image/svg+xml');
+      assert.equal(xmlDoc.querySelector('parsererror'), null);
+      assert.equal(xmlDoc.querySelectorAll('.node').length, 1);
+      assert.equal(xmlDoc.querySelectorAll('foreignObject').length, 2);
+      assert.equal(xmlDoc.documentElement.getAttribute('width'), '600');
+      assert.equal(xmlDoc.documentElement.getAttribute('height'), '320');
+    };
 
     const streamStarted = deferred();
     let streamController;
@@ -1089,23 +1126,75 @@ test('Mermaid 围栏流式防闪烁、严格安全渲染、缓存复用与源码
     assert.equal(copiedText, 'flowchart TD\nA["提交"] --> B["审批"]');
     assert.equal(copyBtn.dataset.copied, 'true');
 
-    // 6. 点击放大预览与缩放控制
+    // 6. 点击放大预览、缩放控制、全屏切换与从预览弹窗下载 SVG
     block.querySelector('[data-mermaid-action="zoom"]').click();
-    assert.equal(x.els['mermaid-preview-dialog'].open, true);
+    const previewDialog = x.els['mermaid-preview-dialog'];
+    const fullscreenBtn = x.els['mermaid-preview-fullscreen'];
+    assert.equal(previewDialog.open, true);
+    assert.equal(fullscreenBtn.getAttribute('aria-pressed'), 'false');
+    assert.equal(previewDialog.classList.contains('is-fullscreen'), false);
     assert.equal(x.els['mermaid-zoom-reset'].textContent, '100%');
     x.els['mermaid-zoom-in'].click();
     assert.equal(x.els['mermaid-zoom-reset'].textContent, '125%');
     assert.equal(x.els['mermaid-preview-canvas'].querySelector('svg').style.width, '750px');
+
+    // 从缩放后的预览弹窗下载，仍应输出合法 XML 且按 viewBox 重置导出尺寸
+    downloadedBlobParts = null;
+    x.els['mermaid-preview-download'].click();
+    assert.ok(downloadedBlobParts);
+    assertValidDownloadedSvg(downloadedBlobParts.join(''));
+
+    // 进入全屏并验证原生 fullscreenchange 同步
+    fullscreenBtn.click();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(requestFullscreenCalls, 1);
+    assert.equal(previewDialog.classList.contains('is-fullscreen'), true);
+    assert.equal(previewDialog.dataset.fullscreen, 'true');
+    assert.equal(fullscreenBtn.getAttribute('aria-pressed'), 'true');
+    assert.match(fullscreenBtn.textContent, /退出全屏/);
+
+    // 模拟浏览器按 Esc 退出原生全屏时同步按钮状态
+    fullscreenElement = null;
+    x.w.document.dispatchEvent(new x.w.Event('fullscreenchange'));
+    assert.equal(previewDialog.classList.contains('is-fullscreen'), false);
+    assert.equal(fullscreenBtn.getAttribute('aria-pressed'), 'false');
+    assert.match(fullscreenBtn.textContent, /全屏/);
+
+    // CSS 降级全屏模式下触发 cancel 事件时优先退出全屏且保持弹窗打开
+    x.els['mermaid-preview-dialog'].requestFullscreen = async () => { throw new Error('fullscreen blocked'); };
+    fullscreenBtn.click();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(previewDialog.classList.contains('is-fullscreen'), true);
+    previewDialog.dispatchEvent(new x.w.Event('cancel', { cancelable: true }));
+    assert.equal(previewDialog.open, true);
+    assert.equal(previewDialog.classList.contains('is-fullscreen'), false);
+    assert.equal(fullscreenBtn.getAttribute('aria-pressed'), 'false');
+
+    // 重新全屏后直接关闭弹窗，再次打开应重置为非全屏
+    x.els['mermaid-preview-dialog'].requestFullscreen = async () => {
+      fullscreenElement = previewDialog;
+      x.w.document.dispatchEvent(new x.w.Event('fullscreenchange'));
+    };
+    fullscreenBtn.click();
+    await new Promise(resolve => setImmediate(resolve));
     x.els['mermaid-zoom-out'].click();
     assert.equal(x.els['mermaid-zoom-reset'].textContent, '100%');
     x.els['close-mermaid-preview'].click();
+    await new Promise(resolve => setTimeout(resolve, 220));
+    assert.equal(previewDialog.open, false);
+    assert.ok(exitFullscreenCalls >= 1);
 
-    // 7. 下载 SVG
+    block.querySelector('[data-mermaid-action="zoom"]').click();
+    assert.equal(previewDialog.open, true);
+    assert.equal(previewDialog.classList.contains('is-fullscreen'), false);
+    assert.equal(fullscreenBtn.getAttribute('aria-pressed'), 'false');
+    x.els['close-mermaid-preview'].click();
+
+    // 7. 从卡片按钮下载 SVG 并校验证书级 XML 合法性
+    downloadedBlobParts = null;
     block.querySelector('[data-mermaid-action="download"]').click();
     assert.ok(downloadedBlobParts);
-    const svgFile = downloadedBlobParts.join('');
-    assert.match(svgFile, /^<\?xml version="1\.0" encoding="UTF-8"\?>/);
-    assert.match(svgFile, /xmlns="http:\/\/www\.w3\.org\/2000\/svg"/);
+    assertValidDownloadedSvg(downloadedBlobParts.join(''));
     assert.equal(x.els.toast.textContent, 'SVG 图表已下载');
   } finally { x.dom.window.close(); }
 });
@@ -1134,10 +1223,11 @@ test('Mermaid 语法解析失败时优雅降级为源码展示并保留复制功
     assert.equal(block.querySelector('[data-mermaid-action="copy"]').disabled, false);
     assert.equal(block.querySelector('.mermaid-source pre code').textContent, 'invalid syntax --->');
 
-    // 确认样式表显式覆盖全局 svg 18px 尺寸并清除节点内 p 的外边距
+    // 确认样式表显式覆盖全局 svg 18px 尺寸、清除节点内 p 的外边距，并支持预览弹窗全屏样式
     const css = fs.readFileSync(path.join(__dirname, '../../ui/css/agent.css'), 'utf8');
     assert.match(css, /\.mermaid-stage\s*>\s*svg\s*\{[^}]*width:\s*100%/);
     assert.match(css, /\.mermaid-stage\s+svg\s+p[^{]*\{[^}]*margin:\s*0/);
+    assert.match(css, /\.mermaid-preview-dialog\.is-fullscreen[^{]*\{[^}]*width:\s*100vw[^}]*height:\s*100dvh/);
   } finally { x.dom.window.close(); }
 });
 
