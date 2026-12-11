@@ -76,7 +76,7 @@ from service.extraction_service import (
 from utils.config import get_config
 from utils.file_utils import generate_file_id
 from utils.milvus_client import get_milvus_client
-from utils.page_mapping import build_page_mapping
+from utils.page_mapping import build_page_mapping, lookup_section_page_range
 from utils.model_config import (
     MODEL_CONFIG_DESCRIPTION, parse_model_config, redact_model_config, validate_model_config,
 )
@@ -1211,10 +1211,30 @@ async def get_file_outline(file_id: str, db: AsyncSession = Depends(get_db)):
         return ResponseWrapper(data=[])
 
     content = file_content.file_content
+    page_mapping = getattr(file_content, "page_mapping", None) or []
     sections = parse_sections(content)
 
-    return ResponseWrapper(
-        data=[
+    items = []
+    for s in sections:
+        start_page, end_page = lookup_section_page_range(
+            content, page_mapping, s.start_pos, s.tree_end_pos
+        )
+        if s.end_pos == s.tree_end_pos:
+            content_start_page, content_end_page = start_page, end_page
+        else:
+            content_start_page, content_end_page = lookup_section_page_range(
+                content, page_mapping, s.start_pos, s.end_pos
+            )
+            if (
+                start_page is not None
+                and end_page is not None
+                and content_start_page is not None
+                and content_end_page is not None
+            ):
+                content_start_page = max(start_page, min(content_start_page, end_page))
+                content_end_page = max(content_start_page, min(content_end_page, end_page))
+
+        items.append(
             {
                 "index": s.index,
                 "number": s.number,
@@ -1226,10 +1246,14 @@ async def get_file_outline(file_id: str, db: AsyncSession = Depends(get_db)):
                 "start_pos": s.start_pos,
                 "end_pos": s.end_pos,
                 "tree_end_pos": s.tree_end_pos,
+                "start_page": start_page,
+                "end_page": end_page,
+                "content_start_page": content_start_page,
+                "content_end_page": content_end_page,
             }
-            for s in sections
-        ]
-    )
+        )
+
+    return ResponseWrapper(data=items)
 
 
 @router.get("/{file_id}/content", response_model=ResponseWrapper)

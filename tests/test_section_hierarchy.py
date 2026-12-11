@@ -176,3 +176,103 @@ async def test_outline_endpoint_and_search_share_subtree_boundaries():
     assert outline[1]["tree_end_pos"] == result["end_pos"] == outline[4]["start_pos"]
     assert "坐标" in outline[1]["tree_content"]
     assert "坐标" not in outline[1]["content"]
+    assert outline[1]["start_page"] is None
+    assert outline[1]["end_page"] is None
+    assert outline[1]["content_start_page"] is None
+    assert outline[1]["content_end_page"] is None
+
+
+def test_lookup_section_page_range_heading_prefix_and_boundaries():
+    """跳过行首 # 前缀且严格半开区间，不向前借上一页也不向后吞下一章。"""
+    from utils.page_mapping import lookup_section_page_range
+
+    ch1 = "# 第一章 项目总论与概述\n\n第一章正文结束内容。"
+    # 12->21 跨 9 页，填充真实文本长度以避免触发 split_span_by_pages 的假锚防御
+    ch2_filler = "本章节详细阐述工程总体设计方案与核心技术指标。" * 45
+    ch2 = f"\n\n# 第二章 工程总体设计方案\n\n{ch2_filler}\n\n第二章末页补充说明。"
+    ch3 = "\n\n# 第三章 投资估算与资金筹措\n\n第三章正文。"
+    content = ch1 + ch2 + ch3
+
+    ch2_text_pos = content.index("第二章 工程总体设计方案")
+    ch2_end_block_pos = content.index("第二章末页补充说明")
+    ch3_start_pos = content.index("# 第三章")
+    ch3_text_pos = content.index("第三章 投资估算与资金筹措")
+
+    mapping = [
+        {"start_pos": content.index("第一章 项目总论与概述"), "end_pos": 14, "page_num": 11},
+        {"start_pos": ch2_text_pos, "end_pos": ch2_text_pos + 12, "page_num": 12},
+        {"start_pos": ch2_end_block_pos, "end_pos": ch2_end_block_pos + 9, "page_num": 21},
+        {"start_pos": ch3_text_pos, "end_pos": ch3_text_pos + 13, "page_num": 22},
+    ]
+
+    assert lookup_section_page_range(content, mapping, 0, content.index("# 第二章")) == (11, 11)
+    assert lookup_section_page_range(content, mapping, content.index("# 第二章"), ch3_start_pos) == (12, 21)
+    assert lookup_section_page_range(content, mapping, ch3_start_pos, len(content)) == (22, 22)
+
+
+def test_lookup_section_page_range_short_unanchored_heading():
+    """短标题无自身锚点且紧接新页首块时对齐首块页码；若有自身正文则保留跨页。"""
+    from utils.page_mapping import lookup_section_page_range
+
+    # 场景 1：短标题紧接新页正文，无中间正文
+    content1 = "# 第一章 项目总论说明\n\n前页正文。\n\n# 四、结论\n\n本项目技术可行且经济合理，建议尽快实施。"
+    sec_start1 = content1.index("# 四、结论")
+    body_pos1 = content1.index("本项目技术可行")
+    mapping1 = [
+        {"start_pos": content1.index("第一章 项目总论说明"), "end_pos": 13, "page_num": 11},
+        {"start_pos": body_pos1, "end_pos": body_pos1 + 18, "page_num": 12},
+    ]
+    assert lookup_section_page_range(content1, mapping1, sec_start1, len(content1)) == (12, 12)
+
+    # 场景 2：短标题后有本页简短正文再翻页，应保留 (11, 12)
+    content2 = "# 第一章 项目总论说明\n\n前页正文。\n\n# 四、结论\n\n引言。\n\n本项目技术可行且经济合理，建议尽快实施。"
+    sec_start2 = content2.index("# 四、结论")
+    body_pos2 = content2.index("本项目技术可行")
+    mapping2 = [
+        {"start_pos": content2.index("第一章 项目总论说明"), "end_pos": 13, "page_num": 11},
+        {"start_pos": body_pos2, "end_pos": body_pos2 + 18, "page_num": 12},
+    ]
+    assert lookup_section_page_range(content2, mapping2, sec_start2, len(content2)) == (11, 12)
+
+
+async def test_outline_endpoint_returns_subtree_and_content_page_ranges():
+    """大纲接口应返回整章子树页码与自身正文页码，且父章短标题平铺页码不低于子树起始页。"""
+    from types import SimpleNamespace
+    from blue_print.file_router import get_file_outline
+
+    sec21_body = "总体方案正文内容详述。" * 90
+    content = (
+        "# 第一章 项目总论与概述\n\n第一章正文。\n\n"
+        "# 第二章 设计\n\n"
+        f"## 2.1 总体设计方案与原则\n\n{sec21_body}\n\n"
+        "## 2.2 详细施工组织设计\n\n施工组织末页正文。\n\n"
+        "# 第三章 投资估算与资金筹措\n\n预算正文。\n"
+    )
+    mapping = [
+        {"start_pos": content.index("第一章 项目总论与概述"), "end_pos": 14, "page_num": 11},
+        {"start_pos": content.index("2.1 总体设计方案与原则"), "end_pos": content.index("2.1 总体设计方案与原则") + 13, "page_num": 12},
+        {"start_pos": content.index("2.2 详细施工组织设计"), "end_pos": content.index("2.2 详细施工组织设计") + 12, "page_num": 21},
+        {"start_pos": content.index("第三章 投资估算与资金筹措"), "end_pos": content.index("第三章 投资估算与资金筹措") + 13, "page_num": 22},
+    ]
+
+    class ReadOnlySession:
+        async def execute(self, _statement):
+            return SimpleNamespace(
+                scalar_one_or_none=lambda: SimpleNamespace(
+                    file_content=content,
+                    page_mapping=mapping,
+                )
+            )
+
+    outline = (await get_file_outline("fixture-pages", ReadOnlySession())).data
+    # 第一章（单页叶子）
+    assert (outline[0]["start_page"], outline[0]["end_page"]) == (11, 11)
+    assert (outline[0]["content_start_page"], outline[0]["content_end_page"]) == (11, 11)
+    # 第二章（无锚点短父标题：整章 P12-P21，自身平铺页码对齐到 P12，不退回 P11）
+    assert (outline[1]["start_page"], outline[1]["end_page"]) == (12, 21)
+    assert (outline[1]["content_start_page"], outline[1]["content_end_page"]) == (12, 12)
+    # 2.1 / 2.2 子节
+    assert (outline[2]["start_page"], outline[2]["end_page"]) == (12, 12)
+    assert (outline[3]["start_page"], outline[3]["end_page"]) == (21, 21)
+    # 第三章
+    assert (outline[4]["start_page"], outline[4]["end_page"]) == (22, 22)

@@ -529,7 +529,11 @@ ENRICHMENTS: Dict[str, Dict[str, Dict[str, Any]]] = {
             "description": (
                 "正则解析 Markdown 章节标题（`parse_sections`），与 `extraction.search_type=section` 使用同一套"
                 "切片口径 —— 前端看到什么 = 抽取时能匹配到什么。\n\n"
-                "返回 `data=[{index, number, title, content, start_pos, end_pos}]`，`content` 是该章节切片正文。"
+                "返回 `data=[{index, number, title, level, numbered, content, tree_content, start_pos, end_pos, "
+                "tree_end_pos, start_page, end_page, content_start_page, content_end_page}]`，"
+                "`content` 是该章节平铺正文，`tree_content` 包含子章节；"
+                "`start_page`/`end_page` 为含子树的整章起止页码，`content_start_page`/`content_end_page` "
+                "为自身平铺正文起止页码（无 `page_mapping` 时为 `null`）。"
                 "文件不存在或内容为空返回 `[]`（不返回 404），与 `/tables`、`/chunks` 一致。"
             ),
         }

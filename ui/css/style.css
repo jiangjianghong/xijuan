@@ -4700,14 +4700,32 @@ input[type="checkbox"] {
     gap: 6px;
 }
 
-/* 大纲层级树：编号高亮 + 单行省略（缩进由内联 padding-left 按 level 控制） */
+/* 大纲层级树：编号高亮 + 左侧标题单行省略 + 右侧固定页码范围（缩进由内联 padding-left 按 level 控制） */
 .table-split-name.outline-item {
-    white-space: nowrap;
+    padding-right: 10px;
+    gap: 8px;
+}
+.table-split-name.outline-item .outline-title {
+    flex: 1;
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
+    white-space: nowrap;
 }
 .table-split-name.outline-item .outline-num {
     color: #2563eb;
+}
+.table-split-name.outline-item .outline-page {
+    margin-left: auto;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.01em;
+    color: var(--text-secondary);
+    transition: var(--transition);
+}
+.table-split-name.outline-item:hover .outline-page,
+.table-split-name.outline-item.active .outline-page {
+    background: rgba(255, 255, 255, 0.78);
+    color: var(--bio-med);
 }
 
 /* ── 进阶字段区：与普通字段卡片平级的独立卡片 ──

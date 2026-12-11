@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 
@@ -651,3 +651,58 @@ def split_span_by_pages(
 
     segments.append({"page_num": cur_page, "start_pos": seg_start, "end_pos": end_pos})
     return segments
+
+
+_HEADING_PREFIX_RE = re.compile(r"#{1,6}[ \t]+")
+
+
+def lookup_section_page_range(
+    content: str,
+    mapping: List[Dict[str, Any]],
+    start_pos: int,
+    end_pos: int,
+) -> Tuple[Optional[int], Optional[int]]:
+    """计算章节区间 [start_pos, end_pos) 对应的 PDF 起止页码 (start_page, end_page)。
+
+    相比直接对原始区间调用 lookup_page_num：
+    1. 跳过行首 Markdown 标题前缀（`# ` 等），避免标题块锚点位于前缀之后而误命中上一页；
+    2. 去掉末尾空白并复用 split_span_by_pages 的严格半开区间与假锚防御，避免把下一章首页吞进来；
+    3. 若短标题自身未产生锚点且标题行与紧随其后的首块之间无实质正文，起始页对齐至首块页码。
+
+    mapping 为空或区间无效时返回 (None, None)。
+    """
+    if not mapping or not content or end_pos <= start_pos:
+        return None, None
+
+    effective_start = start_pos
+    prefix_match = _HEADING_PREFIX_RE.match(content, start_pos, end_pos)
+    if prefix_match:
+        effective_start = prefix_match.end()
+
+    effective_end = end_pos
+    while effective_end > effective_start and content[effective_end - 1].isspace():
+        effective_end -= 1
+    if effective_end <= effective_start:
+        effective_start, effective_end = start_pos, end_pos
+
+    segments = split_span_by_pages(mapping, effective_start, effective_end)
+    if not segments:
+        return None, None
+
+    start_page = segments[0]["page_num"]
+    end_page = segments[-1]["page_num"]
+
+    if len(segments) >= 2:
+        nl = content.find("\n", effective_start, effective_end)
+        first_line_end = nl if nl >= 0 else effective_end
+        positions = [m["start_pos"] for m in mapping]
+        anchor_idx = bisect_left(positions, effective_start)
+        has_title_anchor = (
+            anchor_idx < len(positions) and positions[anchor_idx] < first_line_end
+        )
+        if not has_title_anchor and segments[0]["end_pos"] >= first_line_end:
+            between = content[first_line_end:segments[0]["end_pos"]]
+            if not between.strip(" \t\r\n#"):
+                start_page = segments[1]["page_num"]
+
+    return start_page, end_page

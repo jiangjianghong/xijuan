@@ -952,19 +952,19 @@ const App = {
                             const numHtml = item.number
                                 ? `<span class="outline-num">${this.escapeHtml(item.number)}</span> `
                                 : '';
-                            sidebar += `<div class="table-split-name outline-item${idx === 0 ? ' active' : ''}" data-oidx="${idx}" style="padding-left:${8 + depth * 16}px" title="${this.escapeHtml(label)}">${numHtml}${this.escapeHtml(item.title)}</div>`;
+                            const pageBadge = this.formatOutlinePageBadge(item.start_page, item.end_page);
+                            const pageHtml = pageBadge
+                                ? `<span class="table-split-page outline-page">${pageBadge}</span>`
+                                : '';
+                            const tooltip = pageBadge ? `${label} (${pageBadge})` : label;
+                            sidebar += `<div class="table-split-name outline-item${idx === 0 ? ' active' : ''}" data-oidx="${idx}" style="padding-left:${8 + depth * 16}px" title="${this.escapeHtml(tooltip)}"><span class="outline-title">${numHtml}${this.escapeHtml(item.title)}</span>${pageHtml}</div>`;
                         });
-                        const first = data[0];
-                        const firstLabel = first.number ? `${first.number} ${first.title}` : first.title;
                         html = `
                             <div class="table-split">
                                 <div class="table-split-sidebar">${sidebar}</div>
                                 <div class="split-resizer" title="拖动调整宽度"></div>
                                 <div class="table-split-content">
-                                    <div class="data-card">
-                                        <div class="data-card-title">${this.escapeHtml(firstLabel)}</div>
-                                        <div class="data-card-content">${this.escapeHtml(first.content)}</div>
-                                    </div>
+                                    ${this.renderOutlineCard(data[0])}
                                 </div>
                             </div>
                         `;
@@ -1131,13 +1131,7 @@ const App = {
                         this.els.tabContent.querySelectorAll('.table-split-name').forEach(n => n.classList.remove('active'));
                         el.classList.add('active');
                         const contentArea = this.els.tabContent.querySelector('.table-split-content');
-                        const label = item.number ? `${item.number} ${item.title}` : item.title;
-                        contentArea.innerHTML = `
-                            <div class="data-card">
-                                <div class="data-card-title">${this.escapeHtml(label)}</div>
-                                <div class="data-card-content">${this.escapeHtml(item.content)}</div>
-                            </div>
-                        `;
+                        contentArea.innerHTML = this.renderOutlineCard(item);
                     });
                 });
             }
@@ -1148,6 +1142,43 @@ const App = {
 
     escapeHtml(text) {
         return Utils.escapeHtml(text);
+    },
+
+    formatOutlinePageBadge(startPage, endPage) {
+        const s = Number(startPage);
+        const e = Number(endPage);
+        if (!Number.isInteger(s) || s <= 0) return '';
+        if (!Number.isInteger(e) || e <= s) return `P${s}`;
+        return `P${s}-P${e}`;
+    },
+
+    formatOutlineCardPageTag(item) {
+        const treeBadge = this.formatOutlinePageBadge(item.start_page, item.end_page);
+        if (!treeBadge) return '';
+        const s = Number(item.start_page);
+        const e = Number(item.end_page);
+        const cs = Number(item.content_start_page);
+        const ce = Number(item.content_end_page);
+        const normEnd = (Number.isInteger(e) && e > s) ? e : s;
+        const hasOwn = Number.isInteger(cs) && cs > 0;
+        const ownEnd = (Number.isInteger(ce) && ce > cs) ? ce : cs;
+        if (!hasOwn || (cs === s && ownEnd === normEnd)) {
+            const label = normEnd > s ? `第 ${s}-${normEnd} 页` : `第 ${s} 页`;
+            return `<span class="data-card-page">${label}</span>`;
+        }
+        const ownLabel = ownEnd > cs ? `第 ${cs}-${ownEnd} 页` : `第 ${cs} 页`;
+        return `<span class="data-card-page" title="右侧展示当前章节自身正文，左侧大纲页码涵盖其全部子章节">本节 ${ownLabel} · 整章 ${treeBadge}</span>`;
+    },
+
+    renderOutlineCard(item) {
+        const label = item.number ? `${item.number} ${item.title}` : item.title;
+        const pageTag = this.formatOutlineCardPageTag(item);
+        return `
+            <div class="data-card">
+                <div class="data-card-title">${this.escapeHtml(label)}${pageTag}</div>
+                <div class="data-card-content">${this.escapeHtml(item.content)}</div>
+            </div>
+        `;
     },
 
     // 分栏左侧栏拖拽调宽：拖动 .split-resizer 改变其前一个兄弟（侧栏/左栏）的宽度
