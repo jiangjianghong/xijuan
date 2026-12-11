@@ -21,7 +21,13 @@ async def test_runtime_concurrency_snapshot_shape(client):
         "independent_analysis",
         "global_pipeline",
         "mineru_parse",
+        "pymupdf_parse",
     }
+
+    pymupdf_pool = next(pool for pool in data["pools"] if pool["id"] == "pymupdf_parse")
+    assert pymupdf_pool["group"] == "管线调度"
+    assert pymupdf_pool["constraints"] == ["global_pipeline"]
+    assert pymupdf_pool["limit"] >= 1
 
     global_llm = next(pool for pool in data["pools"] if pool["id"] == "global_llm")
     assert global_llm["scope"] == "global"

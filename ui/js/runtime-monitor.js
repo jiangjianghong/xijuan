@@ -23,12 +23,43 @@
         independent_analysis: { short: 'INDEPENDENT', note: '展示当前 worker 内所有独立分析请求共享的 item 并发。' },
         global_pipeline: { short: 'PIPELINE', note: '同时处理的文件数上限。上传与重试的六个入口全程持有令牌，超限文件落 queued 排队。' },
         mineru_parse: { short: 'MinerU', note: '由 mineru.queue_width 限制同时打向 MinerU 的解析请求，响应后释放令牌。' },
+        pymupdf_parse: { short: 'PyMuPDF', note: '由 mineru.pymupdf_queue_width 限制本机同时运行的快速解析并发，解析完成后释放令牌。' },
     };
     const POOL_ORDER = [
         'global_llm', 'global_embedding', 'global_vl', 'global_rerank',
         'global_table_validation', 'global_extraction', 'global_analysis',
-        'independent_analysis', 'mineru_parse', 'global_pipeline',
+        'independent_analysis', 'mineru_parse', 'pymupdf_parse', 'global_pipeline',
     ];
+    const GROUP_META = {
+        '模型通道': { label: '模型通道', code: 'MODEL', icon: 'cpu' },
+        '业务阶段': { label: '业务阶段', code: 'STAGE', icon: 'workflow' },
+        '独立接口': { label: '独立接口', code: 'API', icon: 'git-branch' },
+        '管线调度': { label: '管线', code: 'PIPE', icon: 'route' },
+    };
+
+    function computePoolGroups(pools) {
+        const groups = [];
+        pools.forEach((pool, idx) => {
+            const rawGroup = (pool && pool.group) || '其他';
+            const prev = groups[groups.length - 1];
+            if (prev && prev.group === rawGroup) {
+                prev.end = idx;
+                prev.count += 1;
+            } else {
+                const meta = GROUP_META[rawGroup] || { label: rawGroup, code: '', icon: 'layers' };
+                groups.push({
+                    group: rawGroup,
+                    label: meta.label,
+                    code: meta.code,
+                    icon: meta.icon,
+                    start: idx,
+                    end: idx,
+                    count: 1,
+                });
+            }
+        });
+        return groups;
+    }
     const reduceMotion = typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
     function asNumber(value, fallback = 0) {
@@ -304,15 +335,36 @@
             }
         },
 
+        renderMatrixHead(groups, gridLeft, gridRight) {
+            const head = document.getElementById('runtime-matrix-head');
+            if (!head || !groups.length) return;
+            head.style.gridTemplateColumns = groups.map(g => `${g.count}fr`).join(' ');
+            head.style.marginLeft = `${gridLeft}px`;
+            head.style.marginRight = `${gridRight}px`;
+            const sig = groups.map(g => `${g.group}:${g.count}`).join('|');
+            if (this.state.matrixHeadSignature !== sig) {
+                this.state.matrixHeadSignature = sig;
+                head.innerHTML = groups.map(g => {
+                    const icon = g.icon ? `<i data-lucide="${escapeHtml(g.icon)}"></i>` : '';
+                    const code = g.code ? `<em>${escapeHtml(g.code)}</em>` : '';
+                    return `<div data-group-count="${g.count}">${icon}<span>${escapeHtml(g.label)}</span>${code}</div>`;
+                }).join('');
+            }
+        },
+
         renderPoolChart(pools) {
             const chart = this.state.charts.pool;
             if (!chart) return;
             const compactLabels = typeof window !== 'undefined' && window.innerWidth <= 560;
+            const groups = computePoolGroups(pools);
+            const gridLeft = compactLabels ? 36 : 52;
+            const gridRight = compactLabels ? 18 : 34;
+            this.renderMatrixHead(groups, gridLeft, gridRight);
             const categories = pools.map(pool => {
                 const short = (POOL_META[pool.id] || {}).short || pool.id;
                 const compactShort = {
                     global_table_validation: 'TAB', global_extraction: 'EXT', global_analysis: 'ANA',
-                    independent_analysis: 'IND',
+                    independent_analysis: 'IND', pymupdf_parse: 'PYMU',
                 }[pool.id] || short;
                 return compactLabels ? compactShort : `${short}\n${pool.label || pool.id}`;
             });
@@ -322,12 +374,12 @@
             const maxAxis = Math.max(18, ...pools.map(pool => Math.max(pool.limit, pool.active + pool.queued) + 2));
             chart.setOption({
                 animation: !reduceMotion, animationDuration: 500, animationDurationUpdate: 600,
-                grid: { left: 42, right: 34, top: 14, bottom: 76, containLabel: true },
+                grid: { left: gridLeft, right: gridRight, top: 14, bottom: 76, containLabel: false },
                 tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' }, backgroundColor: 'rgba(44,76,59,.96)', borderWidth: 0, textStyle: { color: '#fff', fontFamily: 'Nunito, sans-serif', fontSize: 12 }, formatter: params => { const pool = pools[params[0] ? params[0].dataIndex : 0]; const state = stateFor(pool); return `<strong>${escapeHtml(pool.label)}</strong><br/>运行 ${pool.active} / ${pool.limit}<br/><span style="color:#cbd7d0">排队 ${pool.queued} · ${state.label}</span>`; } },
                 xAxis: { type: 'category', data: categories, triggerEvent: true, axisTick: { show: false }, axisLine: { lineStyle: { color: '#d6dfda' } }, axisLabel: { color: '#5c7065', fontFamily: 'Nunito, sans-serif', fontSize: compactLabels ? 9 : 10, lineHeight: 13, interval: 0, margin: compactLabels ? 10 : 15 } },
                 yAxis: { type: 'value', min: 0, max: maxAxis, interval: 4, axisLabel: { color: '#91a098', fontSize: 10 }, splitLine: { lineStyle: { color: '#edf1ef', type: 'dashed' } }, axisLine: { show: false }, axisTick: { show: false } },
                 series: [
-                    { name: '运行中', type: 'bar', stack: 'load', barWidth: '68%', barMaxWidth: 42, showBackground: true, backgroundStyle: { color: '#edf2ef' }, data: active, label: { show: true, position: 'top', distance: 7, fontSize: 10, fontWeight: 700, formatter: params => `${params.value}/${pools[params.dataIndex].limit}` }, markArea: { silent: true, itemStyle: { color: 'rgba(232,239,230,.24)' }, data: [[{ xAxis: 0 }, { xAxis: 2 }], [{ xAxis: 3 }, { xAxis: 5 }], [{ xAxis: 6 }, { xAxis: 8 }], [{ xAxis: 9 }, { xAxis: 9 }], [{ xAxis: 10 }, { xAxis: 10 }]] } },
+                    { name: '运行中', type: 'bar', stack: 'load', barWidth: '68%', barMaxWidth: 42, showBackground: true, backgroundStyle: { color: '#edf2ef' }, data: active, label: { show: true, position: 'top', distance: 7, fontSize: 10, fontWeight: 700, formatter: params => `${params.value}/${pools[params.dataIndex].limit}` }, markArea: { silent: true, itemStyle: { color: 'rgba(232,239,230,.24)' }, data: groups.map(g => [{ xAxis: g.start }, { xAxis: g.end }]) } },
                     { name: '排队中', type: 'bar', stack: 'load', barWidth: '68%', barMaxWidth: 42, data: queued, itemStyle: { borderRadius: [8, 8, 0, 0] }, label: { show: true, position: 'top', distance: 2, color: '#758078', fontSize: 9, fontWeight: 700, formatter: params => params.value ? `+${params.value} WAIT` : '' } },
                     { name: '容量上限', type: 'custom', silent: true, z: 10, renderItem: (params, api) => { const coord = api.coord([api.value(0), api.value(1)]); return { type: 'group', children: [{ type: 'line', shape: { x1: coord[0] - 25, y1: coord[1], x2: coord[0] + 25, y2: coord[1] }, style: { stroke: '#77877e', lineWidth: 1, lineDash: [3, 3] } }, { type: 'text', style: { x: coord[0] + 29, y: coord[1] + 3, text: `L${api.value(1)}`, fill: '#9aa69f', font: '10px Nunito' } }] }; }, data: limits },
                 ],
@@ -465,7 +517,13 @@
         },
 
         resizeCharts() {
-            if (this.state.charts.pool) this.state.charts.pool.resize();
+            if (this.state.charts.pool) {
+                this.state.charts.pool.resize();
+                if (this.state.last) {
+                    this.renderPoolChart(orderedPools(this.state.last));
+                    if (typeof lucide !== 'undefined') lucide.createIcons({ attrs: { 'stroke-width': 1.5 } });
+                }
+            }
             if (this.state.charts.pressure) this.state.charts.pressure.resize();
             this.state.charts.mini.forEach(chart => chart.resize());
         },
@@ -476,6 +534,7 @@
             this.state.charts.mini.forEach(chart => chart.dispose());
             this.state.charts = { pool: null, pressure: null, mini: new Map() };
             this.state.miniSignature = '';
+            this.state.matrixHeadSignature = '';
         },
     };
 

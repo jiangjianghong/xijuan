@@ -429,19 +429,20 @@ body.workbench {
     .workbench .list-actions { width: 100%; justify-content: space-between; }
     .workbench .file-table { min-width: 0; width: 100%; display: block; }
     .workbench .file-table :is(thead,tbody) { display: block; }
-    .workbench .file-table tr { display: grid; grid-template-columns: 24px minmax(0,1fr) auto 64px; column-gap: 9px; padding: 14px 0; border-bottom: 1px solid #e8eee4; align-items: center; }
+    .workbench .file-table tr { display: grid; grid-template-columns: 24px auto minmax(0,1fr) auto 64px; column-gap: 9px; padding: 14px 0; border-bottom: 1px solid #e8eee4; align-items: center; }
     .workbench .file-table :is(th,td) { width: auto; min-width: 0; padding: 0; border: 0; }
     .workbench .file-table th { text-align: left; }
     .workbench .file-table thead tr { padding: 10px 0; }
-    .workbench .file-table thead :is(.col-time,.col-size,.col-status) { display: none; }
+    .workbench .file-table thead :is(.col-time,.col-size,.col-parser,.col-status) { display: none; }
     .workbench .file-table .col-checkbox { grid-column: 1; grid-row: 1 / 4; position: static; background: transparent; }
-    .workbench .file-table .col-name { grid-column: 2 / 4; grid-row: 1; min-width: 0; padding: 0 0 7px; }
+    .workbench .file-table .col-name { grid-column: 2 / 5; grid-row: 1; min-width: 0; padding: 0 0 7px; }
     .workbench .file-name-cell { max-width: 100%; font-size: 13px; white-space: normal; overflow-wrap: anywhere; }
     .workbench .file-name-cell::before { display: none; }
-    .workbench .file-table .col-status { grid-column: 2; grid-row: 2; text-align: left; }
-    .workbench .file-table td.col-size { display: block; grid-column: 3; grid-row: 2; font-size: 11px; }
-    .workbench .file-table td.col-time { display: block; grid-column: 2 / 4; grid-row: 3; padding-top: 6px; text-align: left; font-size: 11px; }
-    .workbench .file-table .col-actions { grid-column: 4; grid-row: 1 / 4; }
+    .workbench .file-table .col-parser { grid-column: 2; grid-row: 2; text-align: left; }
+    .workbench .file-table .col-status { grid-column: 3; grid-row: 2; text-align: left; }
+    .workbench .file-table td.col-size { display: block; grid-column: 4; grid-row: 2; font-size: 11px; }
+    .workbench .file-table td.col-time { display: block; grid-column: 2 / 5; grid-row: 3; padding-top: 6px; text-align: left; font-size: 11px; }
+    .workbench .file-table .col-actions { grid-column: 5; grid-row: 1 / 4; }
     .workbench .file-table .action-btn { width: 30px; height: 38px; }
     .workbench .file-table td[colspan] { grid-column: 1 / -1; }
     .workbench .table-wrapper { overflow-x: auto; max-width: 100%; }
@@ -459,4 +460,278 @@ body.workbench {
 }
 @media (prefers-reduced-motion: reduce) {
     .workbench *, .workbench *::before, .workbench *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
+}
+
+/* ── 分屏拖拽上传区域（精准 MinerU / 快速 PyMuPDF） ── */
+.workbench .upload-area {
+    position: relative;
+    overflow: hidden;
+}
+
+.workbench .upload-area .upload-document,
+.workbench .upload-area .upload-copy {
+    transition: opacity 180ms ease, transform 200ms ease;
+}
+
+.workbench .upload-area.drag-split-active .upload-document,
+.workbench .upload-area.drag-split-active .upload-copy {
+    opacity: 0;
+    transform: scale(0.94);
+}
+
+.upload-split-overlay {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+    padding: 10px;
+    background: rgba(245, 248, 244, 0.97);
+    visibility: hidden;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 180ms ease, visibility 180ms ease;
+    z-index: 4;
+}
+
+.workbench .upload-area.drag-split-active {
+    border-style: solid;
+    border-color: transparent;
+    background: #f5f8f4;
+    box-shadow: inset 0 0 0 1px #d6e1d8;
+}
+
+.workbench .upload-area.drag-split-active .upload-split-overlay {
+    visibility: visible;
+    opacity: 1;
+    pointer-events: auto;
+}
+
+.upload-split-zone {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    padding: 16px 14px;
+    border-radius: 9px;
+    border: 1.5px dashed transparent;
+    text-align: center;
+    opacity: 0;
+    transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1), opacity 200ms ease, border-color 160ms ease, background-color 160ms ease, box-shadow 160ms ease;
+    cursor: copy;
+}
+
+.upload-split-zone.zone-precise {
+    transform: translateX(-18px) scale(0.95);
+    background: #edf5f1;
+    border-color: #93b3a8;
+    color: #243936;
+}
+
+.upload-split-zone.zone-fast {
+    transform: translateX(18px) scale(0.95);
+    background: #f9f4ea;
+    border-color: #cbb897;
+    color: #493b27;
+}
+
+.workbench .upload-area.drag-split-active .upload-split-zone {
+    transform: translateX(0) scale(1);
+    opacity: 1;
+}
+
+.workbench .upload-area.has-zone-hover .upload-split-zone:not(.zone-hover) {
+    opacity: 0.52;
+    transform: scale(0.975);
+}
+
+.upload-split-zone strong {
+    font-size: 16px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+}
+
+.upload-split-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: 5px;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+.upload-split-sub {
+    font-size: 12px;
+}
+
+.upload-split-zone.zone-precise .upload-split-sub {
+    color: #4f6960;
+}
+
+.upload-split-zone.zone-fast .upload-split-sub {
+    color: #78664e;
+}
+
+.upload-split-zone.zone-precise .upload-split-badge {
+    background: #287365;
+    color: #ffffff;
+}
+
+.workbench .upload-area.drag-split-active .upload-split-zone.zone-precise.zone-hover {
+    opacity: 1;
+    background: #e0eee7;
+    border-color: #287365;
+    border-style: solid;
+    transform: scale(1.02) translateY(-1px);
+    box-shadow: 0 8px 20px -12px rgba(40, 115, 101, 0.42);
+}
+
+.upload-split-zone.zone-fast .upload-split-badge {
+    background: #9c6f2d;
+    color: #ffffff;
+}
+
+.workbench .upload-area.drag-split-active .upload-split-zone.zone-fast.zone-hover {
+    opacity: 1;
+    background: #f3e8d4;
+    border-color: #9c6f2d;
+    border-style: solid;
+    transform: scale(1.02) translateY(-1px);
+    box-shadow: 0 8px 20px -12px rgba(156, 111, 45, 0.36);
+}
+
+/* ── 上传确认弹窗解析方式选择器 ── */
+.upload-files-summary {
+    margin-bottom: 14px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: #f5f8f4;
+    border: 1px solid #dbe6dd;
+    font-size: 13px;
+    color: var(--text-primary);
+    line-height: 1.5;
+}
+
+.upload-files-size {
+    color: var(--text-secondary);
+}
+
+.upload-parser-section {
+    margin-bottom: 14px;
+}
+
+.upload-parser-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 8px;
+}
+
+.upload-parser-label {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-primary);
+}
+
+.upload-parser-default-hint {
+    font-size: 12px;
+    color: var(--text-secondary);
+}
+
+.upload-parser-options {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+}
+
+.upload-parser-option {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+    padding: 11px 12px;
+    border-radius: 8px;
+    border: 1.5px solid #dce3dc;
+    background: #ffffff;
+    text-align: left;
+    cursor: pointer;
+    transition: border-color 0.14s ease, background-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.upload-parser-option:hover {
+    border-color: #9bb3a7;
+    background: #f7faf7;
+}
+
+.upload-parser-option-title {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+}
+
+.upload-parser-option-desc {
+    font-size: 12px;
+    color: var(--text-secondary);
+    line-height: 1.4;
+}
+
+.upload-parser-option.option-precise.is-selected {
+    border-color: #287365;
+    background: #edf5f1;
+    box-shadow: 0 0 0 2px rgba(40, 115, 101, 0.14);
+}
+
+.upload-parser-option.option-precise.is-selected .upload-parser-option-title {
+    color: #23594d;
+}
+
+.upload-parser-option.option-fast.is-selected {
+    border-color: #9c6f2d;
+    background: #f9f4ea;
+    box-shadow: 0 0 0 2px rgba(156, 111, 45, 0.14);
+}
+
+.upload-parser-option.option-fast.is-selected .upload-parser-option-title {
+    color: #73501d;
+}
+
+/* ── 文件列表与详情解析器徽标 ── */
+.workbench .col-parser {
+    white-space: nowrap;
+}
+
+.parser-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px 8px;
+    border-radius: 5px;
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 18px;
+    white-space: nowrap;
+}
+
+.parser-badge.parser-precise {
+    background: #e6f2ed;
+    color: #245b4e;
+    border: 1px solid #cfe2da;
+}
+
+.parser-badge.parser-fast {
+    background: #f5ede0;
+    color: #7a5724;
+    border: 1px solid #e6d7be;
+}
+
+.drawer-parser-badge {
+    margin-left: 8px;
+}
+
+@media (max-width: 640px) {
+    .upload-split-overlay,
+    .upload-parser-options {
+        grid-template-columns: 1fr;
+    }
 }

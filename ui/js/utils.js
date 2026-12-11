@@ -223,6 +223,17 @@ const Utils = {
             return this.escapeHtml(match);
         });
     },
+
+    /**
+     * 解析器显示标签与样式类
+     * 历史文件 parser=null 时归入「精准（MinerU）」
+     */
+    formatParserBadge(parser) {
+        if (parser === 'pymupdf') {
+            return { key: 'pymupdf', text: '快速', fullLabel: '快速解析（PyMuPDF）', className: 'parser-badge parser-fast' };
+        }
+        return { key: 'mineru', text: '精准', fullLabel: '精准解析（MinerU）', className: 'parser-badge parser-precise' };
+    },
 };
 
 /**

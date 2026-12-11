@@ -120,7 +120,19 @@
             <section class="upload-section glass-card">
                 <div id="upload-area" class="upload-area" role="button" tabindex="0" aria-label="选择或拖拽 PDF 文件上传，支持多选">
                     <div class="upload-document" aria-hidden="true"><div class="document-back"></div><div class="document-front"><svg viewBox="0 0 32 32" fill="none"><path d="M10 19v-8m0 0-3 3m3-3 3 3M7 23h18M19 12h6M19 16h6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg><span>PDF</span></div></div>
-                    <div class="upload-copy"><h2>从一份 PDF 开始</h2><p class="upload-text">拖拽文件至此，或<span class="upload-link">选择文件 <i data-lucide="arrow-up-right"></i></span></p><p class="upload-hint">支持批量上传 · 自动解析与提取</p></div>
+                    <div class="upload-copy"><h2>从一份 PDF 开始</h2><p class="upload-text">拖拽文件至页面任意处选择解析方式，或<span class="upload-link">选择文件 <i data-lucide="arrow-up-right"></i></span></p><p class="upload-hint">支持批量上传 · 左侧精准（MinerU）/ 右侧快速（PyMuPDF）</p></div>
+                    <div id="upload-split-overlay" class="upload-split-overlay" aria-hidden="true">
+                        <div class="upload-split-zone zone-precise" data-drop-parser="mineru">
+                            <span class="upload-split-badge">精准</span>
+                            <strong>精准解析</strong>
+                            <span class="upload-split-sub">MinerU · 复杂版面与扫描件</span>
+                        </div>
+                        <div class="upload-split-zone zone-fast" data-drop-parser="pymupdf">
+                            <span class="upload-split-badge">快速</span>
+                            <strong>快速解析</strong>
+                            <span class="upload-split-sub">PyMuPDF · 常规电子版秒级解析</span>
+                        </div>
+                    </div>
                     <input type="file" id="file-input" accept=".pdf" multiple hidden>
                 </div>
             </section>
@@ -166,6 +178,7 @@
                             <th class="col-name">文件名</th>
                             <th class="col-size">大小</th>
                             <th class="col-time">创建时间</th>
+                            <th class="col-parser">解析方式</th>
                             <th class="col-status">状态</th>
                             <th class="col-actions">操作</th>
                         </tr>
@@ -652,8 +665,8 @@
                         <div class="runtime-design-legend" aria-label="图例"><span><i class="legend-running"></i>运行中</span><span><i class="legend-pressure"></i>高负载</span><span><i class="legend-saturated"></i>已饱和</span><span><i class="legend-queued"></i>排队中</span></div>
                     </div>
                     <div class="runtime-design-matrix-shell" tabindex="0" aria-label="并发池容量图">
-                        <div class="runtime-design-matrix-head">
-                            <div><i data-lucide="cpu"></i><span>模型通道</span><em>MODEL</em></div><div><i data-lucide="workflow"></i><span>业务阶段</span><em>STAGE</em></div><div><i data-lucide="scan-line"></i><span>文件内任务</span><em>TASK</em></div><div><i data-lucide="git-branch"></i><span>独立接口</span><em>API</em></div><div><i data-lucide="route"></i><span>管线</span><em>PIPE</em></div>
+                        <div id="runtime-matrix-head" class="runtime-design-matrix-head">
+                            <div><i data-lucide="cpu"></i><span>模型通道</span><em>MODEL</em></div><div><i data-lucide="workflow"></i><span>业务阶段</span><em>STAGE</em></div><div><i data-lucide="git-branch"></i><span>独立接口</span><em>API</em></div><div><i data-lucide="route"></i><span>管线</span><em>PIPE</em></div>
                         </div>
                         <div id="runtime-pool-chart" class="runtime-design-pool-chart" role="img" aria-label="并发池容量矩阵"></div>
                         <div id="runtime-pool-accessibility" class="runtime-pool-accessibility" aria-label="并发池详情入口"></div>
@@ -709,6 +722,7 @@
                     <h3>管线</h3>
                     <article class="runtime-help-item"><h4>文件管线</h4><code>concurrency.global_pipeline</code><p>统计完整文件管线任务。默认上限 4，上传与重试从开始到完成持续持有令牌，超限文件排队等待。</p></article>
                     <article class="runtime-help-item"><h4>MinerU 解析</h4><code>mineru.queue_width</code><p>限制当前 worker 同时请求 MinerU 的解析文件数，默认上限 1。管线宽度为 10、队列宽度为 2 时，最多 2 个文件同时请求 MinerU；响应后释放解析令牌，下游阶段继续推进。设置页保存后即时调整，缩容不会中断在途请求。</p></article>
+                    <article class="runtime-help-item"><h4>PyMuPDF 解析</h4><code>mineru.pymupdf_queue_width</code><p>限制当前 worker 本机同时执行的 PyMuPDF 快速解析文件数，默认上限 4。与 MinerU 队列宽度相互独立，避免慢速 GPU 解析阻塞轻量电子版 PDF；解析完成后立即释放令牌，支持设置页热更新。</p></article>
                 </section>
             </div>
         </section>
@@ -880,6 +894,7 @@
                 <div class="drawer-title">
                     <h3 id="drawer-filename">文件详情</h3>
                     <span id="drawer-filesize" class="drawer-filesize"></span>
+                    <span id="drawer-parser-badge"></span>
                 </div>
                 <button id="drawer-close" class="drawer-close">&times;</button>
             </div>
@@ -955,6 +970,7 @@
                             <th style="width:120px;">项目</th>
                             <th style="width:92px;">解析页数</th>
                             <th style="width:82px;">向量化</th>
+                            <th style="width:118px;">默认解析器</th>
                             <th style="width:56px;">文件</th>
                             <th style="width:56px;">字段</th>
                             <th style="width:56px;">规则</th>
@@ -1098,10 +1114,27 @@
     <div id="upload-params-modal-overlay" class="rule-modal-overlay">
         <div class="rule-modal" style="max-width:560px;">
             <div class="rule-modal-header">
-                <h3 id="upload-params-title">填写入参</h3>
+                <h3 id="upload-params-title">确认上传</h3>
                 <button class="rule-modal-close" onclick="TypeParams.cancelUploadDialog()">&times;</button>
             </div>
             <div class="rule-modal-body">
+                <div id="upload-files-summary" class="upload-files-summary"></div>
+                <div id="upload-parser-section" class="upload-parser-section">
+                    <div class="upload-parser-header">
+                        <span class="upload-parser-label">选择解析方式</span>
+                        <span id="upload-parser-default-hint" class="upload-parser-default-hint"></span>
+                    </div>
+                    <div class="upload-parser-options" role="radiogroup" aria-label="解析方式">
+                        <button type="button" class="upload-parser-option option-precise" data-parser-choice="mineru" onclick="TypeParams.selectUploadParser('mineru')">
+                            <span class="upload-parser-option-title">精准解析（MinerU）</span>
+                            <span class="upload-parser-option-desc">完整版面还原与复杂表格识别</span>
+                        </button>
+                        <button type="button" class="upload-parser-option option-fast" data-parser-choice="pymupdf" onclick="TypeParams.selectUploadParser('pymupdf')">
+                            <span class="upload-parser-option-title">快速解析（PyMuPDF）</span>
+                            <span class="upload-parser-option-desc">纯电子版 PDF 秒级轻量解析</span>
+                        </button>
+                    </div>
+                </div>
                 <div id="upload-params-hint" class="form-hint" style="margin-bottom:12px;"></div>
                 <div id="upload-params-fields"></div>
                 <div id="upload-params-error" class="form-hint" style="color:#c0392b; margin-top:8px;"></div>
@@ -1134,10 +1167,18 @@
                     <label class="dt-form-label">所属项目</label>
                     <select id="typeform-project" class="form-select" style="width:100%;"></select>
                 </div>
-                <div style="display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:12px; margin-bottom:12px;">
+                <div style="display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:12px; margin-bottom:12px;">
                     <div>
                         <label class="dt-form-label">最大解析页数</label>
                         <input id="typeform-max-parse-pages" type="number" min="1" placeholder="留空=全部" class="form-input" style="width:100%;">
+                    </div>
+                    <div>
+                        <label class="dt-form-label">默认解析器</label>
+                        <select id="typeform-default-parser" class="form-select" style="width:100%;">
+                            <option value="">跟随系统默认</option>
+                            <option value="mineru">精准解析（MinerU）</option>
+                            <option value="pymupdf">快速解析（PyMuPDF）</option>
+                        </select>
                     </div>
                     <div>
                         <label class="dt-form-label">是否执行向量化</label>

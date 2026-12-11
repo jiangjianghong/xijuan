@@ -40,7 +40,7 @@ const SettingsManager = {
         { id: 'callback', label: '异步回调', icon: 'webhook', description: '管线阶段通知 POST 的请求超时' },
         { id: 'storage', label: 'PDF 存储', icon: 'hard-drive', description: '原始 PDF 容量和保留时间' },
         { id: 'concurrency', label: '模型并发', icon: 'gauge', description: '模型通道、业务阶段与单任务并发上限' },
-        { id: 'mineru', label: 'MinerU', icon: 'file-scan', description: 'PDF 解析服务与上传限制' },
+        { id: 'mineru', label: '文档解析', icon: 'file-scan', description: '默认解析器、MinerU 服务与上传限制' },
         { id: 'chunking', label: '文本分块', icon: 'split', description: '文本切分长度、重叠与分隔符' },
         { id: 'tokenizer', label: 'Token 计算', icon: 'hash', description: '本地 tiktoken 编码标准，供上下文预算和 Token 分块使用' },
         { id: 'table_name_validation', label: '表格名校验', icon: 'table-properties', description: '独立的表格名称识别模型配置，留空项继承字段提取' },
@@ -56,8 +56,16 @@ const SettingsManager = {
 
     FIELDS: {
         mineru: [
-            ['base_url', '服务地址', 'url'], ['backend', '解析后端', 'text'],
-            ['queue_width', '队列宽度', 'number', { min: 1 }],
+            ['default_parser', '默认解析器', 'select', {
+                options: [
+                    { value: 'mineru', label: '精准解析（MinerU）' },
+                    { value: 'pymupdf', label: '快速解析（PyMuPDF）' },
+                ],
+                unit: '新建文件类型或上传未指定解析器时的系统默认方案',
+            }],
+            ['base_url', '服务地址', 'url'], ['backend', 'MinerU 解析 backend', 'text'],
+            ['queue_width', 'MinerU 队列宽度', 'number', { min: 1, unit: '精准解析并发上限' }],
+            ['pymupdf_queue_width', 'PyMuPDF 快速解析并发上限', 'number', { min: 1, unit: '本机快速解析并发，受全局文件管线并发约束' }],
             ['parse_timeout', '解析超时', 'number', { min: 1, unit: '秒' }],
             ['max_file_size', '单文件上限', 'number', { min: 1, unit: '字节' }],
         ],
@@ -1060,6 +1068,9 @@ const SettingsManager = {
             this.render();
             this.setDirty(false);
             lucide.createIcons();
+            if (window.DocTypeManager && typeof DocTypeManager.refresh === 'function') {
+                DocTypeManager.refresh();
+            }
             Toast.success('配置已保存并即时生效');
         } catch (error) {
             if (error.status === 401) {

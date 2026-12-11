@@ -133,7 +133,7 @@ const API = {
     /**
      * 上传文件 (流式)
      */
-    uploadFileStream(file, onEvent, typeId, params) {
+    uploadFileStream(file, onEvent, typeId, params, parser) {
         return new Promise((resolve, reject) => {
             const formData = new FormData();
             formData.append('file', file);
@@ -143,7 +143,8 @@ const API = {
             }
 
             const tid = encodeURIComponent(typeId || this.getCurrentTypeId());
-            fetch(`${this.baseUrl}/file/parse?mode=stream&type_id=${tid}`, {
+            const parserQuery = parser ? `&parser=${encodeURIComponent(parser)}` : '';
+            fetch(`${this.baseUrl}/file/parse?mode=stream&type_id=${tid}${parserQuery}`, {
                 method: 'POST',
                 body: formData,
             }).then(response => {
@@ -194,7 +195,7 @@ const API = {
     /**
      * 上传文件 (异步)
      */
-    uploadFileAsync(file, typeId, onProgress, params) {
+    uploadFileAsync(file, typeId, onProgress, params, parser) {
         return new Promise((resolve, reject) => {
             const formData = new FormData();
             formData.append('file', file);
@@ -203,8 +204,9 @@ const API = {
                 formData.append('params', JSON.stringify(params));
             }
             const tid = encodeURIComponent(typeId || this.getCurrentTypeId());
+            const parserQuery = parser ? `&parser=${encodeURIComponent(parser)}` : '';
             const xhr = new XMLHttpRequest();
-            xhr.open('POST', `${this.baseUrl}/file/parse?mode=async&type_id=${tid}`);
+            xhr.open('POST', `${this.baseUrl}/file/parse?mode=async&type_id=${tid}${parserQuery}`);
             xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
 
             xhr.upload.onprogress = event => {
@@ -341,9 +343,10 @@ const API = {
     /**
      * 重试处理 (流式)
      */
-    retryFileStream(fileId, stage, onEvent) {
+    retryFileStream(fileId, stage, onEvent, parser) {
         return new Promise((resolve, reject) => {
-            fetch(`${this.baseUrl}/file/${fileId}/retry/${stage}?mode=stream`, {
+            const parserQuery = parser ? `&parser=${encodeURIComponent(parser)}` : '';
+            fetch(`${this.baseUrl}/file/${fileId}/retry/${stage}?mode=stream${parserQuery}`, {
                 method: 'POST',
             }).then(response => {
                 if (!response.ok) {
@@ -393,8 +396,9 @@ const API = {
     /**
      * 重试处理 (异步)
      */
-    async retryFileAsync(fileId, stage) {
-        return this.request(`/file/${fileId}/retry/${stage}?mode=async`, {
+    async retryFileAsync(fileId, stage, parser) {
+        const parserQuery = parser ? `&parser=${encodeURIComponent(parser)}` : '';
+        return this.request(`/file/${fileId}/retry/${stage}?mode=async${parserQuery}`, {
             method: 'POST',
         });
     },

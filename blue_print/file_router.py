@@ -7,7 +7,7 @@ import re
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, BackgroundTasks, Body, Depends, Form, HTTPException, Request, UploadFile, File
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, Form, HTTPException, Query, Request, UploadFile, File
 from fastapi.responses import FileResponse, StreamingResponse
 from loguru import logger
 from sqlalchemy import case, delete, func, select, text
@@ -66,6 +66,7 @@ from service.config_version_service import (
 )
 from service.pipeline_gate import pipeline_slot
 from service.stage_status import mark_file_failed_with_retry
+from service.type_config_service import normalize_parser, resolve_effective_parser
 from service.extraction_service import (
     derive_source_pages,
     parse_sections,
@@ -132,6 +133,7 @@ async def list_files(
                     file_size=f.file_size,
                     progress=f.progress,
                     type_id=f.type_id or "default",
+                    parser=getattr(f, "parser", None),
                     error=f.error,
                     create_time=f.create_time,
                 )
@@ -177,6 +179,7 @@ async def list_processing(
             FileModel.file_name,
             FileModel.progress,
             FileModel.type_id,
+            FileModel.parser,
             FileModel.create_time,
             DocType.type_name,
             DocType.project_id,
@@ -196,6 +199,7 @@ async def list_processing(
             file_name=r.file_name,
             progress=r.progress,
             type_id=r.type_id or "default",
+            parser=getattr(r, "parser", None),
             type_name=r.type_name,
             project_id=r.project_id,
             create_time=r.create_time,
@@ -555,6 +559,7 @@ async def _run_pipeline_background(
     callback_mode: str | None = None,
     log_id: str | None = None,
     model_config: dict | None = None,
+    parser: str | None = None,
 ):
     """后台运行 pipeline。"""
     from model.database import get_session_factory
@@ -570,6 +575,7 @@ async def _run_pipeline_background(
                         await run_pipeline(
                             file_id, file_name, file_content_bytes, session,
                             callback_url=callback_url, callback_mode=callback_mode,
+                            parser=parser,
                             **({"model_config": model_config} if model_config is not None else {}),
                         )
     except asyncio.CancelledError as e:
@@ -593,6 +599,7 @@ async def _stream_pipeline_generator(
     type_id: str = "default",
     log_id: str | None = None,
     model_config: dict | None = None,
+    parser: str | None = None,
 ):
     """流式 pipeline 生成器，内部管理数据库会话。"""
     from model.database import get_session_factory
@@ -605,7 +612,11 @@ async def _stream_pipeline_generator(
                 async with session_factory() as session:
                     async with track_file_call(log_id, file_id, session):
                         pipeline_started = True
-                        async for event in run_pipeline_stream(file_id, file_name, file_content_bytes, session, **({"model_config": model_config} if model_config is not None else {})):
+                        async for event in run_pipeline_stream(
+                            file_id, file_name, file_content_bytes, session,
+                            parser=parser,
+                            **({"model_config": model_config} if model_config is not None else {}),
+                        ):
                             yield event
     except asyncio.CancelledError as e:
         if not pipeline_started:
@@ -627,6 +638,10 @@ async def parse_file(
     file: UploadFile = File(...),
     mode: str = "async",
     type_id: str = "default",
+    parser: Optional[str] = Query(
+        None,
+        description="解析器：mineru（精准）或 pymupdf（快速）；不传按 文档类型默认 > 系统默认 > mineru 生效。",
+    ),
     callback_url: Optional[str] = None,
     callback_mode: CallbackModeEnum = CallbackModeEnum.full,
     model_config_json: Optional[str] = Form(
@@ -687,11 +702,17 @@ async def parse_file(
     # code 无人消费；stream 模式下更会被当成 SSE 流读进去然后静默 resolve。
     # 只校验存在性，不看 enabled：禁用类型的上传维持原行为。
     # 'default' 由 init_service 启动时 INSERT IGNORE 保证存在，无需特例放行。
-    type_exists = (
-        await db.execute(select(DocType.type_id).where(DocType.type_id == type_id))
-    ).scalar_one_or_none()
-    if not type_exists:
+    doc_type_row = (
+        await db.execute(
+            select(DocType.type_id, DocType.default_parser).where(DocType.type_id == type_id)
+        )
+    ).first()
+    if not doc_type_row:
         raise HTTPException(status_code=400, detail=f"文档类型不存在: {type_id}")
+    try:
+        effective_parser = resolve_effective_parser(parser, doc_type_row[1])
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # 入参校验必须早于建档：传参错误是调用方的 bug，放过去的代价是跑完 MinerU
     # 与几十次 LLM 调用之后，几个字段悄悄用空串抽出了错的结果。
@@ -735,6 +756,7 @@ async def parse_file(
         type_id=type_id,
         file_name=file_name,
         file_size=len(file_content_bytes),
+        parser=effective_parser,
         input_params=input_params,
         config_snapshot=config_snapshot,
         # 初始即排队态：拿到 global_pipeline 令牌后由 parse_service 改写为 parsing，
@@ -755,7 +777,7 @@ async def parse_file(
     await create_log(
         log_id=log_id, kind="file_parse", status="queued", file_id=file_id,
         file_name=file_name, file_size=len(file_content_bytes), type_id=type_id,
-        request_input=raw_input, parameters={"mode": mode, "type_id": type_id,
+        request_input=raw_input, parameters={"mode": mode, "type_id": type_id, "parser": effective_parser,
             "callback_url": callback_url, "callback_mode": callback_mode.value,
             "input_params": input_params,
             "config_versions": version_map_from_snapshot(config_snapshot),
@@ -775,14 +797,21 @@ async def parse_file(
             callback_mode.value,
             log_id,
             request_model_config,
+            effective_parser,
         )
         return ResponseWrapper(
             message="文件已提交处理（异步）",
-            data={"file_id": file_id, "config_versions": version_map_from_snapshot(config_snapshot)},
+            data={
+                "file_id": file_id,
+                "parser": effective_parser,
+                "config_versions": version_map_from_snapshot(config_snapshot),
+            },
         )
     elif mode == "stream":
         return StreamingResponse(
-            _stream_pipeline_generator(file_id, file_name, file_content_bytes, type_id, log_id, request_model_config),
+            _stream_pipeline_generator(
+                file_id, file_name, file_content_bytes, type_id, log_id, request_model_config, effective_parser
+            ),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -797,11 +826,16 @@ async def parse_file(
                     await run_pipeline(
                         file_id, file_name, file_content_bytes, db,
                         callback_url=callback_url, callback_mode=callback_mode.value,
+                        parser=effective_parser,
                         **({"model_config": request_model_config} if request_model_config is not None else {}),
                     )
         return ResponseWrapper(
             message="文件处理完成",
-            data={"file_id": file_id, "config_versions": version_map_from_snapshot(config_snapshot)},
+            data={
+                "file_id": file_id,
+                "parser": effective_parser,
+                "config_versions": version_map_from_snapshot(config_snapshot),
+            },
         )
 
 
@@ -922,6 +956,10 @@ async def retry_file(
     stage: str,
     background_tasks: BackgroundTasks,
     mode: str = "async",
+    parser: Optional[str] = Query(
+        None,
+        description="仅 stage=parsing 时有效：切换解析器（mineru / pymupdf）；不传沿用文件原解析器。",
+    ),
     callback_url: Optional[str] = None,
     callback_mode: CallbackModeEnum = CallbackModeEnum.full,
     model_config_body: Optional[Dict[str, Any]] = Body(
@@ -965,12 +1003,40 @@ async def retry_file(
     }
     stage = stage_aliases.get(stage, stage)
 
-    valid_stages = ("tableing", "chunking", "embedding", "extracting", "analyzing")
+    valid_stages = ("parsing", "tableing", "chunking", "embedding", "extracting", "analyzing")
     if stage not in valid_stages:
         raise HTTPException(
             status_code=400,
             detail=f"无效的阶段: {stage}，有效值: {valid_stages}",
         )
+
+    try:
+        requested_parser = normalize_parser(parser)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if stage != "parsing" and requested_parser is not None:
+        raise HTTPException(
+            status_code=400,
+            detail="仅重试 parsing 阶段时支持指定或切换 parser",
+        )
+
+    effective_parser = None
+    if stage == "parsing":
+        from utils import vl_client as _vl_client_for_retry
+        if not _vl_client_for_retry.pdf_path(file_id).exists():
+            raise HTTPException(
+                status_code=400,
+                detail="原始 PDF 文件不存在或已过期清理，无法重新解析，请重新上传",
+            )
+        type_default_parser = (
+            await db.execute(select(DocType.default_parser).where(DocType.type_id == type_id))
+        ).scalar_one_or_none()
+        effective_parser = resolve_effective_parser(
+            requested_parser or getattr(file_record, "parser", None),
+            type_default_parser,
+        )
+        file_record.parser = effective_parser
 
     try:
         if stage == "analyzing":
@@ -997,7 +1063,7 @@ async def retry_file(
         file_name=file_name, file_size=getattr(file_record, "file_size", 0), type_id=type_id,
         request_input={"path": {"file_id": file_id, "stage": stage},
             "query": list(request.query_params.multi_items()) if request else []},
-        parameters={"mode": mode, "type_id": type_id, "stage": stage,
+        parameters={"mode": mode, "type_id": type_id, "stage": stage, "parser": effective_parser,
             "callback_url": callback_url, "callback_mode": callback_mode.value,
             "input_params": getattr(file_record, "input_params", {}) or {},
             "config_versions": version_map_from_snapshot(config_snapshot),
@@ -1013,7 +1079,10 @@ async def retry_file(
                     session_factory = get_session_factory()
                     async with session_factory() as session:
                         async with track_file_call(log_id, file_id, session):
-                            async for event in run_from_stage_stream(file_id, stage, session, **({"model_config": request_model_config} if request_model_config is not None else {})):
+                            async for event in run_from_stage_stream(
+                                file_id, stage, session, parser=effective_parser,
+                                **({"model_config": request_model_config} if request_model_config is not None else {}),
+                            ):
                                 yield event
 
         return StreamingResponse(
@@ -1032,11 +1101,15 @@ async def retry_file(
                     await run_from_stage(
                         file_id, stage, db, callback_url=callback_url,
                         callback_mode=callback_mode.value,
+                        parser=effective_parser,
                         **({"model_config": request_model_config} if request_model_config is not None else {}),
                     )
+        retry_resp_data = {"config_versions": version_map_from_snapshot(config_snapshot)}
+        if effective_parser is not None:
+            retry_resp_data["parser"] = effective_parser
         return ResponseWrapper(
             message=f"已从 {stage} 阶段重试完成",
-            data={"config_versions": version_map_from_snapshot(config_snapshot)},
+            data=retry_resp_data,
         )
     else:
         # async 模式（默认）
@@ -1054,6 +1127,7 @@ async def retry_file(
                                 await run_from_stage(
                                     file_id, stage, session, callback_url=callback_url,
                                     callback_mode=callback_mode.value,
+                                    parser=effective_parser,
                                     **({"model_config": request_model_config} if request_model_config is not None else {}),
                                 )
             except asyncio.CancelledError as e:
@@ -1075,9 +1149,12 @@ async def retry_file(
                     )
 
         background_tasks.add_task(_run_from_stage_background)
+        retry_resp_data = {"config_versions": version_map_from_snapshot(config_snapshot)}
+        if effective_parser is not None:
+            retry_resp_data["parser"] = effective_parser
         return ResponseWrapper(
             message=f"已从 {stage} 阶段开始重试",
-            data={"config_versions": version_map_from_snapshot(config_snapshot)},
+            data=retry_resp_data,
         )
 
 
@@ -1098,7 +1175,7 @@ async def retry_extracting(
 ):
     """重试字段提取（支持 async/stream/sync）。"""
     return await retry_file(
-        file_id, "extracting", background_tasks, mode, callback_url, callback_mode,
+        file_id, "extracting", background_tasks, mode, None, callback_url, callback_mode,
         model_config_body, db, request, field_versions_body, rule_versions_body,
     )
 
@@ -1120,7 +1197,7 @@ async def retry_analyzing(
 ):
     """重试逻辑分析（支持 async/stream/sync）。"""
     return await retry_file(
-        file_id, "analyzing", background_tasks, mode, callback_url, callback_mode,
+        file_id, "analyzing", background_tasks, mode, None, callback_url, callback_mode,
         model_config_body, db, request, field_versions_body, rule_versions_body,
     )
 
@@ -1407,6 +1484,7 @@ async def get_file_detail(file_id: str, db: AsyncSession = Depends(get_db)):
             file_size=file_record.file_size,
             progress=file_record.progress,
             type_id=file_record.type_id or "default",
+            parser=getattr(file_record, "parser", None),
             input_params=file_record.input_params or None,
             config_versions=version_map_from_snapshot(file_record.config_snapshot),
             error=file_record.error,

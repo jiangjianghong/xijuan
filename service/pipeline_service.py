@@ -64,7 +64,7 @@ def _sse_event(event: str, data: Dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
-_RETRY_STAGES = ("tableing", "chunking", "embedding", "extracting", "analyzing")
+_RETRY_STAGES = ("parsing", "tableing", "chunking", "embedding", "extracting", "analyzing")
 
 
 def _stage_time_reset_values(stage: str) -> Dict[str, None]:
@@ -79,7 +79,11 @@ def _stage_time_reset_values(stage: str) -> Dict[str, None]:
 
 @with_model_config
 async def run_pipeline_stream(
-    file_id: str, file_path: str, file_content_bytes: bytes, session: AsyncSession
+    file_id: str,
+    file_path: str,
+    file_content_bytes: bytes,
+    session: AsyncSession,
+    parser: str | None = None,
 ) -> AsyncGenerator[str, None]:
     """流式文件处理管线，每个阶段完成后 yield SSE 事件。
 
@@ -112,14 +116,16 @@ async def run_pipeline_stream(
             "message": "开始 MinerU 解析",
         })
 
-        content, middle_json_str = await parse_file(file_path, file_content_bytes, file_id, session)
+        content, middle_json_str = await parse_file(
+            file_path, file_content_bytes, file_id, session, parser=parser
+        )
         page_mapping = _build_page_mapping_with_metrics(
             file_id, content, middle_json_str
         )
         yield _sse_event("parsing", {
             "file_id": file_id,
             "stage": "parsing",
-            "message": "MinerU 解析完成",
+            "message": "文档解析完成",
             "content_length": len(content),
         })
 
@@ -448,6 +454,7 @@ async def run_pipeline(
     session: AsyncSession,
     callback_url: str | None = None,
     callback_mode: str | None = None,
+    parser: str | None = None,
 ) -> None:
     """完整文件处理管线。
 
@@ -475,7 +482,9 @@ async def run_pipeline(
     try:
         # ── 阶段 1: 解析 ──────────────────────────────────────────
         await notify_callback(callback_url, file_id, "parsing")
-        content, middle_json_str = await parse_file(file_path, file_content_bytes, file_id, session)
+        content, middle_json_str = await parse_file(
+            file_path, file_content_bytes, file_id, session, parser=parser
+        )
         page_mapping = _build_page_mapping_with_metrics(
             file_id, content, middle_json_str
         )
@@ -685,14 +694,18 @@ async def run_pipeline(
 
 @with_model_config
 async def run_from_stage_stream(
-    file_id: str, stage: str, session: AsyncSession
+    file_id: str,
+    stage: str,
+    session: AsyncSession,
+    parser: str | None = None,
 ) -> AsyncGenerator[str, None]:
     """从指定阶段重新开始处理（流式版本）。
 
     Args:
         file_id: 文件 ID。
-        stage: 起始阶段 (tableing/chunking/embedding/extracting/analyzing)。
+        stage: 起始阶段 (parsing/tableing/chunking/embedding/extracting/analyzing)。
         session: 数据库会话。
+        parser: 仅 stage=parsing 时可选传入，用于切换解析器。
 
     Yields:
         SSE 事件字符串。
@@ -705,7 +718,7 @@ async def run_from_stage_stream(
     # 阶段顺序和名称映射
     stage_order = ["parsing", "tableing", "chunking", "embedding", "extracting", "analyzing"]
     stage_names = {
-        "parsing": "MinerU 解析",
+        "parsing": "文档解析",
         "tableing": "AI 校验表格名称",
         "chunking": "分块",
         "embedding": "向量化",
@@ -747,7 +760,19 @@ async def run_from_stage_stream(
         milvus_client.connect()
 
         # 根据阶段清理数据
-        if stage == "tableing":
+        if stage == "parsing":
+            await session.execute(delete(FileContent).where(FileContent.file_id == file_id))
+            await session.execute(delete(FileTable).where(FileTable.file_id == file_id))
+            await session.execute(delete(FileChunk).where(FileChunk.file_id == file_id))
+            await session.execute(delete(ExtractionResult).where(ExtractionResult.file_id == file_id))
+            await session.execute(delete(AnalysisResult).where(AnalysisResult.file_id == file_id))
+            try:
+                milvus_client.delete_by_file_id(file_id)
+            except Exception as e:
+                logger.warning("Milvus 删除失败: {}", e)
+            await session.commit()
+
+        elif stage == "tableing":
             await session.execute(delete(FileTable).where(FileTable.file_id == file_id))
             await session.execute(delete(FileChunk).where(FileChunk.file_id == file_id))
             await session.execute(delete(ExtractionResult).where(ExtractionResult.file_id == file_id))
@@ -787,7 +812,7 @@ async def run_from_stage_stream(
             await session.commit()
 
         else:
-            raise ValueError(f"无效的阶段: {stage}，流式重试不支持 parsing 阶段")
+            raise ValueError(f"无效的阶段: {stage}")
 
         # 时间戳同属下游数据：清空该阶段及之后所有阶段的起止时间，由重跑各阶段重新写入
         await session.execute(
@@ -820,6 +845,53 @@ async def run_from_stage_stream(
         ]
 
         current_stage = stage
+
+        # ── 阶段: 文档解析（支持重试切换解析器） ──────────────────
+        if current_stage == "parsing":
+            from utils import vl_client as _vl_client_for_retry
+
+            pdf_file = _vl_client_for_retry.pdf_path(file_id)
+            if not pdf_file.exists():
+                raise FileNotFoundError("原始 PDF 文件不存在或已被清理，请重新上传")
+            pdf_bytes = await asyncio.to_thread(pdf_file.read_bytes)
+            file_row = (await session.execute(select(File.file_name).where(File.file_id == file_id))).first()
+            orig_name = (file_row[0] if file_row else None) or f"{file_id}.pdf"
+
+            yield _sse_event("parsing_start", {
+                "file_id": file_id,
+                "stage": "parsing_start",
+                "message": "开始文档解析",
+            })
+
+            content, middle_json_str = await parse_file(
+                orig_name, pdf_bytes, file_id, session, parser=parser
+            )
+            page_mapping = _build_page_mapping_with_metrics(file_id, content, middle_json_str)
+            yield _sse_event("parsing", {
+                "file_id": file_id,
+                "stage": "parsing",
+                "message": "文档解析完成",
+                "content_length": len(content),
+            })
+
+            await save_file_content(
+                file_id, content, session, middle_json=middle_json_str, page_mapping=page_mapping
+            )
+            file_content = (
+                await session.execute(select(FileContent).where(FileContent.file_id == file_id))
+            ).scalar_one_or_none()
+            yield _sse_event("content_saved", {
+                "file_id": file_id,
+                "stage": "content_saved",
+                "message": "MD 内容已存储",
+            })
+            yield _sse_event("md_content", {
+                "file_id": file_id,
+                "stage": "md_content",
+                "message": "MD 文档内容",
+                "content": content,
+            })
+            current_stage = "tableing"
 
         # ── 阶段: AI 校验表格名称 ───────────────────────────────
         if current_stage == "tableing":
@@ -1154,6 +1226,7 @@ async def run_from_stage_stream(
 async def run_from_stage(
     file_id: str, stage: str, session: AsyncSession, callback_url: str | None = None,
     callback_mode: str | None = None,
+    parser: str | None = None,
 ) -> None:
     """从指定阶段重新开始处理。
 
@@ -1163,17 +1236,14 @@ async def run_from_stage(
         session: 数据库会话。
         callback_url: 可选回调地址，每个阶段完成后 POST 状态通知。
         callback_mode: 回调粒度。`simple` 时抽取/分析阶段不发 field_done / rule_done。
+        parser: 仅 stage=parsing 时可选传入，用于切换解析器。
     """
     logger.info("从 {} 阶段重新开始: {}", stage, file_id)
 
     if stage == "table_name_validating":
         stage = "tableing"
 
-    # parsing 阶段需要原始文件，无法在此重试
-    if stage == "parsing":
-        raise ValueError("parsing 阶段需要原始文件内容，请使用 /file/parse 重新提交文件")
-
-    if stage not in ("tableing", "chunking", "embedding", "extracting", "analyzing"):
+    if stage not in ("parsing", "tableing", "chunking", "embedding", "extracting", "analyzing"):
         raise ValueError(f"无效的阶段: {stage}")
 
     # 失败回调归因用的阶段跟踪,新增阶段时同步更新
@@ -1185,7 +1255,19 @@ async def run_from_stage(
         milvus_client.connect()
 
         # 根据阶段清理数据
-        if stage == "tableing":
+        if stage == "parsing":
+            await session.execute(delete(FileContent).where(FileContent.file_id == file_id))
+            await session.execute(delete(FileTable).where(FileTable.file_id == file_id))
+            await session.execute(delete(FileChunk).where(FileChunk.file_id == file_id))
+            await session.execute(delete(ExtractionResult).where(ExtractionResult.file_id == file_id))
+            await session.execute(delete(AnalysisResult).where(AnalysisResult.file_id == file_id))
+            try:
+                milvus_client.delete_by_file_id(file_id)
+            except Exception as e:
+                logger.warning("Milvus 删除失败: {}", e)
+            await session.commit()
+
+        elif stage == "tableing":
             # 清理表格及后续数据
             await session.execute(delete(FileTable).where(FileTable.file_id == file_id))
             await session.execute(delete(FileChunk).where(FileChunk.file_id == file_id))
@@ -1260,6 +1342,41 @@ async def run_from_stage(
         ]
 
         # 从指定阶段开始执行
+        if stage in ("parsing",):
+            current_stage = "parsing"
+            from utils import vl_client as _vl_client_for_retry
+
+            pdf_file = _vl_client_for_retry.pdf_path(file_id)
+            if not pdf_file.exists():
+                raise FileNotFoundError("原始 PDF 文件不存在或已被清理，请重新上传")
+            pdf_bytes = await asyncio.to_thread(pdf_file.read_bytes)
+            file_row = (await session.execute(select(File.file_name).where(File.file_id == file_id))).first()
+            orig_name = (file_row[0] if file_row else None) or f"{file_id}.pdf"
+
+            await notify_callback(callback_url, file_id, "parsing")
+            content, middle_json_str = await parse_file(
+                orig_name, pdf_bytes, file_id, session, parser=parser
+            )
+            page_mapping = _build_page_mapping_with_metrics(file_id, content, middle_json_str)
+            await save_file_content(
+                file_id, content, session, middle_json=middle_json_str, page_mapping=page_mapping
+            )
+            file_content = (
+                await session.execute(select(FileContent).where(FileContent.file_id == file_id))
+            ).scalar_one_or_none()
+            await notify_callback(
+                callback_url,
+                file_id,
+                "parsing",
+                event="stage_done",
+                data={
+                    "content": content,
+                    "middle_json": middle_json_str,
+                    "page_mapping": page_mapping,
+                },
+            )
+            stage = "tableing"
+
         if stage in ("tableing",):
             current_stage = "tableing"
             if not file_content:

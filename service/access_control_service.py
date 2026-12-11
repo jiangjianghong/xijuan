@@ -35,6 +35,7 @@ class AccessControlService(SettingsService):
         self._write_atomic(document)
         limits = validated.concurrency.model_dump(mode="python")
         limits["mineru_parse"] = validated.mineru.queue_width
+        limits["pymupdf_parse"] = validated.mineru.pymupdf_queue_width
         replace_limiters(limits)
         replace_config(validated)
 

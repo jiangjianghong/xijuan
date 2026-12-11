@@ -41,15 +41,33 @@ class ConfigVersionNameRequest(BaseModel):
 
 # ── 文档类型 ────────────────────────────────────────────────
 
+ParserLiteral = Literal["mineru", "pymupdf"]
+
+
+def _normalize_optional_parser(value: Any) -> Any:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        return cleaned or None
+    return value
+
+
 class DocTypeCreate(BaseModel):
     type_id: str = Field(..., pattern=r"^[a-zA-Z0-9_-]+$", max_length=64)
     type_name: str = Field(..., max_length=200)
     description: Optional[str] = None
     max_parse_pages: Optional[int] = Field(None, ge=1)
+    default_parser: Optional[ParserLiteral] = None
     enable_embedding: int = Field(1, ge=0, le=1)
     enabled: int = 1
     # 归属项目；仅新建（upsert 建档分支）生效，更新已存在类型时忽略。None = 未分组
     project_id: Optional[str] = None
+
+    @field_validator("default_parser", mode="before")
+    @classmethod
+    def _clean_default_parser(cls, value: Any) -> Any:
+        return _normalize_optional_parser(value)
 
 
 class DocTypeResponse(BaseModel):
@@ -57,6 +75,7 @@ class DocTypeResponse(BaseModel):
     type_name: str
     description: Optional[str] = None
     max_parse_pages: Optional[int] = None
+    default_parser: Optional[str] = None
     enable_embedding: int = 1
     is_default: int = 0
     enabled: int = 1
@@ -180,11 +199,17 @@ class ExportPayload(BaseModel):
     type_name: str
     description: Optional[str] = None
     max_parse_pages: Optional[int] = Field(None, ge=1)
+    default_parser: Optional[ParserLiteral] = None
     enable_embedding: int = Field(1, ge=0, le=1)
     version: int = 1
     params: List[TypeParamItem] = []
     fields: List[ExportFieldItem] = []
     rules: List[ExportRuleItem] = []
+
+    @field_validator("default_parser", mode="before")
+    @classmethod
+    def _clean_default_parser(cls, value: Any) -> Any:
+        return _normalize_optional_parser(value)
 
 
 class ImportConfigsRequest(BaseModel):
@@ -1062,6 +1087,7 @@ class FileListItem(BaseModel):
     file_size: int
     progress: str
     type_id: str = "default"
+    parser: Optional[str] = None
     error: Optional[str] = None
     create_time: Optional[datetime] = None
 
@@ -1080,6 +1106,7 @@ class ProcessingItem(BaseModel):
     file_name: str
     progress: str
     type_id: str = "default"
+    parser: Optional[str] = None
     type_name: Optional[str] = None
     project_id: Optional[str] = None
     create_time: Optional[datetime] = None
@@ -1091,6 +1118,7 @@ class FileDetailResponse(BaseModel):
     file_size: int
     progress: str
     type_id: str = "default"
+    parser: Optional[str] = None
     # 提交解析时传入的入参快照（默认值 ← 传入值合并后的完整结果）。
     # 老文件建档时没有这一列，为 None。
     input_params: Optional[Dict[str, str]] = None

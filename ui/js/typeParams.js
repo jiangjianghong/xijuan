@@ -299,57 +299,136 @@ const TypeParams = {
         return values;
     },
 
-    // ── 上传前的入参弹窗 ────────────────────────────────────
+    // ── 上传前的入参 & 解析器确认弹窗 ───────────────────────
 
     _uploadResolve: null,
+    _selectedUploadParser: 'mineru',
+    _includeParserInResult: false,
 
     /**
-     * 上传前收集入参。返回 Promise：
-     * - 该类型没定义入参 → 直接 resolve({})，**不弹窗**（不打扰无参数的类型）
-     * - 弹窗确认 → resolve({param_key: value})
-     * - 取消 → resolve(null)，调用方据此中止上传
-     *
-     * 必填项在这里先拦一道；后端 /file/parse 仍会校验（两道都留，前端拦是为了
-     * 不让用户白等一次上传，后端拦是因为 API 不止 UI 一个消费者）。
+     * 更新弹窗内的解析方式选中状态与提示文本。
      */
-    async promptForUpload(typeId) {
+    selectUploadParser(parser) {
+        const next = parser === 'pymupdf' ? 'pymupdf' : 'mineru';
+        this._selectedUploadParser = next;
+        document.querySelectorAll('#upload-parser-section [data-parser-choice]').forEach(btn => {
+            const active = btn.dataset.parserChoice === next;
+            btn.classList.toggle('is-selected', active);
+            if (typeof btn.setAttribute === 'function') {
+                btn.setAttribute('aria-checked', active ? 'true' : 'false');
+            }
+        });
+    },
+
+    /**
+     * 上传前收集解析器选择与文档类型入参。返回 Promise：
+     * - 弹窗确认 → resolve({ params: {param_key: value}, parser: 'mineru'|'pymupdf' })
+     * - 无入参且不需要弹窗选择解析器（例如通过左右分屏拖拽直接选定了方式）→ 直接 resolve
+     * - 取消 → resolve(null)，调用方据此中止上传
+     */
+    async promptForUpload(typeId, options = {}) {
         const tid = typeId !== undefined ? typeId : API.getCurrentTypeId();
+        const files = Array.isArray(options.files) ? options.files : [];
+        const requireParserChoice = !!options.requireParserChoice;
+        const typeDefaultParser = (typeof DocTypeManager !== 'undefined' && typeof DocTypeManager.getCurrentEffectiveParser === 'function')
+            ? DocTypeManager.getCurrentEffectiveParser()
+            : 'mineru';
+        const initialParser = (options.presetParser === 'pymupdf' || options.presetParser === 'mineru')
+            ? options.presetParser
+            : typeDefaultParser;
+
         await this.load(tid, { force: true });
         this.state.uploadParamDefs = this.state.params || [];
-        const emptySelection = { params: {} };
-        if (!this.state.uploadParamDefs.length) return emptySelection;
+        this._includeParserInResult = Boolean(
+            options && (
+                options.files !== undefined
+                || options.requireParserChoice !== undefined
+                || options.presetParser !== undefined
+            )
+        );
+        const buildSelection = (paramsObj) => (
+            this._includeParserInResult
+                ? { params: paramsObj, parser: initialParser }
+                : { params: paramsObj }
+        );
+        const hasParams = this.state.uploadParamDefs.length > 0;
+        if (!hasParams && !requireParserChoice) {
+            return buildSelection({});
+        }
 
         const overlay = document.getElementById('upload-params-modal-overlay');
-        if (!overlay) return emptySelection;
+        if (!overlay) return buildSelection({});
 
         const title = document.getElementById('upload-params-title');
-        if (title) title.textContent = '填写入参';
+        if (title) {
+            title.textContent = hasParams ? '确认上传并填写入参' : '选择解析方式';
+        }
         const submit = document.getElementById('upload-params-submit');
-        if (submit) submit.textContent = '开始上传';
+        if (submit) submit.textContent = files.length > 1 ? `开始上传 (${files.length} 份)` : '开始上传';
+
+        const summaryEl = document.getElementById('upload-files-summary');
+        if (summaryEl) {
+            if (files.length === 1) {
+                const sizeText = typeof Utils.formatFileSize === 'function'
+                    ? Utils.formatFileSize(files[0].size)
+                    : `${files[0].size || 0} B`;
+                summaryEl.innerHTML = `<strong>待上传文件：</strong><span>${Utils.escapeHtml(files[0].name)}</span> <span class="upload-files-size">(${sizeText})</span>`;
+                if (summaryEl.style) summaryEl.style.display = '';
+            } else if (files.length > 1) {
+                const previewNames = files.slice(0, 3).map(f => Utils.escapeHtml(f.name)).join('、');
+                const more = files.length > 3 ? ` 等 ${files.length} 个文件` : '';
+                summaryEl.innerHTML = `<strong>待上传文件：</strong><span>已选择 ${files.length} 个 PDF（${previewNames}${more}）</span>`;
+                if (summaryEl.style) summaryEl.style.display = '';
+            } else {
+                summaryEl.innerHTML = '';
+                if (summaryEl.style) summaryEl.style.display = 'none';
+            }
+        }
+
+        const defaultHintEl = document.getElementById('upload-parser-default-hint');
+        if (defaultHintEl) {
+            const defaultLabel = typeDefaultParser === 'pymupdf' ? '快速解析（PyMuPDF）' : '精准解析（MinerU）';
+            defaultHintEl.textContent = options.presetParser
+                ? `已按拖拽区域预设，当前类型默认：${defaultLabel}`
+                : `当前类型默认：${defaultLabel}`;
+        }
+        this.selectUploadParser(initialParser);
 
         const hint = document.getElementById('upload-params-hint');
         if (hint) {
-            hint.textContent = `文档类型「${tid}」定义了 ${this.state.uploadParamDefs.length} 个入参。入参会供抽取与分析的提示词引用。`;
+            if (hasParams) {
+                hint.textContent = `文档类型「${tid}」定义了 ${this.state.uploadParamDefs.length} 个入参。入参会供抽取与分析的提示词引用。`;
+                if (hint.style) hint.style.display = '';
+            } else {
+                hint.textContent = '';
+                if (hint.style) hint.style.display = 'none';
+            }
         }
         const err = document.getElementById('upload-params-error');
         if (err) err.textContent = '';
 
         const wrap = document.getElementById('upload-params-fields');
         if (wrap) {
-            wrap.innerHTML = this.state.uploadParamDefs.map(p => `
-                <div class="form-group">
-                    <label class="form-label">
-                        ${Utils.escapeHtml(p.param_name)}
-                        ${p.required ? '<span class="debug-param-required">*</span>' : ''}
-                        <code class="type-param-key">${Utils.escapeHtml(p.param_key)}</code>
-                    </label>
-                    <input type="text" class="form-input upload-param-input"
-                           data-param-key="${Utils.escapeHtml(p.param_key)}"
-                           value="${Utils.escapeHtml(p.default_value || '')}"
-                           placeholder="${Utils.escapeHtml(p.description || p.param_key)}">
-                    ${p.description ? `<div class="form-hint">${Utils.escapeHtml(p.description)}</div>` : ''}
-                </div>
-            `).join('');
+            if (hasParams) {
+                wrap.innerHTML = this.state.uploadParamDefs.map(p => `
+                    <div class="form-group">
+                        <label class="form-label">
+                            ${Utils.escapeHtml(p.param_name)}
+                            ${p.required ? '<span class="debug-param-required">*</span>' : ''}
+                            <code class="type-param-key">${Utils.escapeHtml(p.param_key)}</code>
+                        </label>
+                        <input type="text" class="form-input upload-param-input"
+                               data-param-key="${Utils.escapeHtml(p.param_key)}"
+                               value="${Utils.escapeHtml(p.default_value || '')}"
+                               placeholder="${Utils.escapeHtml(p.description || p.param_key)}">
+                        ${p.description ? `<div class="form-hint">${Utils.escapeHtml(p.description)}</div>` : ''}
+                    </div>
+                `).join('');
+                if (wrap.style) wrap.style.display = '';
+            } else {
+                wrap.innerHTML = '';
+                if (wrap.style) wrap.style.display = 'none';
+            }
         }
         overlay.classList.add('active');
         const first = overlay.querySelector('.upload-param-input');
@@ -376,9 +455,11 @@ const TypeParams = {
             return;
         }
 
+        const parser = this._selectedUploadParser || 'mineru';
+        const selection = this._includeParserInResult ? { params: values, parser } : { params: values };
         this._closeUploadDialog();
         if (this._uploadResolve) {
-            this._uploadResolve({ params: values });
+            this._uploadResolve(selection);
             this._uploadResolve = null;
         }
     },

@@ -86,9 +86,11 @@ class ServerConfig(BaseModel):
 
 
 class MineruConfig(BaseModel):
+    default_parser: Literal["mineru", "pymupdf"] = "mineru"
     base_url: str = "http://localhost:8888"
     backend: str = "vllm-async-engine"
     queue_width: int = Field(1, ge=1)
+    pymupdf_queue_width: int = Field(4, ge=1)
     parse_timeout: int = Field(300, ge=1)
     max_file_size: int = Field(104857600, ge=1)
 
@@ -582,6 +584,13 @@ class AppConfig(BaseSettings):
                 "并发配置 mineru.queue_width={} > concurrency.global_pipeline={}，"
                 "MinerU 解析并发将先受管线总闸限制，建议 queue_width 不超过 global_pipeline。",
                 self.mineru.queue_width,
+                self.concurrency.global_pipeline,
+            )
+        if self.mineru.pymupdf_queue_width > self.concurrency.global_pipeline:
+            logger.warning(
+                "并发配置 mineru.pymupdf_queue_width={} > concurrency.global_pipeline={}，"
+                "PyMuPDF 快速解析并发将先受管线总闸限制，建议 pymupdf_queue_width 不超过 global_pipeline。",
+                self.mineru.pymupdf_queue_width,
                 self.concurrency.global_pipeline,
             )
         return self

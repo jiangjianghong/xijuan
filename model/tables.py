@@ -150,6 +150,7 @@ class DocType(Base):
     type_name: Mapped[str] = mapped_column(String(200), nullable=False)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     max_parse_pages: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    default_parser: Mapped[str | None] = mapped_column(String(32), nullable=True)
     enable_embedding: Mapped[int] = mapped_column(TINYINT, nullable=False, default=1)
     is_default: Mapped[int] = mapped_column(TINYINT, default=0)
     is_template: Mapped[int] = mapped_column(TINYINT, default=0)
@@ -218,6 +219,7 @@ class File(Base):
     type_id: Mapped[str] = mapped_column(String(64), nullable=False, default="default")
     file_name: Mapped[str] = mapped_column(String(512), nullable=False)
     file_size: Mapped[int] = mapped_column(BigInteger, default=0)
+    parser: Mapped[str | None] = mapped_column(String(32), nullable=True)
     # 提交解析时传入的入参快照（默认值 <- 传入值覆盖后的完整结果）。
     # 存合并后的完整快照而非仅传入部分：retry 天然沿用当时的值，事后也能查到
     # 那一次跑用的到底是什么。代价是改了参数默认值后 retry 不会用新默认值——

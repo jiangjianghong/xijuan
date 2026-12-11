@@ -165,6 +165,25 @@ const DocTypeManager = {
         this.renderManageTable();
     },
 
+    getCurrentTypeInfo() {
+        const current = API.getCurrentTypeId();
+        return (this.selectorTypes || []).find(t => t.type_id === current)
+            || (this.manage.items || []).find(t => t.type_id === current)
+            || null;
+    },
+
+    getCurrentEffectiveParser() {
+        const info = this.getCurrentTypeInfo();
+        const candidate = (info && (info.effective_parser || info.default_parser)) || 'mineru';
+        return candidate === 'pymupdf' ? 'pymupdf' : 'mineru';
+    },
+
+    formatParserText(defaultParser, effectiveParser) {
+        if (defaultParser === 'pymupdf') return '快速 (PyMuPDF)';
+        if (defaultParser === 'mineru') return '精准 (MinerU)';
+        return effectiveParser === 'pymupdf' ? '跟随系统（快速）' : '跟随系统（精准）';
+    },
+
     // type_id -> type_name（当前页 + 选择器里的模板/默认），用于「来源」列显示名称
     _nameMap() {
         const map = {};
@@ -195,6 +214,7 @@ const DocTypeManager = {
                 : '<span style="color:#9ca3af;">未分组</span>';
             const parsePages = t.max_parse_pages ? `${escapeHtml(t.max_parse_pages)} 页` : '全部';
             const embeddingText = t.enable_embedding === 0 ? '关闭' : '执行';
+            const parserText = escapeHtml(this.formatParserText(t.default_parser, t.effective_parser));
             const checkbox = isDef ? '' :
                 `<input type="checkbox" ${checked} onclick="DocTypeManager.toggleSelect('${escapeAttr(t.type_id)}', this.checked)">`;
             const tplItem = isDef ? '' : (isTpl
@@ -221,6 +241,7 @@ const DocTypeManager = {
                 <td>${projectCell}</td>
                 <td>${parsePages}</td>
                 <td>${embeddingText}</td>
+                <td>${parserText}</td>
                 <td>${t.file_count || 0}</td>
                 <td>${t.field_count || 0}</td>
                 <td>${t.rule_count || 0}</td>
@@ -456,6 +477,7 @@ const DocTypeManager = {
             const payload = await API.exportDocType(typeId);
             const parsePages = payload.max_parse_pages ? `${escapeHtml(payload.max_parse_pages)} 页` : '全部';
             const embeddingText = payload.enable_embedding === 0 ? '关闭' : '执行';
+            const parserText = escapeHtml(this.formatParserText(payload.default_parser, payload.effective_parser));
             const fields = (payload.fields || []).map(f =>
                 `<li><code>${escapeHtml(f.field_name)}</code> · ${escapeHtml(f.source_type)}${f.search_type ? '/' + escapeHtml(f.search_type) : ''}</li>`
             ).join('') || '<li style="color:#999;">无字段</li>';
@@ -465,7 +487,7 @@ const DocTypeManager = {
             document.getElementById('typeview-title').textContent = `查看配置：${payload.type_name || typeId}`;
             document.getElementById('typeview-body').innerHTML =
                 `<h4 style="margin:0 0 8px;">类型设置</h4>
-                 <div style="font-size:13px; color:#374151; margin-bottom:14px;">最大解析页数：${parsePages}；向量化：${embeddingText}</div>
+                 <div style="font-size:13px; color:#374151; margin-bottom:14px;">最大解析页数：${parsePages}；向量化：${embeddingText}；默认解析器：${parserText}</div>
                  <h4 style="margin:0 0 8px;">字段（${(payload.fields || []).length}）</h4><ul>${fields}</ul>
                  <h4 style="margin:16px 0 8px;">规则（${(payload.rules || []).length}）</h4><ul>${rules}</ul>`;
             document.getElementById('typeview-modal-overlay').classList.add('active');
@@ -568,11 +590,12 @@ const DocTypeManager = {
             typeName: t ? t.type_name : '',
             maxParsePages: t ? t.max_parse_pages : null,
             enableEmbedding: t ? t.enable_embedding : 1,
+            defaultParser: t ? (t.default_parser || '') : '',
             isDefault: t ? t.is_default === 1 : false,
         });
     },
 
-    _openTypeForm({ mode, sourceMode, sourceId, typeId, typeName, maxParsePages, enableEmbedding, isDefault }) {
+    _openTypeForm({ mode, sourceMode, sourceId, typeId, typeName, maxParsePages, enableEmbedding, defaultParser, isDefault }) {
         this.closeRowMenu();
         this.typeForm = { mode, originalTypeId: typeId || '', isDefault: !!isDefault };
         this._importPayload = null;
@@ -581,11 +604,13 @@ const DocTypeManager = {
         const idEl = document.getElementById('typeform-id');
         const nameEl = document.getElementById('typeform-name');
         const maxPagesEl = document.getElementById('typeform-max-parse-pages');
+        const defaultParserEl = document.getElementById('typeform-default-parser');
         const enableEmbeddingEl = document.getElementById('typeform-enable-embedding');
         idEl.value = isEdit ? typeId : '';
         idEl.disabled = isEdit && !!isDefault;
         nameEl.value = isEdit ? (typeName || '') : '';
         maxPagesEl.value = maxParsePages || '';
+        if (defaultParserEl) defaultParserEl.value = defaultParser || '';
         enableEmbeddingEl.checked = enableEmbedding !== 0;
 
         // 所属项目 + 来源区仅新建可见
@@ -610,6 +635,7 @@ const DocTypeManager = {
             const pool = this.manage.items.length ? this.manage.items : this.selectorTypes;
             const sourceType = sourceId ? pool.find(t => t.type_id === sourceId) : null;
             maxPagesEl.value = sourceType && sourceType.max_parse_pages ? sourceType.max_parse_pages : '';
+            if (defaultParserEl) defaultParserEl.value = sourceType && sourceType.default_parser ? sourceType.default_parser : '';
             enableEmbeddingEl.checked = sourceType ? sourceType.enable_embedding !== 0 : true;
             const srcSel = document.getElementById('typeform-source-type');
             srcSel.innerHTML = pool.map(t =>
@@ -653,6 +679,7 @@ const DocTypeManager = {
         const name = (document.getElementById('typeform-name').value || '').trim();
         const maxParseRaw = (document.getElementById('typeform-max-parse-pages').value || '').trim();
         const maxParsePages = maxParseRaw ? Number(maxParseRaw) : null;
+        const defaultParserVal = (document.getElementById('typeform-default-parser')?.value || '').trim() || null;
         const enableEmbedding = document.getElementById('typeform-enable-embedding').checked ? 1 : 0;
         if (!name) { Toast.error('类型名称必填'); return; }
         if (maxParseRaw && (!Number.isInteger(maxParsePages) || maxParsePages < 1)) {
@@ -667,6 +694,7 @@ const DocTypeManager = {
             enabled: 1,
             max_parse_pages: maxParsePages,
             enable_embedding: enableEmbedding,
+            default_parser: defaultParserVal,
             project_id: projectVal && projectVal !== '__ungrouped__' ? projectVal : null,
         };
 

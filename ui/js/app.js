@@ -113,18 +113,87 @@ const App = {
             }
         });
 
-        // 拖拽
-        this.els.uploadArea.addEventListener('dragover', (e) => {
+        // 全页面分屏拖拽上传：拖至页面任意处，上传框左右拆分为「精准 / 快速」
+        let dragDepth = 0;
+        const uploadArea = this.els.uploadArea;
+        const splitZones = Array.from(uploadArea.querySelectorAll('.upload-split-zone[data-drop-parser]'));
+        const hasDraggedFiles = (e) => {
+            const dt = e.dataTransfer;
+            if (!dt) return false;
+            if (Array.from(dt.types || []).includes('Files')) return true;
+            if (dt.items && Array.from(dt.items).some(item => item.kind === 'file')) return true;
+            return false;
+        };
+        const canSplitDrag = () => {
+            const filesPage = (typeof uploadArea.closest === 'function' ? uploadArea.closest('.page-container') : null)
+                || document.getElementById('page-file-processing');
+            const modalOpen = document.querySelector('dialog[open], .rule-modal-overlay.active, #drawer-overlay.active');
+            return !!(filesPage && filesPage.classList.contains('active') && !modalOpen);
+        };
+        const setHoveredZone = (parser) => {
+            uploadArea.classList.toggle('has-zone-hover', !!parser);
+            splitZones.forEach(z => z.classList.toggle('zone-hover', !!parser && z.dataset.dropParser === parser));
+        };
+        const resolveDropParser = (e) => {
+            const directZone = e.target && e.target.closest ? e.target.closest('.upload-split-zone[data-drop-parser]') : null;
+            if (directZone && uploadArea.contains(directZone)) {
+                return directZone.dataset.dropParser;
+            }
+            const rect = uploadArea.getBoundingClientRect();
+            if (rect.width > 0 && e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom) {
+                return e.clientX < (rect.left + rect.width / 2) ? 'mineru' : 'pymupdf';
+            }
+            return null;
+        };
+        const clearSplitDrag = () => {
+            dragDepth = 0;
+            uploadArea.classList.remove('drag-split-active', 'drag-over', 'has-zone-hover');
+            setHoveredZone(null);
+        };
+
+        window.addEventListener('dragenter', (e) => {
+            if (!hasDraggedFiles(e)) return;
             e.preventDefault();
-            this.els.uploadArea.classList.add('drag-over');
+            dragDepth += 1;
+            if (canSplitDrag()) {
+                uploadArea.classList.add('drag-split-active');
+                setHoveredZone(resolveDropParser(e));
+            }
         });
-        this.els.uploadArea.addEventListener('dragleave', (e) => {
-            if (!this.els.uploadArea.contains(e.relatedTarget)) this.els.uploadArea.classList.remove('drag-over');
-        });
-        this.els.uploadArea.addEventListener('drop', (e) => {
+        window.addEventListener('dragover', (e) => {
+            if (!hasDraggedFiles(e)) return;
             e.preventDefault();
-            this.els.uploadArea.classList.remove('drag-over');
-            this.handleFiles(e.dataTransfer.files);
+            if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+            if (canSplitDrag()) {
+                uploadArea.classList.add('drag-split-active');
+                setHoveredZone(resolveDropParser(e));
+            } else {
+                clearSplitDrag();
+            }
+        });
+        window.addEventListener('dragleave', (e) => {
+            if (!hasDraggedFiles(e) && dragDepth === 0) return;
+            dragDepth = Math.max(0, dragDepth - 1);
+            const leftWindow = !e.relatedTarget && (
+                e.clientX <= 0 || e.clientY <= 0
+                || e.clientX >= window.innerWidth || e.clientY >= window.innerHeight
+            );
+            if (dragDepth === 0 || leftWindow) clearSplitDrag();
+        });
+        window.addEventListener('drop', (e) => {
+            if (!hasDraggedFiles(e)) return;
+            e.preventDefault();
+            const canDrop = canSplitDrag();
+            const dropParser = canDrop ? resolveDropParser(e) : null;
+            const droppedFiles = e.dataTransfer ? e.dataTransfer.files : null;
+            clearSplitDrag();
+            if (dropParser && droppedFiles && droppedFiles.length > 0) {
+                this.handleFiles(droppedFiles, { presetParser: dropParser, fromDrop: true });
+            }
+        });
+        window.addEventListener('blur', clearSplitDrag);
+        window.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape' && dragDepth > 0) clearSplitDrag();
         });
 
         // 筛选
@@ -181,33 +250,38 @@ const App = {
     // 上传处理（异步接口 + 轮询）
     // ─────────────────────────────────────────────────────────
 
-    async handleFiles(files) {
+    async handleFiles(files, options = {}) {
         const pdfFiles = Array.from(files).filter(f => f.name.toLowerCase().endsWith('.pdf'));
         if (pdfFiles.length === 0) {
             Toast.error('请选择 PDF 文件');
             return;
         }
 
-        // 该类型若定义了入参，先弹窗收集：一批文件共用同一份（它们都归当前类型），
-        // 只弹一次。没定义入参时 promptForUpload 直接返回 {} 不打扰。
+        // 点击上传按钮选文件时，始终弹窗选择解析方式（有入参则一起收集）；
+        // 通过分屏拖拽松手时，若无入参则直接按所选解析器发起上传，有入参则带入预设解析器弹窗确认。
         const typeId = API.getCurrentTypeId();
-        const selection = await TypeParams.promptForUpload(typeId);
+        const selection = await TypeParams.promptForUpload(typeId, {
+            files: pdfFiles,
+            presetParser: options.presetParser || null,
+            requireParserChoice: !options.fromDrop,
+        });
         if (selection === null) {
-            Toast.error('已取消上传');
+            Toast.info('已取消上传');
             return;
         }
 
-        pdfFiles.forEach(file => this.uploadFile(file, null, typeId, selection.params));
+        pdfFiles.forEach(file => this.uploadFile(file, null, typeId, selection.params, selection.parser));
     },
 
-    async uploadFile(file, retryId = null, uploadTypeId = null, params = null) {
+    async uploadFile(file, retryId = null, uploadTypeId = null, params = null, parser = null) {
         const tempId = retryId || Utils.generateId();
         const typeId = uploadTypeId || API.getCurrentTypeId();
+        const targetParser = parser || null;
         this.addToQueue(tempId, file.name, 'uploading', 0, {
             file,
             typeId,
-            // 入队时把参数存下来，重试上传直接复用，不再弹窗——与后端
-            // files.input_params 快照「retry 沿用当时的值」的语义一致
+            parser: targetParser,
+            // 入队时把参数与解析器存下来，重试上传直接复用，不再弹窗
             params: params || {},
             uploadProgress: 0,
             error: null,
@@ -216,7 +290,7 @@ const App = {
         try {
             const result = await API.uploadFileAsync(file, typeId, percent => {
                 this.updateUploadProgress(tempId, percent);
-            }, params || {});
+            }, params || {}, targetParser);
             const fileId = result.data && result.data.file_id;
 
             if (fileId) {
@@ -267,6 +341,7 @@ const App = {
         }
         this.state.queue = nextQueue;
         this.state.queueRequestGeneration += 1;
+        if (this.state.pollingInFlight) this.state.pollingRequested = true;
         this.renderQueue();
     },
 
@@ -284,8 +359,8 @@ const App = {
     async retryUpload(id) {
         const item = this.state.queue.get(id);
         if (!item || !item.file || item.stage !== 'upload_failed') return;
-        // 复用入队时存下的入参，不再弹窗——重试的是同一次上传意图
-        await this.uploadFile(item.file, id, item.typeId, item.params || {});
+        // 复用入队时存下的入参和解析方式，不再弹窗——重试的是同一次上传意图
+        await this.uploadFile(item.file, id, item.typeId, item.params || {}, item.parser || null);
     },
 
     updateQueueItem(id, stage, progress) {
@@ -477,7 +552,7 @@ const App = {
         } catch (error) {
             if (generation !== this._fileListGeneration) return;
             if (!this.els.fileListBody.children.length) {
-                this.els.fileListBody.innerHTML = '<tr><td colspan="6"><div class="workspace-empty"><strong>暂时无法加载文档库</strong><p>请检查连接后重试。</p><button class="btn btn-secondary" type="button" onclick="App.loadFileList()">重新加载</button></div></td></tr>';
+                this.els.fileListBody.innerHTML = '<tr><td colspan="7"><div class="workspace-empty"><strong>暂时无法加载文档库</strong><p>请检查连接后重试。</p><button class="btn btn-secondary" type="button" onclick="App.loadFileList()">重新加载</button></div></td></tr>';
             }
             Toast.error('加载文件列表失败');
             document.dispatchEvent(new CustomEvent('workbench:files', { detail: { error: true } }));
@@ -490,7 +565,7 @@ const App = {
         this._fileItems = {};
         if (data.items.length === 0) {
             this.els.fileListBody.innerHTML = `
-                <tr><td colspan="6">
+                <tr><td colspan="7">
                     <div class="workspace-empty"><strong>${this.state.statusFilter ? '没有符合此状态的文件' : '文档库等待第一份文件'}</strong>
                     <p>${this.state.statusFilter ? '试试其他处理状态，或清除筛选。' : '上传 PDF 后，解析结果、提取字段与分析结论将在这里汇集。'}</p>
                     <button class="btn btn-secondary" type="button" onclick="${this.state.statusFilter ? "App.clearFileFilter()" : "document.getElementById('file-input').click()"}">${this.state.statusFilter ? '清除筛选' : '选择 PDF 文件'}</button></div>
@@ -506,6 +581,7 @@ const App = {
             this._fileItems[item.file_id] = item;
             const statusClass = Utils.getStatusClass(item.progress);
             const statusText = Utils.getStatusText(item.progress);
+            const parserBadge = Utils.formatParserBadge(item.parser);
             const isSelected = this.state.selectedIds.has(item.file_id);
             const safeName = Utils.escapeHtml(item.file_name).replace(/"/g, '&quot;');
 
@@ -519,6 +595,7 @@ const App = {
                     </td>
                     <td class="col-size">${Utils.formatFileSize(item.file_size)}</td>
                     <td class="col-time">${Utils.formatDateTime(item.create_time)}</td>
+                    <td class="col-parser"><span class="${parserBadge.className}" title="${Utils.escapeHtml(parserBadge.fullLabel)}">${parserBadge.text}</span></td>
                     <td class="col-status">
                         <span class="status-badge ${statusClass}">${statusText}</span>
                     </td>
@@ -544,6 +621,44 @@ const App = {
         });
         this.els.fileListBody.innerHTML = html;
         this.updateBatchDeleteBtn();
+    },
+
+    /**
+     * 原地同步文件列表对应行的状态与解析方式，避免等待出队才刷新阶段。
+     */
+    syncFileListRow(fileId, progress, parser = null) {
+        const item = this._fileItems && this._fileItems[fileId];
+        if (!item) return false;
+        const nextParser = parser || null;
+        if (item.progress === progress && (!nextParser || item.parser === nextParser)) {
+            return false;
+        }
+        item.progress = progress;
+        if (nextParser) item.parser = nextParser;
+
+        const body = this.els && this.els.fileListBody;
+        if (!body || typeof body.querySelector !== 'function') return true;
+        const safeId = typeof CSS !== 'undefined' && CSS.escape
+            ? CSS.escape(fileId)
+            : String(fileId).replace(/(["\\])/g, '\\$1');
+        const row = body.querySelector(`tr[data-id="${safeId}"]`);
+        if (!row) return true;
+
+        const badge = row.querySelector('.col-status .status-badge');
+        if (badge) {
+            badge.className = `status-badge ${Utils.getStatusClass(progress)}`;
+            badge.textContent = Utils.getStatusText(progress);
+        }
+        if (nextParser) {
+            const parserBadgeEl = row.querySelector('.col-parser .parser-badge');
+            if (parserBadgeEl) {
+                const parserBadge = Utils.formatParserBadge(nextParser);
+                parserBadgeEl.className = parserBadge.className;
+                parserBadgeEl.textContent = parserBadge.text;
+                parserBadgeEl.title = parserBadge.fullLabel;
+            }
+        }
+        return true;
     },
 
     renderPagination(data) {
@@ -731,6 +846,13 @@ const App = {
             if (this.state.currentFileId !== fileId) return;
             this.els.drawerFilename.textContent = detail.file_name;
             this.els.drawerFilesize.textContent = Utils.formatFileSize(detail.file_size);
+            const parserBadgeEl = document.getElementById('drawer-parser-badge');
+            if (parserBadgeEl) {
+                const parserBadge = Utils.formatParserBadge(detail.parser);
+                parserBadgeEl.className = `${parserBadge.className} drawer-parser-badge`;
+                parserBadgeEl.textContent = parserBadge.fullLabel;
+                parserBadgeEl.title = parserBadge.fullLabel;
+            }
             // 入参标签页复用这份详情，避免切标签时重复请求
             this.state.currentFileDetail = detail;
             this.renderTimeline(detail);
@@ -806,7 +928,7 @@ const App = {
         }
     },
 
-    // 行操作 ⋯ 菜单：根据文件状态构造菜单项（删除 / 重新提取 / 重新分析 / 重试）
+    // 行操作 ⋯ 菜单：根据文件状态构造菜单项（重试 / 重解析切换 / 重新提取 / 重新分析 / 删除）
     buildActionMenu(item) {
         const id = item.file_id;
         const isFailed = Utils.isFailed(item.progress);
@@ -815,11 +937,15 @@ const App = {
         if (isFailed) {
             html += `<button onclick="App.closeActionMenu(); App.retryFile('${id}', '${item.progress}')">重试</button>`;
         }
-        html += `<button class="danger" onclick="App.closeActionMenu(); App.deleteFile('${id}')">删除</button>`;
+        if (isComplete || isFailed) {
+            html += `<button onclick="App.closeActionMenu(); App.rerunParsing('${id}', 'mineru')">使用精准解析 (MinerU) 重跑</button>`;
+            html += `<button onclick="App.closeActionMenu(); App.rerunParsing('${id}', 'pymupdf')">使用快速解析 (PyMuPDF) 重跑</button>`;
+        }
         if (isComplete) {
             html += `<button onclick="App.closeActionMenu(); App.rerunStage('extracting', '${id}')">重新提取</button>`;
             html += `<button onclick="App.closeActionMenu(); App.rerunStage('analyzing', '${id}')">重新分析</button>`;
         }
+        html += `<button class="danger" onclick="App.closeActionMenu(); App.deleteFile('${id}')">删除</button>`;
         return html;
     },
 
@@ -855,6 +981,30 @@ const App = {
         if (menu) {
             menu.classList.remove('open');
             delete menu.dataset.fileId;
+        }
+    },
+
+    async rerunParsing(fileId, parser = null) {
+        fileId = fileId || this.state.currentFileId;
+        if (!fileId) return;
+
+        const targetLabel = parser === 'pymupdf' ? '快速解析（PyMuPDF）' : '精准解析（MinerU）';
+        if (!confirm(`确定使用「${targetLabel}」从头重新解析吗？\n\n这会清空现有解析文本、表格、分块、向量化、提取及分析结果。`)) {
+            return;
+        }
+
+        const item = this._fileItems && this._fileItems[fileId];
+        const fileName = (item && item.file_name) || this.els.drawerFilename.textContent || 'unknown';
+        this.closeDrawer();
+        this.addToQueue(fileId, fileName, 'parsing', Utils.getStageProgress('parsing'), { parser });
+
+        try {
+            await API.retryFileAsync(fileId, 'parsing', parser);
+            Toast.info(`${fileName} 已开始使用${targetLabel}重跑`);
+            this.loadFileList();
+        } catch (error) {
+            this.removeFromQueue(fileId);
+            Toast.error(`重新解析失败: ${error.message}`);
         }
     },
 
@@ -1409,6 +1559,11 @@ const App = {
             el.classList.remove('active');
         });
         if (target) target.classList.add('active');
+        if (page === 'file-processing' && page !== previous) {
+            this.loadFileList();
+            if (this.state.pollingInFlight) this.state.pollingRequested = true;
+            else this.runQueuePoll();
+        }
         if (page === 'settings' && page !== previous) SettingsManager.activate();
 
         // 首次进入规则配置时加载数据
@@ -1549,7 +1704,7 @@ const App = {
             groups.get(typeId).push(entry);
         });
 
-        let dequeued = false;
+        let listNeedsRefresh = false;
         for (const [typeId, group] of groups.entries()) {
             let processing;
             try {
@@ -1561,7 +1716,7 @@ const App = {
             const stillIds = new Set(processing.map(p => p.file_id));
             const canDiscover = typeId === currentTypeId && API.getCurrentTypeId() === currentTypeId;
 
-            // 1) 当前类型可发现新任务；其他类型仅更新本页已跟踪的任务。
+            // 1) 当前类型可发现新任务；同步更新上方队列卡片与下方文件列表阶段。
             processing.forEach(p => {
                 if (this.state.queue.has(p.file_id)) {
                     this.updateQueueItem(p.file_id, p.progress, Utils.getStageProgress(p.progress));
@@ -1574,17 +1729,39 @@ const App = {
                     });
                     this.renderQueue();
                 }
+
+                if (canDiscover) {
+                    const rowExists = Boolean(this._fileItems && this._fileItems[p.file_id]);
+                    if (rowExists) {
+                        const changed = this.syncFileListRow(p.file_id, p.progress, p.parser || null);
+                        if (changed && this.state.statusFilter) listNeedsRefresh = true;
+                    } else if (
+                        this.state.currentPage === 1
+                        && (!this.state.statusFilter || this.state.statusFilter === p.progress)
+                    ) {
+                        listNeedsRefresh = true;
+                    }
+                }
             });
 
-            // 2) 已从处理中消失的：查最终态，弹完成/失败提示并移除
+            // 表格里仍呈「处理中」却已不在 /file/processing 的漏网记录（例如快解析秒完成或跨页恢复），触发刷新对齐终态
+            if (canDiscover && this._fileItems) {
+                const hasStaleProcessingRow = Object.values(this._fileItems).some(
+                    row => Utils.isProcessing(row.progress) && !stillIds.has(row.file_id)
+                );
+                if (hasStaleProcessingRow) listNeedsRefresh = true;
+            }
+
+            // 2) 已从处理中消失的：查最终态，立即原地更新列表行、弹完成/失败提示并刷新列表
             for (const [fileId, item] of group) {
                 if (stillIds.has(fileId)) continue;
                 const liveItem = this.state.queue.get(fileId);
                 if (!liveItem || liveItem.stage.startsWith('upload')) continue;
                 this.removeFromQueue(fileId);
-                dequeued = true;
+                listNeedsRefresh = true;
                 try {
                     const status = await API.getFileStatus(fileId);
+                    this.syncFileListRow(fileId, status.progress);
                     if (status.progress === 'complete') {
                         Toast.success(`${item.fileName} 处理完成`);
                     } else if (Utils.isFailed(status.progress)) {
@@ -1598,7 +1775,7 @@ const App = {
                 }
             }
         }
-        if (dequeued) this.loadFileList();
+        if (listNeedsRefresh) this.loadFileList();
     },
 };
 

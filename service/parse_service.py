@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import time
 from datetime import datetime
@@ -15,8 +16,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from model.database import get_session_factory
 from model.tables import File, FileContent
 from service.mineru_client import parse_pdf
+from service.fast_parse_service import parse_pdf_fast_for_pipeline
 from service.stage_status import mark_file_failed
-from service.type_config_service import get_file_type_runtime_config
+from service.type_config_service import get_file_type_runtime_config, resolve_effective_parser
 from utils.config import get_config
 from utils.concurrency import get_limiter
 
@@ -109,26 +111,55 @@ async def _save_file_content_once(
 
 
 async def parse_file(
-    file_path: str, file_content_bytes: bytes, file_id: str, session: AsyncSession
+    file_path: str,
+    file_content_bytes: bytes,
+    file_id: str,
+    session: AsyncSession,
+    parser: Optional[str] = None,
 ) -> Tuple[str, str]:
-    """调用 MinerU 解析文件，返回 Markdown 内容和 middle_json。"""
+    """调用 MinerU 或 PyMuPDF 解析文件，返回 Markdown 内容和 middle_json。"""
     logger.info("开始解析文件: {}", file_id)
-
-    stmt = (
-        update(File)
-        .where(File.file_id == file_id)
-        .values(progress="parsing", start_parsing_time=datetime.now())
-    )
-    await session.execute(stmt)
-    await session.commit()
 
     try:
         cfg = get_config().mineru
+        existing_file_parser = None
+        if parser is None:
+            file_exec = await session.execute(select(File.parser).where(File.file_id == file_id))
+            first_fn = getattr(file_exec, "first", None)
+            if callable(first_fn):
+                file_row = first_fn()
+                if inspect.iscoroutine(file_row):
+                    file_row.close()
+                elif file_row is not None:
+                    try:
+                        val = file_row[0]
+                        if isinstance(val, str):
+                            existing_file_parser = val
+                    except (TypeError, KeyError, IndexError):
+                        pass
         type_cfg = await get_file_type_runtime_config(file_id, session)
         # 读完配置即释放连接:get_file_type_runtime_config 是纯 SELECT,留下的只读事务
-        # 会占着连接熬过下面 MinerU 的分钟级轮询。提前 rollback(无数据可丢)把连接还回池,
+        # 会占着连接熬过下面解析的耗时操作。提前 rollback(无数据可丢)把连接还回池,
         # 避免并发解析时连接池被空转事务占满(QueuePool timeout)。
         await session.rollback()
+
+        effective_parser = resolve_effective_parser(
+            parser or existing_file_parser,
+            getattr(type_cfg, "default_parser", None),
+        )
+
+        stmt = (
+            update(File)
+            .where(File.file_id == file_id)
+            .values(
+                progress="parsing",
+                parser=effective_parser,
+                start_parsing_time=datetime.now(),
+            )
+        )
+        await session.execute(stmt)
+        await session.commit()
+
         if type_cfg.max_parse_pages:
             logger.info(
                 "文件 {} 使用类型 {} 的最大解析页数: {}",
@@ -136,19 +167,36 @@ async def parse_file(
                 type_cfg.type_id,
                 type_cfg.max_parse_pages,
             )
-        # 解析请求独立限流；排队与请求期间不占用数据库连接，响应后即释放令牌。
-        limiter = get_limiter("mineru_parse", get_config().mineru.queue_width)
-        async with limiter.context({"file_id": file_id, "stage": "parsing"}):
-            result = await parse_pdf(
-                file_name=file_path,
-                file_content=file_content_bytes,
-                file_id=file_id,
-                base_url=cfg.base_url,
-                timeout=cfg.parse_timeout,
-                max_parse_pages=type_cfg.max_parse_pages,
-            )
-        content = result["md_content"]
-        middle_json_str = result["middle_json"]
+
+        if effective_parser == "pymupdf":
+            limiter = get_limiter("pymupdf_parse", get_config().mineru.pymupdf_queue_width)
+            async with limiter.context({"file_id": file_id, "stage": "parsing"}):
+                content, middle_json_str, gate = await asyncio.to_thread(
+                    parse_pdf_fast_for_pipeline,
+                    file_content_bytes,
+                    max_parse_pages=type_cfg.max_parse_pages,
+                )
+            if gate.get("decision") in ("warn_mixed_image_tables", "fallback_mineru"):
+                logger.warning(
+                    "PyMuPDF 快速解析门控提示: file_id={}, decision={}, reason={}",
+                    file_id,
+                    gate.get("decision"),
+                    gate.get("reason"),
+                )
+        else:
+            # 解析请求独立限流；排队与请求期间不占用数据库连接，响应后即释放令牌。
+            limiter = get_limiter("mineru_parse", get_config().mineru.queue_width)
+            async with limiter.context({"file_id": file_id, "stage": "parsing"}):
+                result = await parse_pdf(
+                    file_name=file_path,
+                    file_content=file_content_bytes,
+                    file_id=file_id,
+                    base_url=cfg.base_url,
+                    timeout=cfg.parse_timeout,
+                    max_parse_pages=type_cfg.max_parse_pages,
+                )
+            content = result["md_content"]
+            middle_json_str = result["middle_json"]
 
         stmt = (
             update(File)
@@ -159,7 +207,8 @@ async def parse_file(
         await session.commit()
 
         logger.info(
-            "文件解析完成（MinerU 已返回，尚未完成解析结果落库）: {}, 内容长度: {}",
+            "文件解析完成（{} 已返回，尚未完成解析结果落库）: {}, 内容长度: {}",
+            effective_parser,
             file_id,
             len(content),
         )

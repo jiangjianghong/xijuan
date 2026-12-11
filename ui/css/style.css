@@ -687,6 +687,10 @@ h1, h2, h3, h4, h5, h6,
     width: 160px;
 }
 
+.col-parser {
+    width: 88px;
+}
+
 .col-status {
     width: 100px;
 }
@@ -5347,13 +5351,11 @@ input[type="checkbox"] {
 .runtime-design-legend i { display:block; width:10px; height:10px; }
 .runtime-design-legend .legend-running { background:#4f775d; }.runtime-design-legend .legend-pressure { background:#d89122; }.runtime-design-legend .legend-saturated { background:#df5a5a; }.runtime-design-legend .legend-queued { width:20px; height:6px; background:#aab3ae; }
 .runtime-design-matrix-shell { min-width:0; overflow-x:hidden; border:1px solid rgba(44,76,59,.10); border-radius:24px; background:rgba(255,255,255,.88); box-shadow:0 4px 20px rgba(44,76,59,.08); }
-.runtime-design-matrix-head { min-width:0; display:grid; grid-template-columns:3fr 3fr 3fr 1fr 1fr; margin:0 24px; padding:17px 0 12px; border-bottom:1px solid #e8efe6; }
-.runtime-design-matrix-head > div { display:flex; align-items:center; gap:8px; padding-left:24px; border-right:1px solid #e8efe6; color:#4f775d; font-size:11px; font-weight:700; }
-/* 后两列只占 1fr（各一个池），1280px 容器下约 107px：按 24px 内边距排会把「独立接口」挤折行，
-   故单独收紧内边距与间隙；前三列是 3fr，宽度宽松不动。span 禁折行，溢出宁可截断也不换行。 */
-.runtime-design-matrix-head > div:nth-child(4),.runtime-design-matrix-head > div:nth-child(5) { padding-left:12px; gap:5px; }
-.runtime-design-matrix-head > div span { white-space:nowrap; }
-.runtime-design-matrix-head > div:first-child { padding-left:0; }.runtime-design-matrix-head > div:last-child { border-right:0; }
+.runtime-design-matrix-head { min-width:0; display:grid; grid-template-columns:4fr 3fr 1fr 3fr; margin:0 34px 0 52px; padding:17px 0 12px; border-bottom:1px solid #e8efe6; }
+.runtime-design-matrix-head > div { display:flex; align-items:center; gap:8px; padding-left:16px; border-right:1px solid #e8efe6; color:#4f775d; font-size:11px; font-weight:700; min-width:0; }
+.runtime-design-matrix-head > div[data-group-count="1"],.runtime-design-matrix-head > div:nth-child(3) { padding-left:8px; padding-right:4px; gap:4px; justify-content:center; }
+.runtime-design-matrix-head > div span { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.runtime-design-matrix-head > div:first-child { padding-left:4px; }.runtime-design-matrix-head > div:last-child { border-right:0; }
 .runtime-design-matrix-head svg { width:14px; height:14px; stroke-width:1.5; }.runtime-design-matrix-head em { color:#8daa91; font-family:Consolas,monospace; font-size:8px; font-style:normal; }
 .runtime-design-pool-chart { width:100%; min-width:0; height:410px; }
 .runtime-pool-accessibility { position:absolute; width:1px; height:1px; overflow:hidden; clip:rect(0 0 0 0); white-space:nowrap; }
@@ -5382,9 +5384,7 @@ input[type="checkbox"] {
 .runtime-wait-row span { color:#8a9790; font-size:10px; }
 .runtime-wait-row strong { color:#405249; font-size:12px; font-variant-numeric:tabular-nums; }.runtime-detail-note { margin:26px 0 0; padding-left:14px; border-left:2px solid #d6e2dc; color:#718078; font-size:12px; line-height:1.75; }.runtime-design-page.has-error .runtime-connection-pill { border-color:#ecc9c3; background:#fff1ef; color:#b34d43; }
 @media (max-width:900px) { .runtime-design-main { padding:20px 18px; }.runtime-design-summary { grid-template-columns:repeat(2,minmax(0,1fr)); }.runtime-summary-stat:nth-child(2),.runtime-summary-stat:nth-child(4) { border-right:0; }.runtime-summary-updated { grid-column:1 / -1; display:flex; align-items:end; justify-content:space-between; text-align:left; }.runtime-design-lower { grid-template-columns:1fr; }.runtime-design-pressure-panel { border-right:0; border-bottom:1px solid #e2e9e5; } }
-@media (max-width:560px) { .runtime-connection-pill { width:34px; padding:0; justify-content:center; }.runtime-connection-pill > span:last-child { display:none; }.runtime-design-main { padding:16px 12px; }.runtime-design-summary { gap:18px 12px; padding:17px 15px; }.runtime-summary-stat { padding-right:10px; }.runtime-summary-stat strong { font-size:25px; }.runtime-summary-stat span { font-size:10px; }.runtime-design-section-head { align-items:flex-start; flex-direction:column; }.runtime-design-legend { gap:11px; }.runtime-design-matrix-head { margin:0 18px; }.runtime-design-pressure-panel,.runtime-design-events-panel,.runtime-design-pool-trends { padding-left:15px; padding-right:15px; }.runtime-design-pool-pressure-grid { grid-template-columns:1fr; }.runtime-detail-body { padding:20px; } }
-.runtime-design-matrix-head > div { min-width:0; }
-@media (max-width:560px) { .runtime-design-matrix-head { grid-template-columns:repeat(4,minmax(0,1fr)); margin:0 15px; }.runtime-design-matrix-head > div { gap:4px; padding-left:8px; font-size:10px; }.runtime-design-matrix-head > div:first-child { padding-left:0; }.runtime-design-matrix-head em { display:none; }.runtime-design-matrix-head svg { width:12px; height:12px; } }
+@media (max-width:560px) { .runtime-connection-pill { width:34px; padding:0; justify-content:center; }.runtime-connection-pill > span:last-child { display:none; }.runtime-design-main { padding:16px 12px; }.runtime-design-summary { gap:18px 12px; padding:17px 15px; }.runtime-summary-stat { padding-right:10px; }.runtime-summary-stat strong { font-size:25px; }.runtime-summary-stat span { font-size:10px; }.runtime-design-section-head { align-items:flex-start; flex-direction:column; }.runtime-design-legend { gap:11px; }.runtime-design-pressure-panel,.runtime-design-events-panel,.runtime-design-pool-trends { padding-left:15px; padding-right:15px; }.runtime-design-pool-pressure-grid { grid-template-columns:1fr; }.runtime-detail-body { padding:20px; } }
 @media (prefers-reduced-motion:reduce) { .runtime-connection-dot::before { display:none; }.runtime-detail-drawer,.runtime-drawer-backdrop { transition:none; } }
 .runtime-detail-status { border-radius:999px; }
 .runtime-constraint-row { border-radius:10px; }
@@ -5408,7 +5408,7 @@ input[type="checkbox"] {
 .runtime-help-item p { min-width:0; margin:0; overflow-wrap:anywhere; color:#66776e; font-size:12px; line-height:1.75; letter-spacing:0; }
 body.runtime-modal-open { overflow:hidden; }
 @media (max-width:700px) { .runtime-help-header { padding:18px 18px 15px; }.runtime-help-body { padding:5px 18px 20px; }.runtime-help-item { grid-template-columns:1fr; gap:4px; padding:12px 0; } }
-@media (max-width:560px) { .runtime-design-matrix-head { grid-template-columns:repeat(5,minmax(0,1fr)); margin:0 10px; }.runtime-design-matrix-head > div { justify-content:center; gap:0; padding:0 2px; font-size:9px; text-align:center; white-space:normal; }.runtime-design-matrix-head > div:first-child { padding-left:2px; }.runtime-design-matrix-head em,.runtime-design-matrix-head svg { display:none; }.runtime-design-pool-chart { max-width:100%; }.runtime-help-backdrop { padding:10px 6px; }.runtime-help-dialog { width:min(760px,calc(100vw - 12px)); max-height:calc(100vh - 20px); border-radius:20px; } }
+@media (max-width:560px) { .runtime-design-matrix-head { grid-template-columns:4fr 3fr 1fr 3fr; margin:0 18px 0 36px; }.runtime-design-matrix-head > div { justify-content:center; gap:0; padding:0 4px; font-size:9px; text-align:center; white-space:normal; }.runtime-design-matrix-head > div:first-child { padding-left:2px; }.runtime-design-matrix-head > div span { white-space:normal; }.runtime-design-matrix-head em,.runtime-design-matrix-head svg { display:none; }.runtime-design-pool-chart { max-width:100%; }.runtime-help-backdrop { padding:10px 6px; }.runtime-help-dialog { width:min(760px,calc(100vw - 12px)); max-height:calc(100vh - 20px); border-radius:20px; } }
 @media (prefers-reduced-motion:reduce) { .runtime-help-backdrop,.runtime-help-dialog { transition:none; } }
 /* 调用日志：业务记录横条与六阶段时间轴。 */
 .invocation-page { max-width:1450px; margin:0 auto; padding:22px 28px 36px; color:#2c4c3b; }

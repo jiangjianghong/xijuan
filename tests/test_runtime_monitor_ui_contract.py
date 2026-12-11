@@ -1,3 +1,4 @@
+import pytest
 from pathlib import Path
 
 
@@ -26,12 +27,26 @@ def test_runtime_help_dialog_is_static_accessible_and_read_only():
     assert "task_analysis" not in html + javascript
 
 
-def test_runtime_matrix_uses_five_groups_without_horizontal_scroll():
-    for label in ("模型通道", "业务阶段", "文件内任务", "独立接口", "管线"):
-        assert label in html
+@pytest.mark.asyncio
+async def test_runtime_matrix_aligns_four_active_groups_without_horizontal_scroll():
+    matrix_head = html.split('id="runtime-matrix-head"', 1)[1].split("</div>\n", 1)[0]
+    for label in ("模型通道", "业务阶段", "独立接口", "管线"):
+        assert label in matrix_head
+    assert "文件内任务" not in matrix_head
     assert "Rerank" in javascript
-    assert "grid-template-columns:3fr3fr3fr1fr1fr" in compact_css
+    assert "PyMuPDF" in javascript
+    assert "grid-template-columns:4fr3fr1fr3fr" in compact_css
     assert ".runtime-design-matrix-shell{min-width:0;overflow-x:hidden" in compact_css
+
+    import re
+    from itertools import groupby
+    from service.runtime_monitor_service import build_snapshot
+
+    order = re.findall(r"'([a-z_]+)'", javascript.split("POOL_ORDER = [", 1)[1].split("];", 1)[0])
+    by_id = {p["id"]: p for p in build_snapshot()["pools"]}
+    ordered = [by_id[pid] for pid in order if pid in by_id]
+    group_counts = [sum(1 for _ in items) for _, items in groupby(ordered, key=lambda p: p["group"])]
+    assert group_counts == [4, 3, 1, 3]
 
 
 def test_runtime_history_comes_from_backend_not_local_accumulation():

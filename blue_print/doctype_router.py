@@ -52,6 +52,7 @@ from model.tables import (
     TypeParam,
 )
 from service.extraction_service import collect_depend_fields
+from service.type_config_service import resolve_effective_parser
 from service.type_params import collect_field_param_refs, collect_rule_param_refs
 from utils.milvus_client import MilvusClient
 
@@ -187,6 +188,7 @@ async def list_doctypes(
                     type_name=t.type_name,
                     description=t.description,
                     max_parse_pages=t.max_parse_pages,
+                    default_parser=t.default_parser,
                     enable_embedding=t.enable_embedding if t.enable_embedding is not None else 1,
                     is_default=t.is_default,
                     enabled=t.enabled,
@@ -197,6 +199,7 @@ async def list_doctypes(
                     created_at=t.created_at,
                     updated_at=t.updated_at,
                 ).model_dump(),
+                "effective_parser": resolve_effective_parser(None, t.default_parser),
                 "file_count": file_counts.get(t.type_id, 0),
                 "field_count": field_counts.get(t.type_id, 0),
                 "rule_count": rule_counts.get(t.type_id, 0),
@@ -219,6 +222,7 @@ async def upsert_doctype(payload: DocTypeCreate, db: AsyncSession = Depends(get_
         existing.type_name = payload.type_name
         existing.description = payload.description
         existing.max_parse_pages = payload.max_parse_pages
+        existing.default_parser = payload.default_parser
         existing.enable_embedding = payload.enable_embedding
         existing.enabled = payload.enabled
         await db.commit()
@@ -229,6 +233,7 @@ async def upsert_doctype(payload: DocTypeCreate, db: AsyncSession = Depends(get_
         type_name=payload.type_name,
         description=payload.description,
         max_parse_pages=payload.max_parse_pages,
+        default_parser=payload.default_parser,
         enable_embedding=payload.enable_embedding,
         is_default=0,
         enabled=payload.enabled,
@@ -317,6 +322,7 @@ async def update_doctype(
             type_name=payload.type_name,
             description=payload.description,
             max_parse_pages=payload.max_parse_pages,
+            default_parser=payload.default_parser,
             enable_embedding=payload.enable_embedding,
             enabled=payload.enabled,
         )
@@ -961,6 +967,7 @@ async def export_configs(type_id: str, db: AsyncSession = Depends(get_db)):
         type_name=target.type_name,
         description=target.description,
         max_parse_pages=target.max_parse_pages,
+        default_parser=target.default_parser,
         enable_embedding=target.enable_embedding if target.enable_embedding is not None else 1,
         version=1,
         params=[
@@ -1101,6 +1108,7 @@ async def import_configs(req: ImportConfigsRequest, db: AsyncSession = Depends(g
             type_name=payload.type_name or target_type_id,
             description=payload.description,
             max_parse_pages=payload.max_parse_pages,
+            default_parser=payload.default_parser,
             enable_embedding=payload.enable_embedding,
             is_default=0,
             enabled=1,
