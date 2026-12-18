@@ -7,7 +7,7 @@ import inspect
 import json
 import time
 from datetime import datetime
-from typing import List, Optional, Tuple
+from typing import Any, Callable, List, Optional, Tuple
 
 from loguru import logger
 from sqlalchemy import select, update
@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from model.database import get_session_factory
 from model.tables import File, FileContent
-from service.mineru_client import parse_pdf
+from service.mineru_client import MineruTaskTerminalError, parse_pdf
 from service.fast_parse_service import parse_pdf_fast_for_pipeline
 from service.stage_status import mark_file_failed
 from service.type_config_service import get_file_type_runtime_config, resolve_effective_parser
@@ -116,6 +116,7 @@ async def parse_file(
     file_id: str,
     session: AsyncSession,
     parser: Optional[str] = None,
+    on_progress: Optional[Callable[[str, str], Any]] = None,
 ) -> Tuple[str, str]:
     """调用 MinerU 或 PyMuPDF 解析文件，返回 Markdown 内容和 middle_json。"""
     logger.info("开始解析文件: {}", file_id)
@@ -123,20 +124,29 @@ async def parse_file(
     try:
         cfg = get_config().mineru
         existing_file_parser = None
-        if parser is None:
-            file_exec = await session.execute(select(File.parser).where(File.file_id == file_id))
-            first_fn = getattr(file_exec, "first", None)
-            if callable(first_fn):
-                file_row = first_fn()
-                if inspect.iscoroutine(file_row):
-                    file_row.close()
-                elif file_row is not None:
-                    try:
-                        val = file_row[0]
-                        if isinstance(val, str):
-                            existing_file_parser = val
-                    except (TypeError, KeyError, IndexError):
-                        pass
+        existing_mineru_task_id = None
+        file_exec = await session.execute(
+            select(File.parser, File.mineru_task_id).where(File.file_id == file_id)
+        )
+        first_fn = getattr(file_exec, "first", None)
+        if callable(first_fn):
+            file_row = first_fn()
+            if inspect.iscoroutine(file_row):
+                file_row.close()
+            elif file_row is not None:
+                try:
+                    val = file_row[0]
+                    if isinstance(val, str):
+                        existing_file_parser = val
+                except (TypeError, KeyError, IndexError):
+                    pass
+                try:
+                    if len(file_row) > 1:
+                        task_val = file_row[1]
+                        if isinstance(task_val, str) and task_val.strip():
+                            existing_mineru_task_id = task_val.strip()
+                except (TypeError, KeyError, IndexError):
+                    pass
         type_cfg = await get_file_type_runtime_config(file_id, session)
         # 读完配置即释放连接:get_file_type_runtime_config 是纯 SELECT,留下的只读事务
         # 会占着连接熬过下面解析的耗时操作。提前 rollback(无数据可丢)把连接还回池,
@@ -147,15 +157,23 @@ async def parse_file(
             parser or existing_file_parser,
             getattr(type_cfg, "default_parser", None),
         )
+        is_mineru_async = (
+            effective_parser == "mineru"
+            and (getattr(cfg, "request_mode", "sync") or "sync").strip().lower() == "async"
+        )
+
+        parsing_values = {
+            "progress": "parsing",
+            "parser": effective_parser,
+            "start_parsing_time": datetime.now(),
+        }
+        if not is_mineru_async:
+            parsing_values["mineru_task_id"] = None
 
         stmt = (
             update(File)
             .where(File.file_id == file_id)
-            .values(
-                progress="parsing",
-                parser=effective_parser,
-                start_parsing_time=datetime.now(),
-            )
+            .values(**parsing_values)
         )
         await session.execute(stmt)
         await session.commit()
@@ -183,6 +201,32 @@ async def parse_file(
                     gate.get("decision"),
                     gate.get("reason"),
                 )
+        elif is_mineru_async:
+            async def _save_mineru_task_id(task_id: str) -> None:
+                await session.execute(
+                    update(File)
+                    .where(File.file_id == file_id)
+                    .values(mineru_task_id=task_id)
+                )
+                await session.commit()
+
+            # 解析请求独立限流；排队、提交与轮询期间均不占用数据库连接，取回结果后释放令牌。
+            limiter = get_limiter("mineru_parse", get_config().mineru.queue_width)
+            async with limiter.context({"file_id": file_id, "stage": "parsing"}):
+                result = await parse_pdf(
+                    file_name=file_path,
+                    file_content=file_content_bytes,
+                    file_id=file_id,
+                    base_url=cfg.base_url,
+                    timeout=cfg.parse_timeout,
+                    max_parse_pages=type_cfg.max_parse_pages,
+                    request_mode="async",
+                    resume_task_id=existing_mineru_task_id,
+                    on_task_submitted=_save_mineru_task_id,
+                    on_progress=on_progress,
+                )
+            content = result["md_content"]
+            middle_json_str = result["middle_json"]
         else:
             # 解析请求独立限流；排队与请求期间不占用数据库连接，响应后即释放令牌。
             limiter = get_limiter("mineru_parse", get_config().mineru.queue_width)
@@ -201,7 +245,7 @@ async def parse_file(
         stmt = (
             update(File)
             .where(File.file_id == file_id)
-            .values(end_parsing_time=datetime.now())
+            .values(end_parsing_time=datetime.now(), mineru_task_id=None)
         )
         await session.execute(stmt)
         await session.commit()
@@ -215,6 +259,20 @@ async def parse_file(
         return content, middle_json_str
 
     except Exception as e:
+        if isinstance(e, MineruTaskTerminalError):
+            try:
+                await session.execute(
+                    update(File)
+                    .where(File.file_id == file_id)
+                    .values(mineru_task_id=None)
+                )
+                await session.commit()
+            except Exception as clear_exc:
+                logger.warning(
+                    "清理终态失败的 mineru_task_id 失败: file_id={}, error={}",
+                    file_id,
+                    clear_exc,
+                )
         await mark_file_failed(session, file_id, "parsing_failed", e)
         logger.error("文件解析失败: {}, 错误: {}", file_id, e)
         raise

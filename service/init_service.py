@@ -217,6 +217,7 @@ async def init_database() -> None:
             ("files", "config_snapshot", "JSON NULL"),
             ("extraction_result", "field_version", "INT NULL"),
             ("analysis_result", "rule_version", "INT NULL"),
+            ("files", "mineru_task_id", "VARCHAR(128) NULL"),
         ]
         for table_name, column_name, column_type in migrations:
             result = await conn.execute(

@@ -613,3 +613,40 @@ def test_update_rejects_invalid_secret_operations(
             changes={},
             secrets={secret_path: operation},
         )
+
+
+def test_update_mineru_async_settings_and_validate_poll_interval(config_path: Path):
+    service = SettingsService(config_path)
+    initial = service.read_public_config()
+    assert initial["config"]["mineru"]["request_mode"] == "sync"
+
+    updated = service.update_config(
+        base_version=initial["version"],
+        changes={
+            "mineru": {
+                "request_mode": "async",
+                "parse_timeout": 120,
+                "submit_timeout": 30,
+                "poll_interval": 1.5,
+                "poll_timeout": 10,
+                "result_timeout": 90,
+                "poll_max_consecutive_errors": 3,
+            }
+        },
+        secrets={},
+    )
+
+    mineru_cfg = updated["config"]["mineru"]
+    assert mineru_cfg["request_mode"] == "async"
+    assert mineru_cfg["submit_timeout"] == 30
+    assert mineru_cfg["poll_interval"] == 1.5
+    assert mineru_cfg["poll_timeout"] == 10
+    assert mineru_cfg["result_timeout"] == 90
+    assert mineru_cfg["poll_max_consecutive_errors"] == 3
+
+    with pytest.raises(ConfigFieldError, match="poll_interval"):
+        service.update_config(
+            base_version=updated["version"],
+            changes={"mineru": {"parse_timeout": 5, "poll_interval": 10}},
+            secrets={},
+        )

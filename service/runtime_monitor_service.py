@@ -140,7 +140,7 @@ def _mineru_record(raw: dict, limit: int) -> dict:
         "connected": True,
         "constraints": ["global_pipeline"],
         "tasks": list(item.get("holders", [])),
-        "note": "同时打向 MinerU 的解析请求上限；响应后释放令牌，下游阶段继续推进。",
+        "note": "同时在 MinerU 端活跃的解析任务上限；解析完成取回结果后释放令牌，下游阶段继续推进。",
     }
 
 

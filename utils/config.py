@@ -87,12 +87,24 @@ class ServerConfig(BaseModel):
 
 class MineruConfig(BaseModel):
     default_parser: Literal["mineru", "pymupdf"] = "mineru"
+    request_mode: Literal["sync", "async"] = "sync"
     base_url: str = "http://localhost:8888"
     backend: str = "vllm-async-engine"
     queue_width: int = Field(1, ge=1)
     pymupdf_queue_width: int = Field(4, ge=1)
     parse_timeout: int = Field(300, ge=1)
+    submit_timeout: int = Field(60, ge=1)
+    poll_interval: float = Field(2.0, gt=0)
+    poll_timeout: int = Field(15, ge=1)
+    result_timeout: int = Field(120, ge=1)
+    poll_max_consecutive_errors: int = Field(5, ge=1)
     max_file_size: int = Field(104857600, ge=1)
+
+    @model_validator(mode="after")
+    def validate_async_polling(self) -> "MineruConfig":
+        if self.poll_interval > self.parse_timeout:
+            raise ValueError("poll_interval 不能大于 parse_timeout")
+        return self
 
 
 class ChunkingConfig(BaseModel):

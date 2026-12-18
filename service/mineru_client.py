@@ -1,14 +1,560 @@
-"""MinerU 解析客户端：调用 MinerU 服务解析 PDF 文件。"""
+"""MinerU 解析客户端：调用 MinerU 服务解析 PDF 文件（支持同步与异步任务模式）。"""
 
 from __future__ import annotations
 
+import asyncio
+import inspect
+import io
 import json
-from typing import Dict, Optional
+import time
+import zipfile
+from pathlib import Path
+from typing import Any, Callable, Dict, Optional
 
 import httpx
 from loguru import logger
 
 from utils.config import get_config
+
+
+class MineruTaskTerminalError(RuntimeError):
+    """远端 MinerU 任务已进入不可续接的终态（如 404 不存在、failed、cancelled 或 4xx）。"""
+
+
+_ACTIVE_STATES = {
+    "pending",
+    "queued",
+    "processing",
+    "running",
+    "started",
+    "waiting",
+    "waiting-file",
+}
+_COMPLETED_STATES = {"completed", "success", "succeeded", "finished", "done"}
+_FAILED_STATES = {"failed", "failure", "error", "cancelled", "canceled"}
+_RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
+_SUBMIT_RETRY_DELAYS = (1.0, 2.0)
+_RESULT_RETRY_DELAYS = (1.0, 2.0)
+_LOG_HEARTBEAT_SECONDS = 30.0
+
+
+def _build_parse_form_data(
+    file_id: Optional[str],
+    max_parse_pages: Optional[int],
+    backend: Optional[str],
+) -> Dict[str, str]:
+    """构造 MinerU /file_parse 与 /tasks 共用的表单参数。"""
+    end_page_id = str(max_parse_pages - 1) if max_parse_pages else "99999"
+    data: Dict[str, str] = {
+        "return_middle_json": "true",
+        "return_model_output": "false",
+        "return_md": "true",
+        "return_images": "false",
+        "response_format_zip": "false",
+        "start_page_id": "0",
+        "end_page_id": end_page_id,
+        "parse_method": "auto",
+        "lang_list": "ch",
+        "output_dir": f"./{file_id}" if file_id else ".",
+    }
+    clean_backend = (backend or "").strip()
+    if clean_backend:
+        data["backend"] = clean_backend
+    return data
+
+
+def _stringify_middle_json(middle_json_raw: Any) -> str:
+    """将 middle_json 统一规范化为 JSON 字符串。"""
+    if middle_json_raw and not isinstance(middle_json_raw, str):
+        return json.dumps(middle_json_raw, ensure_ascii=False)
+    return middle_json_raw or ""
+
+
+def _extract_parse_result(payload: Any) -> Dict[str, str]:
+    """从 MinerU 返回 JSON 中提取 md_content 和 middle_json。"""
+    if not isinstance(payload, dict):
+        return {"md_content": "", "middle_json": ""}
+
+    results = payload.get("results")
+    if isinstance(results, dict) and results:
+        first_result = next(iter(results.values()), {})
+        if isinstance(first_result, dict):
+            return {
+                "md_content": first_result.get("md_content", "") or "",
+                "middle_json": _stringify_middle_json(first_result.get("middle_json")),
+            }
+
+    # 顶层兜底（兼容部分包装器或任务结果结构）
+    if "md_content" in payload or "middle_json" in payload:
+        return {
+            "md_content": payload.get("md_content", "") or "",
+            "middle_json": _stringify_middle_json(payload.get("middle_json")),
+        }
+
+    return {"md_content": "", "middle_json": ""}
+
+
+def _extract_parse_result_from_zip(raw_bytes: bytes) -> Dict[str, str]:
+    """从 MinerU 返回的 ZIP 压缩包中提取首个 .md 与 middle_json。"""
+    md_content = ""
+    middle_json_str = ""
+    with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+        names = [n for n in zf.namelist() if not n.endswith("/")]
+        md_name = next((n for n in names if n.lower().endswith(".md")), None)
+        middle_name = next(
+            (
+                n
+                for n in names
+                if n.lower().endswith("_middle.json")
+                or Path(n).name.lower() == "middle.json"
+            ),
+            None,
+        )
+        if md_name:
+            md_content = zf.read(md_name).decode("utf-8", errors="replace")
+        if middle_name:
+            middle_json_str = zf.read(middle_name).decode("utf-8", errors="replace")
+    return {
+        "md_content": md_content,
+        "middle_json": middle_json_str,
+    }
+
+
+def _parse_response_payload(resp: Any) -> Dict[str, str]:
+    """自动识别 JSON / ZIP 响应并提取解析结果（兼容轻量测试 FakeResponse）。"""
+    headers = getattr(resp, "headers", None) or {}
+    content_type = ""
+    if hasattr(headers, "get"):
+        content_type = str(headers.get("content-type", "") or "").lower()
+    raw_content = getattr(resp, "content", None)
+    is_zip = "zip" in content_type or (
+        isinstance(raw_content, (bytes, bytearray)) and bytes(raw_content).startswith(b"PK\x03\x04")
+    )
+    if is_zip and isinstance(raw_content, (bytes, bytearray)):
+        return _extract_parse_result_from_zip(bytes(raw_content))
+    return _extract_parse_result(resp.json())
+
+
+def _extract_task_id(payload: Any) -> str:
+    if not isinstance(payload, dict):
+        return ""
+    value = payload.get("task_id") or payload.get("id") or ""
+    return str(value).strip()
+
+
+def _extract_task_status(payload: Any) -> str:
+    if not isinstance(payload, dict):
+        return ""
+    value = payload.get("status") or payload.get("state") or ""
+    return str(value).strip().lower()
+
+
+def _extract_task_error(payload: Any) -> str:
+    if not isinstance(payload, dict):
+        return "未知错误"
+    for key in ("error", "error_message", "detail", "message"):
+        val = payload.get(key)
+        if val:
+            return str(val)
+    return "未知错误"
+
+
+async def _invoke_callback(cb: Optional[Callable[..., Any]], *args: Any) -> None:
+    if cb is None:
+        return
+    result = cb(*args)
+    if inspect.isawaitable(result):
+        await result
+
+
+async def _parse_pdf_sync(
+    *,
+    file_name: str,
+    file_content: bytes,
+    file_id: Optional[str],
+    base_url: str,
+    timeout: int,
+    max_parse_pages: Optional[int],
+    backend: Optional[str],
+) -> Dict[str, str]:
+    """同步调用 MinerU POST /file_parse 解析 PDF。"""
+    url = f"{base_url.rstrip('/')}/file_parse"
+    files = {"files": (file_name, file_content, "application/pdf")}
+    data = _build_parse_form_data(file_id, max_parse_pages, backend)
+
+    page_limit = f"前 {max_parse_pages} 页" if max_parse_pages else "全部页"
+    logger.info("调用 MinerU 同步解析: file_name={}, page_limit={}", file_name, page_limit)
+
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        resp = await client.post(url, files=files, data=data)
+        resp.raise_for_status()
+        return _parse_response_payload(resp)
+
+
+async def _submit_async_task(
+    client: httpx.AsyncClient,
+    *,
+    base_url: str,
+    file_name: str,
+    file_content: bytes,
+    file_id: Optional[str],
+    max_parse_pages: Optional[int],
+    backend: Optional[str],
+    submit_timeout: int,
+) -> str:
+    """向 MinerU POST /tasks 提交异步解析任务，返回 task_id。"""
+    submit_url = f"{base_url.rstrip('/')}/tasks"
+    data = _build_parse_form_data(file_id, max_parse_pages, backend)
+    max_attempts = len(_SUBMIT_RETRY_DELAYS) + 1
+
+    for attempt in range(1, max_attempts + 1):
+        files = {"files": (file_name, file_content, "application/pdf")}
+        try:
+            resp = await client.post(
+                submit_url,
+                files=files,
+                data=data,
+                timeout=submit_timeout,
+            )
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            if attempt >= max_attempts:
+                raise RuntimeError(f"提交 MinerU 异步任务连接失败: {exc}") from exc
+            delay = _SUBMIT_RETRY_DELAYS[attempt - 1]
+            logger.warning(
+                "提交 MinerU 异步任务建连异常，{}s 后重试 ({}/{}): file_name={}, error={}",
+                delay,
+                attempt,
+                max_attempts,
+                file_name,
+                exc,
+            )
+            await asyncio.sleep(delay)
+            continue
+
+        if resp.status_code in (429, 503):
+            if attempt >= max_attempts:
+                resp.raise_for_status()
+            delay = _SUBMIT_RETRY_DELAYS[attempt - 1]
+            logger.warning(
+                "MinerU 异步任务提交返回 HTTP {}，{}s 后重试 ({}/{}): file_name={}",
+                resp.status_code,
+                delay,
+                attempt,
+                max_attempts,
+                file_name,
+            )
+            await asyncio.sleep(delay)
+            continue
+
+        if 400 <= resp.status_code < 500:
+            body_preview = getattr(resp, "text", "") or ""
+            raise MineruTaskTerminalError(
+                f"提交 MinerU 异步任务被拒绝 (HTTP {resp.status_code}): {body_preview[:300]}"
+            )
+
+        resp.raise_for_status()
+        payload = resp.json()
+        task_id = _extract_task_id(payload)
+        if not task_id:
+            raise RuntimeError(f"MinerU /tasks 未返回 task_id: {payload}")
+        return task_id
+
+    raise RuntimeError("提交 MinerU 异步任务失败：重试耗尽")
+
+
+async def _fetch_async_result(
+    client: httpx.AsyncClient,
+    *,
+    base_url: str,
+    task_id: str,
+    result_timeout: int,
+) -> Dict[str, str]:
+    """幂等拉取 MinerU GET /tasks/{task_id}/result 解析结果。"""
+    result_url = f"{base_url.rstrip('/')}/tasks/{task_id}/result"
+    max_attempts = len(_RESULT_RETRY_DELAYS) + 1
+
+    for attempt in range(1, max_attempts + 1):
+        try:
+            resp = await client.get(result_url, timeout=result_timeout)
+        except httpx.HTTPError as exc:
+            if attempt >= max_attempts:
+                raise RuntimeError(
+                    f"拉取 MinerU 异步结果失败 (task_id={task_id}): {exc}"
+                ) from exc
+            delay = _RESULT_RETRY_DELAYS[attempt - 1]
+            logger.warning(
+                "拉取 MinerU 异步结果网络异常，{}s 后重试 ({}/{}): task_id={}, error={}",
+                delay,
+                attempt,
+                max_attempts,
+                task_id,
+                exc,
+            )
+            await asyncio.sleep(delay)
+            continue
+
+        if resp.status_code == 404:
+            raise MineruTaskTerminalError(
+                f"MinerU 异步任务结果不存在或已过期 (task_id={task_id}, HTTP 404)"
+            )
+
+        if resp.status_code in _RETRYABLE_STATUS_CODES:
+            if attempt >= max_attempts:
+                resp.raise_for_status()
+            delay = _RESULT_RETRY_DELAYS[attempt - 1]
+            logger.warning(
+                "拉取 MinerU 异步结果返回 HTTP {}，{}s 后重试 ({}/{}): task_id={}",
+                resp.status_code,
+                delay,
+                attempt,
+                max_attempts,
+                task_id,
+            )
+            await asyncio.sleep(delay)
+            continue
+
+        if 400 <= resp.status_code < 500:
+            body_preview = getattr(resp, "text", "") or ""
+            raise MineruTaskTerminalError(
+                f"拉取 MinerU 异步结果失败 (task_id={task_id}, HTTP {resp.status_code}): {body_preview[:300]}"
+            )
+
+        resp.raise_for_status()
+        return _parse_response_payload(resp)
+
+    raise RuntimeError(f"拉取 MinerU 异步结果失败：重试耗尽 (task_id={task_id})")
+
+
+async def _probe_resume_task(
+    client: httpx.AsyncClient,
+    *,
+    base_url: str,
+    resume_task_id: str,
+    poll_timeout: float,
+) -> tuple[str, Optional[Dict[str, str]]]:
+    """探测已有 task_id 的远端状态，返回 ('completed'|'active'|'miss', 可选结果)。"""
+    status_url = f"{base_url.rstrip('/')}/tasks/{resume_task_id}"
+    resp = await client.get(status_url, timeout=poll_timeout)
+
+    if resp.status_code in (404, 422):
+        logger.info(
+            "MinerU 旧任务已失效 (HTTP {})，将重新提交: task_id={}",
+            resp.status_code,
+            resume_task_id,
+        )
+        return "miss", None
+
+    if resp.status_code >= 500 or resp.status_code in _RETRYABLE_STATUS_CODES:
+        resp.raise_for_status()
+
+    if 400 <= resp.status_code < 500:
+        logger.info(
+            "MinerU 旧任务状态不可续接 (HTTP {})，将重新提交: task_id={}",
+            resp.status_code,
+            resume_task_id,
+        )
+        return "miss", None
+
+    resp.raise_for_status()
+    payload = resp.json()
+    status = _extract_task_status(payload)
+    if status in _COMPLETED_STATES:
+        logger.info("MinerU 旧任务已完成，直接拉取结果: task_id={}", resume_task_id)
+        return "completed", None
+    if status in _FAILED_STATES:
+        logger.info(
+            "MinerU 旧任务已失败 ({})，将重新提交: task_id={}",
+            status,
+            resume_task_id,
+        )
+        return "miss", None
+
+    logger.info(
+        "MinerU 旧任务仍在处理中 ({})，继续轮询: task_id={}",
+        status or "unknown",
+        resume_task_id,
+    )
+    return "active", None
+
+
+async def _parse_pdf_async(
+    *,
+    file_name: str,
+    file_content: bytes,
+    file_id: Optional[str],
+    base_url: str,
+    timeout: int,
+    max_parse_pages: Optional[int],
+    backend: Optional[str],
+    submit_timeout: int,
+    poll_interval: float,
+    poll_timeout: int,
+    result_timeout: int,
+    poll_max_consecutive_errors: int,
+    resume_task_id: Optional[str] = None,
+    on_task_submitted: Optional[Callable[[str], Any]] = None,
+    on_progress: Optional[Callable[[str, str], Any]] = None,
+) -> Dict[str, str]:
+    """异步调用 MinerU：提交 /tasks → 轮询 /tasks/{id} → 拉取 /tasks/{id}/result。"""
+    deadline = time.monotonic() + timeout
+    page_limit = f"前 {max_parse_pages} 页" if max_parse_pages else "全部页"
+    logger.info(
+        "调用 MinerU 异步解析: file_name={}, page_limit={}, resume_task_id={}",
+        file_name,
+        page_limit,
+        resume_task_id or "-",
+    )
+
+    async with httpx.AsyncClient(timeout=poll_timeout) as client:
+        task_id: Optional[str] = None
+
+        if resume_task_id:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"MinerU 异步解析超时 (task_id={resume_task_id}, timeout={timeout}s)"
+                )
+            probe_outcome, _ = await _probe_resume_task(
+                client,
+                base_url=base_url,
+                resume_task_id=resume_task_id,
+                poll_timeout=min(float(poll_timeout), remaining),
+            )
+            if probe_outcome == "completed":
+                return await _fetch_async_result(
+                    client,
+                    base_url=base_url,
+                    task_id=resume_task_id,
+                    result_timeout=result_timeout,
+                )
+            if probe_outcome == "active":
+                task_id = resume_task_id
+
+        if not task_id:
+            task_id = await _submit_async_task(
+                client,
+                base_url=base_url,
+                file_name=file_name,
+                file_content=file_content,
+                file_id=file_id,
+                max_parse_pages=max_parse_pages,
+                backend=backend,
+                submit_timeout=submit_timeout,
+            )
+            logger.info("MinerU 异步任务已提交: file_name={}, task_id={}", file_name, task_id)
+            await _invoke_callback(on_task_submitted, task_id)
+
+        status_url = f"{base_url.rstrip('/')}/tasks/{task_id}"
+        consecutive_errors = 0
+        last_status: Optional[str] = None
+        last_log_at = time.monotonic()
+
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"MinerU 异步解析超时 (task_id={task_id}, timeout={timeout}s)"
+                )
+
+            sleep_seconds = (
+                min(poll_interval * consecutive_errors, 10.0)
+                if consecutive_errors > 0
+                else poll_interval
+            )
+            await asyncio.sleep(min(sleep_seconds, remaining))
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"MinerU 异步解析超时 (task_id={task_id}, timeout={timeout}s)"
+                )
+
+            try:
+                resp = await client.get(
+                    status_url,
+                    timeout=min(float(poll_timeout), remaining),
+                )
+            except httpx.HTTPError as exc:
+                consecutive_errors += 1
+                logger.warning(
+                    "查询 MinerU 异步状态网络异常 ({}/{}): task_id={}, error={}",
+                    consecutive_errors,
+                    poll_max_consecutive_errors,
+                    task_id,
+                    exc,
+                )
+                if consecutive_errors >= poll_max_consecutive_errors:
+                    raise RuntimeError(
+                        f"查询 MinerU 任务状态连续异常达 {consecutive_errors} 次 "
+                        f"(task_id={task_id}): {exc}"
+                    ) from exc
+                continue
+
+            if resp.status_code in _RETRYABLE_STATUS_CODES:
+                consecutive_errors += 1
+                logger.warning(
+                    "查询 MinerU 异步状态返回 HTTP {} ({}/{}): task_id={}",
+                    resp.status_code,
+                    consecutive_errors,
+                    poll_max_consecutive_errors,
+                    task_id,
+                )
+                if consecutive_errors >= poll_max_consecutive_errors:
+                    raise RuntimeError(
+                        f"查询 MinerU 任务状态连续返回 HTTP {resp.status_code} 达 "
+                        f"{consecutive_errors} 次 (task_id={task_id})"
+                    )
+                continue
+
+            if resp.status_code == 404 or (400 <= resp.status_code < 500):
+                body_preview = getattr(resp, "text", "") or ""
+                raise MineruTaskTerminalError(
+                    f"MinerU 异步任务不可用 (task_id={task_id}, HTTP {resp.status_code}): "
+                    f"{body_preview[:300]}"
+                )
+
+            resp.raise_for_status()
+            consecutive_errors = 0
+
+            payload = resp.json()
+            status = _extract_task_status(payload)
+            if status in _COMPLETED_STATES:
+                logger.info("MinerU 异步解析完成: file_name={}, task_id={}", file_name, task_id)
+                break
+
+            if status in _FAILED_STATES:
+                err_msg = _extract_task_error(payload)
+                raise MineruTaskTerminalError(
+                    f"MinerU 异步任务失败 (task_id={task_id}, status={status}): {err_msg}"
+                )
+
+            now = time.monotonic()
+            active_status = status or "processing"
+            if active_status != last_status or (now - last_log_at) >= _LOG_HEARTBEAT_SECONDS:
+                logger.info(
+                    "MinerU 异步解析进行中: file_name={}, task_id={}, status={}",
+                    file_name,
+                    task_id,
+                    active_status,
+                )
+                last_status = active_status
+                last_log_at = now
+                if on_progress is not None:
+                    try:
+                        await _invoke_callback(on_progress, task_id, active_status)
+                    except Exception as cb_exc:
+                        logger.warning(
+                            "MinerU 异步进度回调异常 (task_id={}): {}",
+                            task_id,
+                            cb_exc,
+                        )
+
+        return await _fetch_async_result(
+            client,
+            base_url=base_url,
+            task_id=task_id,
+            result_timeout=result_timeout,
+        )
 
 
 async def parse_pdf(
@@ -19,68 +565,54 @@ async def parse_pdf(
     base_url: Optional[str] = None,
     timeout: Optional[int] = None,
     max_parse_pages: Optional[int] = None,
+    request_mode: Optional[str] = None,
+    backend: Optional[str] = None,
+    submit_timeout: Optional[int] = None,
+    poll_interval: Optional[float] = None,
+    poll_timeout: Optional[int] = None,
+    result_timeout: Optional[int] = None,
+    poll_max_consecutive_errors: Optional[int] = None,
+    resume_task_id: Optional[str] = None,
+    on_task_submitted: Optional[Callable[[str], Any]] = None,
+    on_progress: Optional[Callable[[str, str], Any]] = None,
 ) -> Dict[str, str]:
-    """调用 MinerU 服务解析 PDF 文件。
-
-    请求方式: POST {base_url}/file_parse
-    - files: multipart 文件上传
-    - data: 表单参数
-
-    Args:
-        file_name: 文件名。
-        file_content: 文件二进制内容。
-        base_url: MinerU 服务地址，默认从配置读取。
-        timeout: 超时秒数，默认从配置读取。
-        max_parse_pages: 最大解析页数；为空时解析全部页。
-
-    Returns:
-        包含 md_content 和 middle_json 的字典。
-    """
+    """调用 MinerU 服务解析 PDF 文件，按配置在 sync / async 两种请求模式间分流。"""
     cfg = get_config().mineru
-    base_url = base_url or cfg.base_url
-    timeout = timeout or cfg.parse_timeout
+    effective_base_url = base_url or cfg.base_url
+    effective_timeout = timeout or cfg.parse_timeout
+    effective_backend = cfg.backend if backend is None else backend
     if max_parse_pages is not None and max_parse_pages <= 0:
         max_parse_pages = None
 
-    url = f"{base_url.rstrip('/')}/file_parse"
+    effective_mode = (request_mode or getattr(cfg, "request_mode", "sync") or "sync").strip().lower()
+    if effective_mode == "async":
+        return await _parse_pdf_async(
+            file_name=file_name,
+            file_content=file_content,
+            file_id=file_id,
+            base_url=effective_base_url,
+            timeout=effective_timeout,
+            max_parse_pages=max_parse_pages,
+            backend=effective_backend,
+            submit_timeout=submit_timeout or getattr(cfg, "submit_timeout", 60),
+            poll_interval=poll_interval if poll_interval is not None else getattr(cfg, "poll_interval", 2.0),
+            poll_timeout=poll_timeout or getattr(cfg, "poll_timeout", 15),
+            result_timeout=result_timeout or getattr(cfg, "result_timeout", 120),
+            poll_max_consecutive_errors=(
+                poll_max_consecutive_errors
+                or getattr(cfg, "poll_max_consecutive_errors", 5)
+            ),
+            resume_task_id=resume_task_id,
+            on_task_submitted=on_task_submitted,
+            on_progress=on_progress,
+        )
 
-    files = {"files": (file_name, file_content, "application/pdf")}
-    end_page_id = str(max_parse_pages - 1) if max_parse_pages else "99999"
-    data = {
-        "return_middle_json": "true",
-        "return_model_output": "false",
-        "return_md": "true",
-        "return_images": "false",
-        "start_page_id": "0",
-        "end_page_id": end_page_id,
-        "parse_method": "auto",
-        "lang_list": "ch",
-        "output_dir": f"./{file_id}" if file_id else ".",
-        "backend": cfg.backend,
-    }
-
-    page_limit = f"前 {max_parse_pages} 页" if max_parse_pages else "全部页"
-    logger.info("调用 MinerU 解析: file_name={}, page_limit={}", file_name, page_limit)
-
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        resp = await client.post(url, files=files, data=data)
-        resp.raise_for_status()
-        result = resp.json()
-
-        # 从 results 中提取 md_content 和 middle_json
-        # 响应格式: {"results": {"文件名(无后缀)": {"md_content": "...", "middle_json": "..."}}}
-        results = result.get("results", {})
-        if results:
-            first_result = next(iter(results.values()), {})
-            md_content = first_result.get("md_content", "")
-            middle_json_raw = first_result.get("middle_json")
-            # middle_json 可能是 dict 或 str，统一转为 str 存储
-            if middle_json_raw and not isinstance(middle_json_raw, str):
-                middle_json_str = json.dumps(middle_json_raw, ensure_ascii=False)
-            else:
-                middle_json_str = middle_json_raw or ""
-            return {
-                "md_content": md_content,
-                "middle_json": middle_json_str,
-            }
-        return {"md_content": "", "middle_json": ""}
+    return await _parse_pdf_sync(
+        file_name=file_name,
+        file_content=file_content,
+        file_id=file_id,
+        base_url=effective_base_url,
+        timeout=effective_timeout,
+        max_parse_pages=max_parse_pages,
+        backend=effective_backend,
+    )

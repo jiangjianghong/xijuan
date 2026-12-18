@@ -63,10 +63,22 @@ const SettingsManager = {
                 ],
                 unit: '新建文件类型或上传未指定解析器时的系统默认方案',
             }],
+            ['request_mode', 'MinerU 请求模式', 'select', {
+                options: [
+                    { value: 'sync', label: '同步请求（/file_parse）' },
+                    { value: 'async', label: '异步任务（/tasks 提交并轮询）' },
+                ],
+                unit: '推荐异步模式，避免大文件长连接断连',
+            }],
             ['base_url', '服务地址', 'url'], ['backend', 'MinerU 解析 backend', 'text'],
             ['queue_width', 'MinerU 队列宽度', 'number', { min: 1, unit: '精准解析并发上限' }],
             ['pymupdf_queue_width', 'PyMuPDF 快速解析并发上限', 'number', { min: 1, unit: '本机快速解析并发，受全局文件管线并发约束' }],
-            ['parse_timeout', '解析超时', 'number', { min: 1, unit: '秒' }],
+            ['parse_timeout', '解析超时', 'number', { min: 1, unit: '秒（同步为单次超时，异步为总等待上限）' }],
+            ['submit_timeout', '异步提交超时', 'number', { min: 1, unit: '秒（仅异步模式，上传 PDF 单次请求超时）' }],
+            ['poll_interval', '异步轮询间隔', 'number', { min: 0.5, step: 0.5, unit: '秒（仅异步模式）' }],
+            ['poll_timeout', '状态查询超时', 'number', { min: 1, unit: '秒（仅异步模式，单次查询上限）' }],
+            ['result_timeout', '结果拉取超时', 'number', { min: 1, unit: '秒（仅异步模式，大文档下载上限）' }],
+            ['poll_max_consecutive_errors', '轮询容错次数', 'number', { min: 1, unit: '次（连续网络异常达此次数才判失败）' }],
             ['max_file_size', '单文件上限', 'number', { min: 1, unit: '字节' }],
         ],
         chunking: [

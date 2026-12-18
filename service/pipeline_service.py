@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import time
 from datetime import datetime
@@ -64,6 +65,74 @@ def _sse_event(event: str, data: Dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
+async def _parse_file_with_stream_progress(
+    file_path: str,
+    file_content_bytes: bytes,
+    file_id: str,
+    session: AsyncSession,
+    parser: str | None = None,
+) -> AsyncGenerator[tuple[str, Any], None]:
+    """执行 parse_file 并在异步轮询期间转发 parsing_progress SSE 事件。"""
+    progress_queue: asyncio.Queue[tuple[str, str] | None] = asyncio.Queue()
+
+    async def _on_progress(task_id: str, task_status: str) -> None:
+        await progress_queue.put((task_id, task_status))
+
+    async def _runner() -> tuple[str, str]:
+        try:
+            sig = inspect.signature(parse_file)
+            accepts_on_progress = "on_progress" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in sig.parameters.values()
+            )
+            if accepts_on_progress:
+                return await parse_file(
+                    file_path,
+                    file_content_bytes,
+                    file_id,
+                    session,
+                    parser=parser,
+                    on_progress=_on_progress,
+                )
+            return await parse_file(
+                file_path,
+                file_content_bytes,
+                file_id,
+                session,
+                parser=parser,
+            )
+        finally:
+            await progress_queue.put(None)
+
+    task = asyncio.create_task(_runner())
+    try:
+        while True:
+            item = await progress_queue.get()
+            if item is None:
+                break
+            task_id, task_status = item
+            yield (
+                "event",
+                _sse_event(
+                    "parsing_progress",
+                    {
+                        "file_id": file_id,
+                        "stage": "parsing",
+                        "task_id": task_id,
+                        "task_status": task_status,
+                        "message": f"MinerU 解析状态: {task_status}",
+                    },
+                ),
+            )
+        result = await task
+        yield ("result", result)
+    except BaseException:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        raise
+
+
 _RETRY_STAGES = ("parsing", "tableing", "chunking", "embedding", "extracting", "analyzing")
 
 
@@ -116,9 +185,14 @@ async def run_pipeline_stream(
             "message": "开始 MinerU 解析",
         })
 
-        content, middle_json_str = await parse_file(
+        content, middle_json_str = "", ""
+        async for kind, payload in _parse_file_with_stream_progress(
             file_path, file_content_bytes, file_id, session, parser=parser
-        )
+        ):
+            if kind == "event":
+                yield payload
+            else:
+                content, middle_json_str = payload
         page_mapping = _build_page_mapping_with_metrics(
             file_id, content, middle_json_str
         )
@@ -863,9 +937,14 @@ async def run_from_stage_stream(
                 "message": "开始文档解析",
             })
 
-            content, middle_json_str = await parse_file(
+            content, middle_json_str = "", ""
+            async for kind, payload in _parse_file_with_stream_progress(
                 orig_name, pdf_bytes, file_id, session, parser=parser
-            )
+            ):
+                if kind == "event":
+                    yield payload
+                else:
+                    content, middle_json_str = payload
             page_mapping = _build_page_mapping_with_metrics(file_id, content, middle_json_str)
             yield _sse_event("parsing", {
                 "file_id": file_id,
