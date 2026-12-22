@@ -52,6 +52,10 @@ class AnalysisTask(Base):
         DateTime, server_default=func.now(), onupdate=func.now()
     )
 
+    __table_args__ = (
+        Index("ix_analysis_task_status_created", "status", "created_at"),
+    )
+
 
 class AgentConversation(Base):
     """文档研究智能体的持久化会话。"""
@@ -150,6 +154,12 @@ class InvocationLog(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), onupdate=func.now()
+    )
+
+    __table_args__ = (
+        Index("ix_inv_kind_created", "kind", "created_at", "log_id"),
+        Index("ix_inv_status_created", "status", "created_at", "log_id"),
+        Index("ix_inv_type_created", "type_id", "created_at", "log_id"),
     )
 
 
@@ -261,6 +271,9 @@ class File(Base):
 
     __table_args__ = (
         Index("ix_files_type_id", "type_id"),
+        Index("ix_files_progress_create", "progress", "create_time", "file_id"),
+        Index("ix_files_type_progress_create", "type_id", "progress", "create_time", "file_id"),
+        Index("ix_files_create", "create_time", "file_id"),
     )
 
 

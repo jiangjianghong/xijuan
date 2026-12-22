@@ -30,7 +30,7 @@ from utils.milvus_client import MilvusClient
 
 
 # 数据库 schema 版本与初始化锁配置
-CURRENT_SCHEMA_VERSION = 1
+CURRENT_SCHEMA_VERSION = 2
 SCHEMA_VERSION_META_KEY = "schema_version"
 SCHEMA_INIT_LOCK_NAME = "xijuan_schema_init"
 SCHEMA_INIT_LOCK_TIMEOUT = 30
@@ -141,6 +141,14 @@ _INDEX_MIGRATIONS: list[tuple[str, str, str]] = [
     ("analysis_rule", "ix_analysis_rule_type_id", "type_id"),
     ("doc_type", "ix_doc_type_parent_type_id", "parent_type_id"),
     ("doc_type", "ix_doc_type_project_id", "project_id"),
+    # 核心表复合索引（Bug 10）
+    ("files", "ix_files_progress_create", "`progress`, `create_time`, `file_id`"),
+    ("files", "ix_files_type_progress_create", "`type_id`, `progress`, `create_time`, `file_id`"),
+    ("files", "ix_files_create", "`create_time`, `file_id`"),
+    ("invocation_log", "ix_inv_kind_created", "`kind`, `created_at`, `log_id`"),
+    ("invocation_log", "ix_inv_status_created", "`status`, `created_at`, `log_id`"),
+    ("invocation_log", "ix_inv_type_created", "`type_id`, `created_at`, `log_id`"),
+    ("analysis_task", "ix_analysis_task_status_created", "`status`, `created_at`"),
 ]
 
 

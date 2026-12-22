@@ -168,7 +168,9 @@ async def test_outline_endpoint_and_search_share_subtree_boundaries():
 
     class ReadOnlySession:
         async def execute(self, _statement):
-            return SimpleNamespace(scalar_one_or_none=lambda: SimpleNamespace(file_content=content))
+            return SimpleNamespace(
+                one_or_none=lambda: SimpleNamespace(file_content=content, page_mapping=None)
+            )
 
     outline = (await get_file_outline("fixture", ReadOnlySession())).data
     result = (await search_section(content, {"section_pattern": "项目概况", "section_match_type": "exact"}))[0]
@@ -258,7 +260,7 @@ async def test_outline_endpoint_returns_subtree_and_content_page_ranges():
     class ReadOnlySession:
         async def execute(self, _statement):
             return SimpleNamespace(
-                scalar_one_or_none=lambda: SimpleNamespace(
+                one_or_none=lambda: SimpleNamespace(
                     file_content=content,
                     page_mapping=mapping,
                 )

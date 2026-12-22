@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import re
+import time
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, BackgroundTasks, Body, Depends, Form, HTTPException, Query, Request, UploadFile, File
 from fastapi.responses import FileResponse, StreamingResponse
 from loguru import logger
-from sqlalchemy import case, delete, func, select, text
+from sqlalchemy import case, delete, func, select, text, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from logs import log_context
@@ -91,15 +92,24 @@ router = APIRouter(prefix="/file", tags=["file"])
 
 @router.get("/list", response_model=ResponseWrapper)
 async def list_files(
-    page: int = 1,
-    page_size: int = 20,
+    page: int = Query(1, ge=1, le=100000),
+    page_size: int = Query(20, ge=1, le=100),
     status: str = "",
     type_id: str = "",
     db: AsyncSession = Depends(get_db),
 ):
     """分页查询文件列表。可选按 type_id 过滤。"""
-    # 构建基础查询
-    base_query = select(FileModel)
+    # 显式标量列投影，排除 config_snapshot / input_params 等大字段
+    base_query = select(
+        FileModel.file_id,
+        FileModel.file_name,
+        FileModel.file_size,
+        FileModel.progress,
+        FileModel.type_id,
+        FileModel.parser,
+        FileModel.create_time,
+        FileModel.error,
+    )
     count_query = select(func.count(FileModel.file_id))
 
     # 状态筛选
@@ -116,11 +126,15 @@ async def list_files(
     total_result = await db.execute(count_query)
     total = total_result.scalar() or 0
 
-    # 分页查询
+    # 分页查询（追加 file_id 保证翻页顺序稳定）
     offset = (page - 1) * page_size
-    stmt = base_query.order_by(FileModel.create_time.desc()).offset(offset).limit(page_size)
+    stmt = (
+        base_query.order_by(FileModel.create_time.desc(), FileModel.file_id.desc())
+        .offset(offset)
+        .limit(page_size)
+    )
     result = await db.execute(stmt)
-    files = result.scalars().all()
+    files = result.all()
 
     total_pages = (total + page_size - 1) // page_size if total > 0 else 1
 
@@ -133,7 +147,7 @@ async def list_files(
                     file_size=f.file_size,
                     progress=f.progress,
                     type_id=f.type_id or "default",
-                    parser=getattr(f, "parser", None),
+                    parser=f.parser,
                     error=f.error,
                     create_time=f.create_time,
                 )
@@ -162,7 +176,17 @@ PIPELINE_STAGES = ("parsing", "tableing", "chunking", "embedding", "extracting",
 UNGROUPED_KEY = "__ungrouped__"
 
 
-@router.get("/processing", response_model=ResponseWrapper)
+PROCESSING_LIMIT = 500
+
+
+class ProcessingResponseWrapper(ResponseWrapper):
+    """兼容原有 data=list 结构，同时附带 total 与 truncated 元信息。"""
+
+    total: int = 0
+    truncated: bool = False
+
+
+@router.get("/processing", response_model=ProcessingResponseWrapper)
 async def list_processing(
     type_id: str = "",
     db: AsyncSession = Depends(get_db),
@@ -172,7 +196,12 @@ async def list_processing(
     - 不传 type_id：返回全部类型（供「查看全部」弹窗）
     - 传 type_id：只返回该类型（供默认队列块 restore / 轮询）
     LEFT JOIN doc_type 带出 type_name / project_id，供前端显示类型名与跳转。
+    默认最多返回 500 条；超限时 truncated=true 并附带精确 total。
     """
+    base_filter = [FileModel.progress.in_(PROCESSING_STATES)]
+    if type_id:
+        base_filter.append(FileModel.type_id == type_id)
+
     stmt = (
         select(
             FileModel.file_id,
@@ -186,13 +215,26 @@ async def list_processing(
         )
         .select_from(FileModel)
         .join(DocType, FileModel.type_id == DocType.type_id, isouter=True)
-        .where(FileModel.progress.in_(PROCESSING_STATES))
+        .where(*base_filter)
+        .order_by(FileModel.create_time.desc(), FileModel.file_id.desc())
+        .limit(PROCESSING_LIMIT + 1)
     )
-    if type_id:
-        stmt = stmt.where(FileModel.type_id == type_id)
-    stmt = stmt.order_by(FileModel.create_time.desc()).limit(500)
 
     rows = (await db.execute(stmt)).all()
+    truncated = len(rows) > PROCESSING_LIMIT
+    if truncated:
+        rows = rows[:PROCESSING_LIMIT]
+        total = int(
+            (
+                await db.execute(
+                    select(func.count(FileModel.file_id)).where(*base_filter)
+                )
+            ).scalar()
+            or 0
+        )
+    else:
+        total = len(rows)
+
     items = [
         ProcessingItem(
             file_id=r.file_id,
@@ -206,7 +248,7 @@ async def list_processing(
         ).model_dump()
         for r in rows
     ]
-    return ResponseWrapper(data=items)
+    return ProcessingResponseWrapper(data=items, total=total, truncated=truncated)
 
 
 # 失败状态集合：与 progress 状态机一一对应（每个阶段各有一个 *_failed）
@@ -271,17 +313,18 @@ async def _aggregate_token_usage(db: AsyncSession, start: Optional[datetime], en
     }
 
 
-@router.get("/stats", response_model=ResponseWrapper)
-async def file_stats(
-    range: StatsRangeEnum = StatsRangeEnum.D30,
-    db: AsyncSession = Depends(get_db),
-):
-    """处理统计（概览 KPI / 状态分布 / 项目占比 / 类型排行 / 处理趋势 / 阶段耗时）。
+STATS_CACHE_TTL_SECONDS = 30.0
+_stats_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+_stats_inflight_locks: dict[tuple[str, str], asyncio.Lock] = {}
 
-    不受顶部项目、文档类型选择器影响（统计全部类型），但**受 `range` 时间窗口约束**：
-    窗口按 `files.create_time` 过滤，且**统一作用于全部 6 组指标**，不只是趋势图。
-    共 4 条聚合查询（状态分布、类型×项目、趋势、阶段耗时），无 N+1。
-    """
+
+def clear_file_stats_cache() -> None:
+    """清空 /file/stats 进程内缓存与 singleflight 锁（供测试或运维调用）。"""
+    _stats_cache.clear()
+    _stats_inflight_locks.clear()
+
+
+async def _compute_file_stats(range: StatsRangeEnum, db: AsyncSession) -> dict[str, Any]:
     now = datetime.now()
     start, end, granularity = resolve_stats_range(range.value, now)
 
@@ -457,21 +500,48 @@ async def file_stats(
         project_count=len(by_project),
     )
 
-    return ResponseWrapper(
-        data=FileStatsResponse(
-            overview=overview,
-            status_distribution=status_distribution,
-            by_project=by_project,
-            by_type=by_type,
-            trend=trend,
-            stage_durations=stage_durations,
-            token_usage=token_usage,
-            range=range,
-            granularity=granularity,
-            start_time=start,
-            end_time=end or now,
-        ).model_dump()
-    )
+    return FileStatsResponse(
+        overview=overview,
+        status_distribution=status_distribution,
+        by_project=by_project,
+        by_type=by_type,
+        trend=trend,
+        stage_durations=stage_durations,
+        token_usage=token_usage,
+        range=range,
+        granularity=granularity,
+        start_time=start,
+        end_time=end or now,
+    ).model_dump()
+
+
+@router.get("/stats", response_model=ResponseWrapper)
+async def file_stats(
+    range: StatsRangeEnum = StatsRangeEnum.D30,
+    db: AsyncSession = Depends(get_db),
+):
+    """处理统计（概览 KPI / 状态分布 / 项目占比 / 类型排行 / 处理趋势 / 阶段耗时）。
+
+    不受顶部项目、文档类型选择器影响（统计全部类型），但**受 `range` 时间窗口约束**：
+    窗口按 `files.create_time` 过滤，且**统一作用于全部 6 组指标**，不只是趋势图。
+    按 `(range, type_id)` 提供 30s 进程内 TTL 缓存 + asyncio.Lock singleflight 防击穿。
+    """
+    cache_key = (range.value, "")
+    now_mono = time.monotonic()
+    cached = _stats_cache.get(cache_key)
+    if cached is not None and cached[0] > now_mono:
+        return ResponseWrapper(data=cached[1])
+
+    lock = _stats_inflight_locks.setdefault(cache_key, asyncio.Lock())
+    async with lock:
+        now_mono = time.monotonic()
+        cached = _stats_cache.get(cache_key)
+        if cached is not None and cached[0] > now_mono:
+            return ResponseWrapper(data=cached[1])
+
+        data = await _compute_file_stats(range, db)
+        _stats_cache[cache_key] = (time.monotonic() + STATS_CACHE_TTL_SECONDS, data)
+        return ResponseWrapper(data=data)
 
 
 @router.post("/context_query", response_model=ResponseWrapper)
@@ -844,10 +914,19 @@ async def parse_file(
 
 @router.get("/{file_id}/status", response_model=ResponseWrapper)
 async def get_file_status(file_id: str, db: AsyncSession = Depends(get_db)):
-    """查询文件处理进度。"""
-    stmt = select(FileModel).where(FileModel.file_id == file_id)
+    """查询文件处理进度。仅投影标量列，避免拉取 config_snapshot / input_params。"""
+    stmt = select(
+        FileModel.file_id,
+        FileModel.file_name,
+        FileModel.file_size,
+        FileModel.progress,
+        FileModel.type_id,
+        FileModel.error,
+        FileModel.create_time,
+        FileModel.updated_at,
+    ).where(FileModel.file_id == file_id)
     result = await db.execute(stmt)
-    file_record = result.scalar_one_or_none()
+    file_record = result.one_or_none()
 
     if not file_record:
         raise HTTPException(status_code=404, detail="文件不存在")
@@ -1213,9 +1292,16 @@ async def retry_analyzing(
 
 
 @router.get("/{file_id}/tables", response_model=ResponseWrapper)
-async def get_file_tables(file_id: str, db: AsyncSession = Depends(get_db)):
-    """获取文件表格列表。"""
+async def get_file_tables(
+    file_id: str,
+    page: Optional[int] = Query(None, ge=1, le=100000),
+    page_size: Optional[int] = Query(None, ge=1, le=500),
+    db: AsyncSession = Depends(get_db),
+):
+    """获取文件表格列表；可选传齐 page + page_size 分页，不传保持全量返回。"""
     stmt = select(FileTable).where(FileTable.file_id == file_id).order_by(FileTable.table_index)
+    if page is not None and page_size is not None:
+        stmt = stmt.offset((page - 1) * page_size).limit(page_size)
     result = await db.execute(stmt)
     tables = result.scalars().all()
 
@@ -1235,9 +1321,16 @@ async def get_file_tables(file_id: str, db: AsyncSession = Depends(get_db)):
 
 
 @router.get("/{file_id}/chunks", response_model=ResponseWrapper)
-async def get_file_chunks(file_id: str, db: AsyncSession = Depends(get_db)):
-    """获取文件分块列表。"""
+async def get_file_chunks(
+    file_id: str,
+    page: Optional[int] = Query(None, ge=1, le=100000),
+    page_size: Optional[int] = Query(None, ge=1, le=500),
+    db: AsyncSession = Depends(get_db),
+):
+    """获取文件分块列表；可选传齐 page + page_size 分页，不传保持全量返回。"""
     stmt = select(FileChunk).where(FileChunk.file_id == file_id).order_by(FileChunk.chunk_index)
+    if page is not None and page_size is not None:
+        stmt = stmt.offset((page - 1) * page_size).limit(page_size)
     result = await db.execute(stmt)
     chunks = result.scalars().all()
 
@@ -1269,7 +1362,9 @@ async def recompute_page_mapping(file_id: str, db: AsyncSession = Depends(get_db
     if not file_content or not file_content.file_content:
         raise HTTPException(status_code=404, detail="文件内容不存在")
 
-    mapping = build_page_mapping(file_content.file_content, file_content.middle_json or "")
+    mapping = await asyncio.to_thread(
+        build_page_mapping, file_content.file_content, file_content.middle_json or ""
+    )
     file_content.page_mapping = mapping
     await db.commit()
 
@@ -1283,22 +1378,33 @@ async def recompute_page_mapping(file_id: str, db: AsyncSession = Depends(get_db
 
 
 @router.get("/{file_id}/outline", response_model=ResponseWrapper)
-async def get_file_outline(file_id: str, db: AsyncSession = Depends(get_db)):
+async def get_file_outline(
+    file_id: str,
+    db: AsyncSession = Depends(get_db),
+    include_tree_content: bool = Query(
+        True, description="是否返回含子树的 tree_content；传 false 可显著减少大文档响应体积。"
+    ),
+):
     """获取文件大纲(基于 parse_sections 正则解析的章节列表,含切片后的正文)。
 
     与抽取阶段 search_section 使用的章节口径完全一致 —
     前端看到什么 = 抽取时能匹配到什么。文件不存在或内容为空 → 返回空列表(非 404),
     与 /tables、/chunks 行为一致。
     """
-    stmt = select(FileContent).where(FileContent.file_id == file_id)
+    if not isinstance(include_tree_content, bool):
+        include_tree_content = bool(getattr(include_tree_content, "default", True))
+
+    stmt = select(FileContent.file_content, FileContent.page_mapping).where(
+        FileContent.file_id == file_id
+    )
     result = await db.execute(stmt)
-    file_content = result.scalar_one_or_none()
+    file_content = result.one_or_none()
 
     if not file_content or not file_content.file_content:
         return ResponseWrapper(data=[])
 
     content = file_content.file_content
-    page_mapping = getattr(file_content, "page_mapping", None) or []
+    page_mapping = file_content.page_mapping or []
     sections = parse_sections(content)
 
     items = []
@@ -1321,24 +1427,24 @@ async def get_file_outline(file_id: str, db: AsyncSession = Depends(get_db)):
                 content_start_page = max(start_page, min(content_start_page, end_page))
                 content_end_page = max(content_start_page, min(content_end_page, end_page))
 
-        items.append(
-            {
-                "index": s.index,
-                "number": s.number,
-                "title": s.title,
-                "level": s.level,
-                "numbered": s.numbered,
-                "content": content[s.start_pos:s.end_pos],          # 自身正文（平铺）
-                "tree_content": content[s.start_pos:s.tree_end_pos],  # 含子树
-                "start_pos": s.start_pos,
-                "end_pos": s.end_pos,
-                "tree_end_pos": s.tree_end_pos,
-                "start_page": start_page,
-                "end_page": end_page,
-                "content_start_page": content_start_page,
-                "content_end_page": content_end_page,
-            }
-        )
+        item = {
+            "index": s.index,
+            "number": s.number,
+            "title": s.title,
+            "level": s.level,
+            "numbered": s.numbered,
+            "content": content[s.start_pos:s.end_pos],          # 自身正文（平铺）
+            "start_pos": s.start_pos,
+            "end_pos": s.end_pos,
+            "tree_end_pos": s.tree_end_pos,
+            "start_page": start_page,
+            "end_page": end_page,
+            "content_start_page": content_start_page,
+            "content_end_page": content_end_page,
+        }
+        if include_tree_content:
+            item["tree_content"] = content[s.start_pos:s.tree_end_pos]  # 含子树
+        items.append(item)
 
     return ResponseWrapper(data=items)
 
@@ -1351,9 +1457,11 @@ async def get_file_content_by_page(file_id: str, db: AsyncSession = Depends(get_
     文件不存在/内容为空/无 page_mapping（存量老文件重解析前无 bbox 亦无逐页锚点）
     → 返回空列表（非 404），与 /tables、/chunks、/outline 行为一致。
     """
-    stmt = select(FileContent).where(FileContent.file_id == file_id)
+    stmt = select(FileContent.file_content, FileContent.page_mapping).where(
+        FileContent.file_id == file_id
+    )
     result = await db.execute(stmt)
-    file_content = result.scalar_one_or_none()
+    file_content = result.one_or_none()
 
     if not file_content or not file_content.file_content:
         return ResponseWrapper(data=[])
@@ -1366,12 +1474,12 @@ async def get_file_content_by_page(file_id: str, db: AsyncSession = Depends(get_
 @router.get("/{file_id}/extraction", response_model=ResponseWrapper)
 async def get_extraction_results(file_id: str, db: AsyncSession = Depends(get_db)):
     """获取文件字段提取结果（含字段名称）。"""
-    file_record = (await db.execute(
-        select(FileModel).where(FileModel.file_id == file_id)
+    config_snapshot = (await db.execute(
+        select(FileModel.config_snapshot).where(FileModel.file_id == file_id)
     )).scalar_one_or_none()
     selected_configs = {
         item.get("field_id"): item
-        for item in ((file_record.config_snapshot or {}).get("fields", []) if file_record else [])
+        for item in ((config_snapshot or {}).get("fields", []))
     }
     stmt = (
         select(ExtractionResult, ExtractionField.field_name)
@@ -1413,12 +1521,12 @@ async def get_extraction_results(file_id: str, db: AsyncSession = Depends(get_db
 @router.get("/{file_id}/analysis", response_model=ResponseWrapper)
 async def get_analysis_results(file_id: str, db: AsyncSession = Depends(get_db)):
     """获取文件逻辑分析结果（含规则名称与类型）。"""
-    file_record = (await db.execute(
-        select(FileModel).where(FileModel.file_id == file_id)
+    config_snapshot = (await db.execute(
+        select(FileModel.config_snapshot).where(FileModel.file_id == file_id)
     )).scalar_one_or_none()
     selected_configs = {
         item.get("rule_id"): item
-        for item in ((file_record.config_snapshot or {}).get("rules", []) if file_record else [])
+        for item in ((config_snapshot or {}).get("rules", []))
     }
     stmt = (
         select(AnalysisResult, AnalysisRule.rule_name, AnalysisRule.rule_type)
@@ -1430,14 +1538,25 @@ async def get_analysis_results(file_id: str, db: AsyncSession = Depends(get_db))
     )
     result = await db.execute(stmt)
     rows = result.all()
-    rule_ids = {row.rule_id for row, _name, _type in rows}
+
+    # 仅回查快照未命中的精确 (rule_id, version)，避免拉取全历史版本
+    missing_version_keys: set[tuple[str, int]] = set()
+    for r, _name, _type in rows:
+        selected_config = selected_configs.get(r.rule_id) or {}
+        version = int(r.rule_version or selected_config.get("version") or 1)
+        if not (selected_config and int(selected_config.get("version") or 1) == version):
+            missing_version_keys.add((r.rule_id, version))
     history_rows = (await db.execute(
         select(
             AnalysisRuleVersion.rule_id,
             AnalysisRuleVersion.version,
             AnalysisRuleVersion.config,
-        ).where(AnalysisRuleVersion.rule_id.in_(rule_ids))
-    )).all() if rule_ids else []
+        ).where(
+            tuple_(AnalysisRuleVersion.rule_id, AnalysisRuleVersion.version).in_(
+                sorted(missing_version_keys)
+            )
+        )
+    )).all() if missing_version_keys else []
     history_configs = {
         (rule_id, version): config
         for rule_id, version, config in history_rows

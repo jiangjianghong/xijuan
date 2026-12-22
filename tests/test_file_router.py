@@ -22,7 +22,10 @@ def legacy_stats_db(monkeypatch):
             "estimated_calls": 0,
         }
 
+    module.clear_file_stats_cache()
     monkeypatch.setattr(module, "_aggregate_token_usage", no_token_usage)
+    yield
+    module.clear_file_stats_cache()
 
 
 @pytest.mark.anyio
@@ -217,6 +220,9 @@ async def test_file_stats_aggregation(client: AsyncClient, legacy_stats_db):
         await session.commit()
 
     try:
+        from blue_print.file_router import clear_file_stats_cache
+
+        clear_file_stats_cache()
         resp = await client.get("/file/stats?range=all")
         assert resp.status_code == 200
         data = resp.json()["data"]
@@ -292,6 +298,9 @@ async def test_file_stats_range_scopes_every_metric(client: AsyncClient, legacy_
         await session.commit()
 
     try:
+        from blue_print.file_router import clear_file_stats_cache
+
+        clear_file_stats_cache()
         all_data = (await client.get("/file/stats?range=all")).json()["data"]
         win_data = (await client.get("/file/stats?range=30d")).json()["data"]
 
