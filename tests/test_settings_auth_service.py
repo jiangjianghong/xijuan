@@ -1,15 +1,21 @@
 from __future__ import annotations
 
+import asyncio
+import threading
+import time
 from dataclasses import dataclass
 from types import SimpleNamespace
 
 import pytest
+from argon2 import PasswordHasher
 from pydantic import ValidationError
 
 from service.settings_auth_service import (
+    AUTH_VERIFY_CONCURRENCY,
     AuthenticationError,
     LoginRateLimitedError,
     SettingsAuthService,
+    shutdown_auth_executor,
 )
 from utils.config import SettingsSecurityConfig
 
@@ -171,3 +177,205 @@ def test_unicode_password_authenticates_and_unicode_failures_are_counted():
             service.authenticate("错误密码", "10.0.0.5")
     with pytest.raises(LoginRateLimitedError):
         service.authenticate("错误密码", "10.0.0.5")
+
+
+def test_n01_wrong_login_does_not_block_validate():
+    """回归 N01：错误密码 Argon2id 校验期间，validate() 不被全局锁阻塞。"""
+    clock = FakeClock()
+    encoded = PasswordHasher().hash("real-password")
+    service = SettingsAuthService(
+        username_provider=lambda: "admin",
+        password_provider=lambda: "",
+        password_hash_provider=lambda: encoded,
+        session_minutes_provider=lambda: 30,
+        clock=clock,
+    )
+    token = service.authenticate("real-password", "127.0.0.1", "admin")
+    entered = threading.Event()
+    release = threading.Event()
+    orig_verify = service._hasher.verify
+
+    class _WrappedHasher:
+        def verify(self, hash_value: str, password: str) -> bool:
+            entered.set()
+            release.wait(timeout=2.0)
+            return orig_verify(hash_value, password)
+
+    service._hasher = _WrappedHasher()
+    worker_exc: list[BaseException] = []
+
+    def _run_bad_login() -> None:
+        try:
+            service.authenticate("wrong-password", "10.0.0.99", "admin")
+        except BaseException as exc:  # pragma: no cover - 仅收集预期异常
+            worker_exc.append(exc)
+
+    thread = threading.Thread(target=_run_bad_login)
+    thread.start()
+    try:
+        assert entered.wait(timeout=2.0)
+        start = time.perf_counter()
+        valid = service.validate(token)
+        elapsed_ms = (time.perf_counter() - start) * 1000.0
+    finally:
+        release.set()
+        thread.join(timeout=5.0)
+
+    assert valid is True
+    assert elapsed_ms < 2.0
+    assert worker_exc and isinstance(worker_exc[0], AuthenticationError)
+
+
+def test_password_change_during_verify_rejects_stale_session():
+    """校验期间管理员改密时，阶段 3 必须拒绝签发旧密码会话。"""
+    clock = FakeClock()
+    state = {"hash": PasswordHasher().hash("old-password")}
+    service = SettingsAuthService(
+        username_provider=lambda: "admin",
+        password_provider=lambda: "",
+        password_hash_provider=lambda: state["hash"],
+        session_minutes_provider=lambda: 30,
+        clock=clock,
+    )
+    old_token = service.authenticate("old-password", "127.0.0.1", "admin")
+    new_hash = PasswordHasher().hash("new-password")
+    orig_verify = service._hasher.verify
+
+    class _RaceHasher:
+        def verify(self, hash_value: str, password: str) -> bool:
+            result = orig_verify(hash_value, password)
+            # 模拟阶段 2 校验完成前管理员修改了密码哈希。
+            state["hash"] = new_hash
+            return result
+
+    service._hasher = _RaceHasher()
+    with pytest.raises(AuthenticationError):
+        service.authenticate("old-password", "10.0.0.10", "admin")
+
+    assert service.validate(old_token) is False
+    assert list(service._sessions.keys()) == [service._digest(old_token)]
+    assert service._failures["10.0.0.10"].attempts == 1
+
+
+def test_wrong_username_still_runs_argon2_verify():
+    """即使用户名错误也执行 Argon2id 校验，避免时序枚举。"""
+    encoded = PasswordHasher().hash("real-password")
+    service = SettingsAuthService(
+        username_provider=lambda: "admin",
+        password_provider=lambda: "",
+        password_hash_provider=lambda: encoded,
+        session_minutes_provider=lambda: 30,
+        clock=FakeClock(),
+    )
+    calls = 0
+    orig_verify = service._hasher.verify
+
+    class _CountingHasher:
+        def verify(self, hash_value: str, password: str) -> bool:
+            nonlocal calls
+            calls += 1
+            return orig_verify(hash_value, password)
+
+    service._hasher = _CountingHasher()
+    with pytest.raises(AuthenticationError):
+        service.authenticate("real-password", "10.0.0.11", "not-admin")
+
+    assert calls == 1
+
+
+async def test_authenticate_async_bounds_concurrency_and_uses_dedicated_pool():
+    """20 路并发登录校验严格限制活跃数 <= AUTH_VERIFY_CONCURRENCY 且运行在 argon2 线程。"""
+    encoded = PasswordHasher().hash("real-password")
+    service = SettingsAuthService(
+        username_provider=lambda: "admin",
+        password_provider=lambda: "",
+        password_hash_provider=lambda: encoded,
+        session_minutes_provider=lambda: 30,
+        clock=FakeClock(),
+    )
+    active = 0
+    max_active = 0
+    thread_names: set[str] = set()
+    counter_lock = threading.Lock()
+
+    class _SlowHasher:
+        def verify(self, hash_value: str, password: str) -> bool:
+            nonlocal active, max_active
+            with counter_lock:
+                active += 1
+                max_active = max(max_active, active)
+                thread_names.add(threading.current_thread().name)
+            try:
+                time.sleep(0.05)
+                return False
+            finally:
+                with counter_lock:
+                    active -= 1
+
+    service._hasher = _SlowHasher()
+
+    results = await asyncio.gather(
+        *(service.authenticate_async("wrong", f"10.1.0.{i}", "admin") for i in range(20)),
+        return_exceptions=True,
+    )
+
+    assert len(results) == 20
+    assert all(isinstance(item, AuthenticationError) for item in results)
+    assert max_active <= AUTH_VERIFY_CONCURRENCY
+    assert thread_names and all(name.startswith("argon2") for name in thread_names)
+
+
+async def test_authenticate_async_recreates_executor_after_shutdown():
+    """lifespan 关闭释放线程池后，后续登录校验可自动重建线程池。"""
+    service = make_service(FakeClock())
+    shutdown_auth_executor()
+    token = await service.authenticate_async("admin-password", "127.0.0.1", "admin")
+    assert service.validate(token) is True
+    shutdown_auth_executor()
+
+
+async def test_authenticate_async_queue_timeout_raises_rate_limited():
+    """信号量排队超时后快拒 LoginRateLimitedError 并携带 retry_after。"""
+    service = make_service(FakeClock())
+    service.VERIFY_QUEUE_TIMEOUT = 0.05
+    sem = service._get_async_semaphore()
+    for _ in range(AUTH_VERIFY_CONCURRENCY):
+        await sem.acquire()
+    try:
+        with pytest.raises(LoginRateLimitedError) as exc_info:
+            await service.authenticate_async("admin-password", "10.2.0.1", "admin")
+        assert exc_info.value.retry_after == 1
+    finally:
+        for _ in range(AUTH_VERIFY_CONCURRENCY):
+            sem.release()
+
+
+def test_real_argon2_n01_without_lock_contention():
+    """使用真实 Argon2id 错误校验（不 mock verify），确认锁外校验不阻塞 validate()。"""
+    encoded = PasswordHasher().hash("real-password")
+    service = SettingsAuthService(
+        username_provider=lambda: "admin",
+        password_provider=lambda: "",
+        password_hash_provider=lambda: encoded,
+        session_minutes_provider=lambda: 30,
+        clock=FakeClock(),
+    )
+    token = service.authenticate("real-password", "127.0.0.1", "admin")
+    errors: list[BaseException] = []
+
+    def _run() -> None:
+        try:
+            service.authenticate("wrong-password", "10.3.0.1", "admin")
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=_run)
+    thread.start()
+    time.sleep(0.01)
+    start = time.perf_counter()
+    assert service.validate(token) is True
+    elapsed_ms = (time.perf_counter() - start) * 1000.0
+    thread.join(timeout=5.0)
+
+    assert elapsed_ms < 2.0
+    assert errors and isinstance(errors[0], AuthenticationError)

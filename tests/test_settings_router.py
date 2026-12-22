@@ -1,18 +1,28 @@
 from __future__ import annotations
 
+import asyncio
+import threading
+import time
 from pathlib import Path
 
+import anyio
 import pytest
 import yaml
+from argon2 import PasswordHasher
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from blue_print.settings_router import (
+    auth_router,
     get_settings_auth,
     get_settings_service,
     router,
 )
-from service.settings_auth_service import SettingsAuthService
+from service.settings_auth_service import (
+    AUTH_VERIFY_CONCURRENCY,
+    LoginRateLimitedError,
+    SettingsAuthService,
+)
 from service.settings_service import SettingsService
 from utils import config as config_module
 from utils.config import AppConfig
@@ -182,6 +192,7 @@ async def test_fifth_failed_login_is_rate_limited(settings_client: AsyncClient):
 
     assert [response.status_code for response in responses[:4]] == [401] * 4
     assert responses[4].status_code == 429
+    assert int(responses[4].headers["retry-after"]) >= 1
 
 
 async def test_logout_revokes_session_and_clears_cookie(settings_client: AsyncClient):
@@ -211,3 +222,101 @@ async def test_invalid_config_response_does_not_echo_bad_input(
     assert response.status_code == 500
     assert marker not in response.text
     assert "mineru.queue_width" in response.text
+
+
+async def test_login_queue_overflow_returns_429_with_retry_after(router_dependencies):
+    settings_service, auth_service = router_dependencies
+
+    async def _overloaded(*args, **kwargs):
+        raise LoginRateLimitedError("登录请求过于繁忙，请稍后重试", retry_after=1)
+
+    auth_service.authenticate_async = _overloaded
+    app = FastAPI()
+    app.include_router(auth_router)
+    app.dependency_overrides[get_settings_service] = lambda: settings_service
+    app.dependency_overrides[get_settings_auth] = lambda: auth_service
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post("/auth/login", json={"username": "admin", "password": "wrong"})
+
+    assert response.status_code == 429
+    assert response.headers["retry-after"] == "1"
+
+
+async def test_concurrent_logins_do_not_block_health_or_anyio_pool(router_dependencies):
+    """20 路并发错误登录隔离在 argon2 池，/health 与 AnyIO to_thread 探针不被阻塞。"""
+    settings_service, _ = router_dependencies
+    encoded = PasswordHasher().hash("admin-password")
+    auth_service = SettingsAuthService(
+        username_provider=lambda: "admin",
+        password_provider=lambda: "",
+        password_hash_provider=lambda: encoded,
+        session_minutes_provider=lambda: 30,
+    )
+    active = 0
+    max_active = 0
+    lock = threading.Lock()
+    entered = threading.Event()
+    orig_verify = auth_service._hasher.verify
+
+    class _ObservedHasher:
+        def verify(self, hash_value: str, password: str) -> bool:
+            nonlocal active, max_active
+            with lock:
+                active += 1
+                max_active = max(max_active, active)
+                entered.set()
+            try:
+                time.sleep(0.08)
+                return orig_verify(hash_value, password)
+            finally:
+                with lock:
+                    active -= 1
+
+    auth_service._hasher = _ObservedHasher()
+
+    app = FastAPI()
+    app.include_router(auth_router)
+    app.include_router(router)
+    app.dependency_overrides[get_settings_service] = lambda: settings_service
+    app.dependency_overrides[get_settings_auth] = lambda: auth_service
+
+    @app.get("/health")
+    async def health():
+        return {"status": "ok"}
+
+    async def _post_from_ip(index: int):
+        async with AsyncClient(
+            transport=ASGITransport(app=app, client=(f"10.8.0.{index + 1}", 50000)),
+            base_url="http://test",
+        ) as ip_client:
+            return await ip_client.post(
+                "/auth/login",
+                json={"username": "admin", "password": "wrong-password"},
+            )
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        # 预热一次连接/路由分发，避免首请求冷启动抖动影响延迟观测。
+        assert (await client.get("/health")).status_code == 200
+
+        login_tasks = [asyncio.create_task(_post_from_ip(i)) for i in range(20)]
+        while not entered.is_set():
+            await asyncio.sleep(0.002)
+
+        t0 = time.perf_counter()
+        health_resp = await client.get("/health")
+        health_ms = (time.perf_counter() - t0) * 1000.0
+
+        t1 = time.perf_counter()
+        probe_thread = await anyio.to_thread.run_sync(lambda: threading.current_thread().name)
+        to_thread_ms = (time.perf_counter() - t1) * 1000.0
+
+        responses = await asyncio.gather(*login_tasks)
+
+    assert health_resp.status_code == 200
+    assert health_ms < 10.0
+    assert not probe_thread.startswith("argon2")
+    assert to_thread_ms < 20.0
+    assert max_active <= AUTH_VERIFY_CONCURRENCY
+    assert len(responses) == 20
+    assert all(resp.status_code == 401 for resp in responses)

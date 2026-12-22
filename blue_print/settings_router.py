@@ -129,16 +129,21 @@ def require_settings_session(
 
 @auth_router.post("/login", response_model=ResponseWrapper)
 @router.post("/login", response_model=ResponseWrapper, deprecated=True)
-def login(
+async def login(
     payload: LoginRequest,
     request: Request,
     response: Response,
     auth: SettingsAuthService = Depends(get_settings_auth),
 ):
     try:
-        token = auth.authenticate(payload.password, _client_ip(request), payload.username)
+        token = await auth.authenticate_async(payload.password, _client_ip(request), payload.username)
     except LoginRateLimitedError as exc:
-        raise HTTPException(status_code=429, detail=str(exc)) from exc
+        retry_after = exc.retry_after if getattr(exc, "retry_after", None) else auth.LOCK_SECONDS
+        raise HTTPException(
+            status_code=429,
+            detail=str(exc),
+            headers={"Retry-After": str(retry_after)},
+        ) from exc
     except AuthenticationError as exc:
         raise HTTPException(status_code=401, detail=str(exc)) from exc
 

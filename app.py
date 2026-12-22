@@ -18,6 +18,7 @@ from service.init_service import run_init
 from service.agent_conversation_retention_service import agent_conversation_retention_loop
 from service.retention_service import retention_loop
 from service.runtime_monitor_service import sampler_loop
+from service.settings_auth_service import shutdown_auth_executor
 from utils.config import get_config
 from utils.auth_middleware import AuthMiddleware
 from service.access_control_service import AccessControlService
@@ -65,6 +66,7 @@ async def lifespan(app: FastAPI):
                 await task
             except asyncio.CancelledError:
                 pass
+        shutdown_auth_executor()
 
 
 app = FastAPI(title="析卷 AI", version=get_version(), lifespan=lifespan)
