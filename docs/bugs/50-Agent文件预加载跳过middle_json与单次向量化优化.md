@@ -45,7 +45,7 @@
    - 为 `load_extraction_snapshot()` 增加参数 `include_middle_json: bool = True`（供其他调用方按需传 `False` 跳过 `middle_json` 列与 `build_page_projection`）。
 
 3. **`xijuan_agent/tools.py:569-582, 687-701`**
-   - 彻底移除 `AgentFileContext` 中缓存 `FileVectorIndex` 的代码（联动 `29`/`30`）；
+   - 彻底移除 `AgentFileContext` 中常驻缓存 20 份 `FileVectorIndex` 的代码（联动 `29`/`30`；小文件精确路径仅保留在 `29` 的单文件抽取短生命周期中，不在 Agent 多文件上下文常驻），统一走 `30` 异步封装的 Milvus 过滤检索；
    - **`search_vector_db` 去重 Embedding**：在 `for item in files:` 循环**之前**只调用 **1 次** `query_vec = (await get_embeddings([query_text]))[0]`，然后复用同一向量并发/顺序查 Milvus ANN（按多文件 `file_id IN [...]` 一次性查询更优，20 次 RPC 直接降为 **1 次**！）。
 
 ### 3.4 兼容性与防踩坑注意事项

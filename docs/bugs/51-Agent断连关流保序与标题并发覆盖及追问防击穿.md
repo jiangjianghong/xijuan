@@ -14,14 +14,14 @@
 
 - `xijuan_agent/router.py:35-52, 493-500, 515-654`：`AgentStreamingResponse` 关闭顺序颠倒（先关迭代器解锁、后写取消终态）；`:636` 仅捕获 `CancelledError`，遗漏 `aclose()` 注入的 `GeneratorExit`，导致 `title_task` 变孤儿任务持续占 `global_llm`；`source.aclose()` 未受 `shield` 保护；`title_task` 建在 `token_usage_scope` 外未计费且 `await title_task` 拖住 `done` 与租约。
 - `xijuan_agent/agent.py:703, 878-880` 与 `xijuan_agent/context.py:1230-1236`：内层 `agent_stream` / `_stream_turn` 未包 `contextlib.aclosing`，`window.close()` 吞掉取消异常，导致断连时底层 LLM 令牌延迟释放甚至泄漏。
-- `service/agent_conversation_service.py:318-334, 470-543`：`generate_title` 与 `update_conversation` 均无 `FOR UPDATE` 且缺少条件 `WHERE title_edited=0 AND title_generation_count=:n`；在 MySQL `REPEATABLE READ` 下异步标题返回后会静默覆盖用户刚手动修改的标题；标题 prompt 未截断（最高可达约 6 万字）。
+- `service/agent_conversation_service.py:318-334, 470-543`：`generate_title` 虽已在调用 LLM 前（`:515-520`）与写回前（`:526-531`）两次检查了 `row.title_edited` 和 `row.title_generation_count != question_count`，但 `update_conversation` 与 `generate_title` 均无 `FOR UPDATE` 且未使用原子条件 `UPDATE ... WHERE title_edited=0 AND title_generation_count=:n`；在 `:525 session.get()` 与 `:534 commit()` 之间的窄窗口内（MySQL `REPEATABLE READ`），并发手动改名仍存在 TOCTOU 丢更新风险；标题 prompt 未截断（最高可达约 6 万字）。
 - `service/agent_conversation_service.py:763-859`：`generate_follow_up_questions`（`POST .../suggestions`）无 `(conversation_id, turn_id)` single-flight 合并与负缓存，并发 N 次请求调 N 次 LLM 并丢弃 N-1 份结果；失败或空数组也不缓存，导致重复烧 token。
 
 ## 二、根因、触发条件与实证影响
 
 1. **先解锁再写取消终态竞态**：客户端断开 SSE 后，`AgentStreamingResponse` 先执行 `body_iterator.aclose()` 触发 `finally: release_turn_lock()`，随后才调用 `persist_cancelled_turn()`。在多实例高并发下，新续聊请求可在无锁空窗抢入并基于未闭合的轮次历史写入冲突事件。
 2. **孤儿 `title_task` 与令牌泄漏**：异步迭代器被 `aclose()` 时 Python 注入的是 `GeneratorExit`（继承自 `BaseException`），`:636` 的 `except asyncio.CancelledError` 无法拦截，导致后台 `title_task` 继续占用 `global_llm` 信号量；同时内层流缺 `aclosing`、`window.close()` 吞取消，放大断连时的信号量泄漏与连接滞留。
-3. **标题丢更新与长 prompt 浪费**：用户发送首轮消息后立刻手动改名，异步标题生成任务在数秒后无条件写回 `title` 字段覆盖用户输入；首轮问题若含超长粘贴文本，未截断直塞标题 prompt 会无谓消耗数万 token 并拖慢 `done` 释放。
+3. **标题窄窗口 TOCTOU 竞态与长 prompt 浪费**：当前代码已在 LLM 调用前和写回前做了两次前置检查，并非无条件覆盖；但 `:525 session.get()` 到 `:534 commit()` 之间缺乏行锁或原子条件 `UPDATE`，用户恰在此窄窗口内手动改名时仍可能被并发提交覆写（TOCTOU / `REPEATABLE READ` 丢更新）。此外首轮问题若含超长粘贴文本，未截断直塞标题 prompt 会无谓消耗数万 token 并拖慢 `done` 释放。
 4. **追问接口并发击穿**：同一轮对话被多标签页、前端重试或连点同时触发 `suggestions`，N 路并发直击 LLM，造成 N 倍延迟与费用；若返回空列表或偶发报错，下次打开详情又会反复触发调用。
 5. **实证依据**：静态逐行核实 `router.py`、`agent.py`、`context.py` 与 `agent_conversation_service.py` 控制流。
 

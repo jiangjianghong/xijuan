@@ -28,7 +28,7 @@
 
 ### 3.1 设计原则与定制约束（按用户确认）
 - **仅开放 Milvus 超时与 keepalive 子字段支持热配置**，严格保持 `host`/`port`/`user`/`password`/`collection_name`/`nlist`/`index_type`/`metric_type` 为只读/需重启字段（防止误改连接目标或集合名破坏运行态）。
-- 本任务先把配置模型、热配置白名单、单例加锁与超时透传落地；`30` 基于此平滑切换纯 `AsyncMilvusClient`。
+- 本任务先把配置模型、热配置白名单、单例加锁与超时透传落地；`30` 阶段 1 基于此封装有界专用线程池异步化（规避 `pymilvus 2.6.8` 实验类 `AsyncMilvusClient` 风险），阶段 2 经独立 PoC 验证后再评估切换原生异步客户端。
 
 ### 3.2 数据模型 / 配置变更
 - 无 DDL 变更。
@@ -57,7 +57,7 @@
    - 在字段校验逻辑中加入 `MILVUS_EDITABLE` 白名单检查；若 `keep_alive_*` 发生变更，通过 `05` 的 `on_config_swapped` 回调标记客户端按需重连生效（超时参数本就是每次调用现读，即时生效）。
 
 ### 3.4 兼容性与防踩坑注意事项
-- 确认 `pymilvus 2.6.8` 的 `connect` / `AsyncMilvusClient` 支持 gRPC channel options（如 `grpc_options={"grpc.keepalive_time_ms": ..., "grpc.keepalive_timeout_ms": ...}`）并在单测中实测参数透传不报错。
+- 确认 `pymilvus 2.6.8` 的 `connections.connect` 支持 gRPC channel options（如 `grpc_options={"grpc.keepalive_time_ms": ..., "grpc.keepalive_timeout_ms": ...}`）并在单测中实测参数透传不报错（阶段 2 若评估 `AsyncMilvusClient` 需单独验证）。
 - 严格校验设置 API 拒绝修改 `milvus.password`/`milvus.host`/`milvus.collection_name`（维持安全边界）。
 
 ## 四、测试计划与验收标准

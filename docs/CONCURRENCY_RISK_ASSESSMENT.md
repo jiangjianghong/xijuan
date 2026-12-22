@@ -637,7 +637,7 @@
   - `service/mineru_client.py:73-94`（未知 JSON 结构静默返回空内容）
 - **根因与触发条件**
   1. 线性退避 `min(poll_interval * consecutive_errors, 10.0)` 且无 jitter：连续 5 次 502/ConnectError 仅 `2+4+6+8=20s` 即判失败，MinerU 滚动重启 30–60s 会批量打挂全部在途任务。
-  2. `_probe_resume_task` 对瞬断零重试；`resp.json()` 未捕 `JSONDecodeError`（1 次网关 200 HTML 错页即炸）；`3xx` 未被 `raise_for_status()` 拦截。
+  2. `_probe_resume_task` 对瞬断零重试；`service/mineru_client.py:516` 的 `resp.raise_for_status()`（`httpx 0.28.1` 会对 `3xx` 抛 `HTTPStatusError`）与 `resp.json()`（未捕 `JSONDecodeError`）均位于 `try/except` 之外，导致网关偶发 302 重定向或 200 HTML 错页直接炸掉整次轮询而不走瞬断重试。
   3. 后端 `poll_interval` 仅校验 `gt=0`，API 可传入 `1e-6` 触发热循环；未校验 `submit_timeout`/`result_timeout <= parse_timeout`。
   4. `parse_file` 在排队 `mineru_parse` 前固定 `base_url`/`timeout`/`request_mode`，排队后才现读 `poll_interval`/`backend`，热更新时会产生配置快照撕裂。
   5. 默认 `trust_env=True`（`network_mode: host` 下易受宿主机代理变量劫持）；直接调用传入 `submit_timeout=0` 会因 `or` 静默回落 `60`。
@@ -1449,7 +1449,7 @@
 - **根因与触发条件**
   1. **先解锁再写取消终态**：`AgentStreamingResponse` 先 `body_iterator.aclose()` 触发 `finally: release_turn_lock()`，再调用 `persist_cancelled_turn()`，新续聊可在无锁空窗抢入。
   2. **`GeneratorExit` 漏取消 `title_task`**：`router.py:636` 仅捕 `CancelledError`，`aclose()` 注入 `GeneratorExit` 时 `title_task` 变孤儿任务继续占 `global_llm`；内层 `agent_stream`/`_stream_turn` 未用 `aclosing` 延迟释放令牌；`source.aclose()` 未 shield。
-  3. **标题丢更新与无截断**：`generate_title` 与 `update_conversation` 均无 `FOR UPDATE` 且缺条件 `WHERE title_edited=0 AND title_generation_count=:n`，`REPEATABLE READ` 下异步标题会覆盖用户刚手动修改的标题；prompt 未截断（最高 6 万字）；`await title_task` 拖住 `done` 与 `turn_lock`，且建在 `token_usage_scope` 外未计费。
+  3. **标题窄窗口 TOCTOU 竞态与无截断**：`generate_title` 已在 LLM 调用前与写回前两次检查 `title_edited` 和 `title_generation_count`，但 `update_conversation` 与 `generate_title` 均无 `FOR UPDATE` 且缺原子条件 `UPDATE ... WHERE title_edited=0 AND title_generation_count=:n`，`session.get()` 到 `commit()` 的窄窗口内（`REPEATABLE READ`）仍存在丢更新覆盖风险；prompt 未截断（最高 6 万字）；`await title_task` 拖住 `done` 与 `turn_lock`，且建在 `token_usage_scope` 外未计费。
   4. **追问并发击穿**：`POST .../suggestions` 无 `(conversation_id, turn_id)` single-flight 合并与负缓存，并发 N 次请求调 N 次 LLM 丢弃 N-1 份，失败/空数组也不缓存导致重复烧 token。
 - **影响面与实证依据**
   - 静态逐行核实。
@@ -1528,7 +1528,7 @@
   - `service/init_service.py:30-31`（密码未转义且无 `connect_args`）
   - 4 个流式接口：`blue_print/file_router.py:612, 665, 811, 968, 1080, 1088`（**双连接占用**）、`blue_print/extraction_router.py:823-857`、`blue_print/analysis_router.py:754-816`
 - **根因与触发条件**
-  1. **底层超时全缺失**：`aiomysql 0.3.2` 不设 `connect_timeout`/`read_timeout`/`write_timeout` 时，遇 MySQL 网络抖动/TCP 半开，连 `pool_pre_ping=True` 的 `SELECT 1` 都会无限挂起；60 个连接槽位被耗尽后全站 10s 报 `QueuePool limit reached`。
+  1. **底层超时全缺失**：`aiomysql 0.3.2` 仅支持 `connect_timeout`（不支持 `read_timeout`/`write_timeout`），默认不设建连超时、会话级执行/网络超时与客户端 `wait_for` 兜底时，遇 MySQL 网络抖动/TCP 半开，连 `pool_pre_ping=True` 的 `SELECT 1` 都会无限挂起；60 个连接槽位被耗尽后全站 10s 报 `QueuePool limit reached`。
   2. **密码未编码**：含 `@:/#?%` 的强密码直接拼进 DSN URL 导致解析崩溃无法启动。
   3. **FastAPI 0.128 流式长/双连接**：`yield` 依赖默认直到 `StreamingResponse` 彻底消费完毕才关闭！
      - `POST /file/parse?mode=stream` 与 `POST /file/{id}/retry/{stage}?mode=stream` 在签名注入 `Depends(get_db)`，而生成器内部又各自开新 `session_factory()`，导致排队与全 6 阶段执行期间**同时占用 2 条 DB 连接**；
@@ -1538,7 +1538,7 @@
 - **详细修改优化建议（多方案对比）**
   - **方案 A（推荐直接落地）**
     - **改动点**：
-      1. `_build_database_url()` 与 `init_service.py:30` 改用 `sqlalchemy.engine.URL.create(...)`；`create_async_engine` 增加 `connect_args={"connect_timeout": 5, "read_timeout": 30, "write_timeout": 30}` 及会话级锁等待超时（`lock_wait_timeout=15, innodb_lock_wait_timeout=10`）。
+      1. `_build_database_url()` 与 `init_service.py:30` 改用 `sqlalchemy.engine.URL.create(...)`；`create_async_engine` 增加 `connect_args={"connect_timeout": 5, "init_command": "SET SESSION max_execution_time=30000, lock_wait_timeout=15, innodb_lock_wait_timeout=10, net_read_timeout=30, net_write_timeout=30"}`（严禁传 `aiomysql 0.3.2` 不支持的 `read_timeout`/`write_timeout`），客户端关键查询辅以 `asyncio.wait_for` + `invalidate()` 兜底。
       2. **4 个流式接口全部移除路由级 `Depends(get_db)`**（或使用 FastAPI 0.121+ `Depends(get_db, scope="function")`），仅在真正读写 DB 的短临界区开启会话，**绝不跨 LLM/VL/MinerU 等待持连接**。
       3. `get_db()` 将 `except Exception:` 改为 `except BaseException:`；新增只读 `get_readonly_db()` 去除多余 `commit()`；修复 `model/database.py:54` 无效 `@property`。
       4. 高并发写删场景下评估将 `isolation_level` 改为 `"READ COMMITTED"`（配合业务验证，大幅减少 Gap Lock 死锁与 Undo 膨胀）。
@@ -1758,7 +1758,7 @@
 - **精确代码定位**
   - `ui/js/pdfViewer.js:24-37, 50, 78-104`（`getDocument({ url })` 未设 `disableAutoFetch: true`；`init()` 与 `app.js:837-841` `closeDrawer()` 均不调 `_destroyDoc()`；`gotoPage()` 渲染中直接丢弃新页码）
   - `ui/js/log-viewer.js:196-246, 309`（每条 SSE 日志单独 `appendChild` + `querySelectorAll('.runtime-log-entry')` 全扫 5000 节点 + 强制同步回流 `scrollTop = scrollHeight`）
-  - `ui/js/invocation-logs.js:89-93, 208`（每 10s 并发刷新全部已展开行详情大 JSON）
+  - `ui/js/invocation-logs.js:89-93, 208`（已基于 `status + updated_at` 缓存跳过已完成记录；仅当同时展开大量运行中且持续更新的记录时才存在并发刷新压力）
   - `ui/js/statistics.js:91, 134-143`（P3：加载中切时间窗口静默丢弃最新选择；6 个 ECharts 实例切页未释放）
 - **根因与触发条件**
   - 后端 `GET /file/{file_id}/pdf` 已使用 Starlette `FileResponse` **原生支持 HTTP 206 Range 分段下载**，但前端 `pdf.js` 默认自动在首屏后将整份数十~数百 MB PDF 全量拉完，吃满连接与带宽；且关闭抽屉永不销毁 `_pdfDoc` 致内存持续泄漏。
@@ -1770,7 +1770,7 @@
     - **改动点**：
       1. `pdfViewer.js:50` 改为 `pdfjsLib.getDocument({ url, disableAutoFetch: true, rangeChunkSize: 65536 })`；在 `init()` 换文档与 `app.js:closeDrawer()` 主动调用 `_destroyDoc()`；`gotoPage()` 取消在途 `renderTask` 并保留最新 `pendingPage`。
       2. `log-viewer.js` 使用 `requestAnimationFrame` + `DocumentFragment` 批量追加；裁剪超限节点改用 `while (container.childElementCount > MAX) container.firstElementChild.remove()`（$O(1)$ 替代 `querySelectorAll`）。
-      3. `invocation-logs.js` 仅自动刷新处于 `running` 或有限数量（如最近 3 条）的已展开行。
+      3. `invocation-logs.js` 保留现有 `status + updated_at` 缓存判定，仅对同时展开的多条运行中记录限制单轮并发刷新上限（如最多并发 3 条）。
       4. `statistics.js` 加 `AbortController` + 代次校验防丢选择，切页时适当 `dispose()` 或复用 ECharts 实例。
     - **优点**：大 PDF 首屏带宽与浏览器内存占用大幅下降，日志高并发浏览不再卡死页面；**缺点**：翻页未缓存页面需额外 1 次轻量 Range 请求。
 - **验收标准**：打开 100 MB PDF 仅看第 1 页时，网络传输量远小于全文（206 Range）；关闭抽屉后 `pdfViewer` 文档实例销毁；突发注入 2,000 条日志页面保持流畅。

@@ -15,7 +15,7 @@
 - `service/mineru_client.py:188, 256, 347-359, 459-519, 580-604`：
   - 线性退避 `min(poll_interval * consecutive_errors, 10.0)` 无 jitter，连续 5 次异常仅约 **20s** 即判失败；
   - `_probe_resume_task` 对瞬断/5xx/429 零重试；
-  - `resp.json()` 未捕获 `JSONDecodeError`/`ValueError`；`3xx` 未被 `raise_for_status()` 拦截；
+  - `service/mineru_client.py:516` 的 `resp.raise_for_status()`（`httpx 0.28.1` 会拦截 3xx/非 2xx 并抛出 `HTTPStatusError`）与 `resp.json()`（未捕获 `JSONDecodeError`/`ValueError`）均位于 `try ... except httpx.HTTPError` **之外**，导致网关偶发 3xx 重定向维护页或 200 HTML 错页时直接抛出未捕获异常中止整次轮询、无法计入瞬断重试；
   - 排队前固定部分参数（`base_url`/`timeout`/`request_mode`），排队后现读其余参数（`poll_interval`/`backend`），产生配置快照撕裂；
   - 直接 Python 调用传入 `submit_timeout=0` 时因 `or` 静默回落 60；
   - 默认 `trust_env=True`（由 `08` 共享客户端统一改为 `False`）；
@@ -27,7 +27,7 @@
 
 1. **容错窗口过短导致批量误杀**：远端 MinerU 滚动更新或短时重启通常需 30–60s，当前 `2+4+6+8=20s` 的容错窗口会把全部在途任务批量判失败。
 2. **微秒轮询热循环**：虽前端 `ui/js/settings.js:78` 设 `min: 0.5`，但直接调用 `PATCH /settings/config` 可传 `poll_interval=1e-6`（**已实证 `N02`**）打爆远端服务与本机 CPU。
-3. **非 JSON 错误页零容错**：网关偶发返回 HTTP 200/302 HTML 维护页时，`resp.json()` 直接抛未捕获异常中止整份长任务。
+3. **非 JSON / 3xx 网关维护页零容错**：`httpx 0.28.1` 的 `raise_for_status()` 会对 `3xx` 抛出 `HTTPStatusError`，但由于 `service/mineru_client.py:516` 的 `resp.raise_for_status()` 与 `:519` 的 `resp.json()` 均放在 `try/except` 块之外，网关偶发返回 302 重定向或 HTTP 200 HTML 维护页时，会直接抛未捕获异常炸掉整份长任务而无法走瞬断重试。
 4. **实证依据**：`N02` 实证 `MineruConfig(poll_interval=1e-6, parse_timeout=10)` 通过校验；其余静态逐行核实。
 
 ## 三、已确认改造方案与详细实施设计
@@ -46,7 +46,7 @@
 
 1. **`service/mineru_client.py`**
    - 轮询退避改用 `08` 的 `compute_retry_delay(consecutive_errors - 1, resp.headers.get("retry-after"), base=poll_interval, cap=30.0)`（±jitter，使 5 次连续错即可跨越 ~60–120s，8 次跨越 ~3–5 分钟）。
-   - `_parse_json_safe(resp)`：检查 `200 <= resp.status_code < 300`，解析 JSON 时捕获 `(ValueError, json.JSONDecodeError)` 并转为可重试瞬断异常计入 `consecutive_errors`（3xx 同理视为非预期网关错误计入瞬断而非直接炸掉）。
+   - `_parse_json_safe(resp)`：将 `resp.raise_for_status()` 与 JSON 解析统一纳入 `try/except` 保护；检查 `200 <= resp.status_code < 300`，遇到非预期 `3xx`（重定向维护页）或解析 JSON 抛 `(ValueError, json.JSONDecodeError)` 时，均转为可重试瞬断异常计入 `consecutive_errors`，避免单次网关抖动炸掉长轮询。
    - `_probe_resume_task` 增加 2–3 次轻量重试（仅对网络错误/429/5xx）。
    - 所有 URL 拼接使用 `urllib.parse.quote(task_id, safe="")`。
    - 未知 JSON 响应结构（既无 `results` 也无 `md_content`/`middle_json`）抛出明确协议错误 `RuntimeError` 而非静默返回空字符串。
