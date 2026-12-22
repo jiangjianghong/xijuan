@@ -15,7 +15,7 @@ from sqlalchemy import case, delete, func, select, text, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from logs import log_context
-from model.database import get_db
+from model.database import get_db, get_session_factory
 from model.schemas import (
     AnalysisResultItem,
     BatchDeleteRequest,
@@ -558,55 +558,76 @@ async def query_context(
     return ResponseWrapper(data=FileContextQueryResponse(**data).model_dump())
 
 
+async def _delete_file_rows(db: AsyncSession, file_id: str) -> None:
+    """按固定表顺序删除单个文件的 6 张关联表，并登记待清理外部资源清单。"""
+    await db.execute(delete(AnalysisResult).where(AnalysisResult.file_id == file_id))
+    await db.execute(delete(ExtractionResult).where(ExtractionResult.file_id == file_id))
+    await db.execute(delete(FileChunk).where(FileChunk.file_id == file_id))
+    await db.execute(delete(FileTable).where(FileTable.file_id == file_id))
+    await db.execute(delete(FileContent).where(FileContent.file_id == file_id))
+    await db.execute(delete(FileModel).where(FileModel.file_id == file_id))
+    await record_pending_cleanups(db, [file_id])
+
+
 @router.delete("/batch", response_model=ResponseWrapper)
 async def batch_delete_files(
     request: BatchDeleteRequest,
     background_tasks: BackgroundTasks,
-    db: AsyncSession = Depends(get_db),
 ):
     """批量删除文件及关联数据。
 
-    去重排序后按固定表顺序删除 MySQL 关联表并登记 `pending_cleanup` 清单；
-    commit() 成功后调度单一后台 `cleanup_deleted_files_batch` 处理 Milvus + PDF。
+    去重排序后为每个 file_id 开启独立短事务：先以 FOR UPDATE 确认存在，
+    再按固定表顺序删除 6 张表并登记 `pending_cleanup` 清单。
+    仅在对应短事务 commit() 成功后才计入 deleted_ids，确保单文件原子性与响应计数真实一致；
+    全部处理完毕后，若有成功删除项，仅调度 1 个 `cleanup_deleted_files_batch` 后台任务。
     """
-    deleted_count = 0
+    target_ids = sorted(set(request.file_ids))
+    deleted_ids: list[str] = []
     failed_ids: list[str] = []
-    deleted_file_ids: list[str] = []
+    session_factory = get_session_factory()
 
-    for file_id in sorted(set(request.file_ids)):
+    for file_id in target_ids:
+        committed = False
         try:
-            stmt = select(FileModel).where(FileModel.file_id == file_id)
-            result = await db.execute(stmt)
-            file_record = result.scalar_one_or_none()
-
-            if not file_record:
-                failed_ids.append(file_id)
-                continue
-
-            await db.execute(delete(AnalysisResult).where(AnalysisResult.file_id == file_id))
-            await db.execute(delete(ExtractionResult).where(ExtractionResult.file_id == file_id))
-            await db.execute(delete(FileChunk).where(FileChunk.file_id == file_id))
-            await db.execute(delete(FileTable).where(FileTable.file_id == file_id))
-            await db.execute(delete(FileContent).where(FileContent.file_id == file_id))
-            await db.execute(delete(FileModel).where(FileModel.file_id == file_id))
-
-            deleted_file_ids.append(file_id)
-            deleted_count += 1
+            async with session_factory() as s:
+                try:
+                    exists = (
+                        await s.execute(
+                            select(FileModel.file_id)
+                            .where(FileModel.file_id == file_id)
+                            .with_for_update()
+                        )
+                    ).scalar_one_or_none()
+                    if not exists:
+                        await s.rollback()
+                        failed_ids.append(file_id)
+                        continue
+                    await _delete_file_rows(s, file_id)
+                    await s.commit()
+                    committed = True
+                except BaseException:
+                    if not committed:
+                        try:
+                            await s.rollback()
+                        except Exception as rb_exc:
+                            with log_context(file_id=file_id):
+                                logger.warning("批量删除回滚失败 (file_id={}): {}", file_id, rb_exc)
+                    raise
+            deleted_ids.append(file_id)
         except Exception as e:
             with log_context(file_id=file_id):
                 logger.error("删除文件失败 (file_id={}): {}", file_id, e)
-            failed_ids.append(file_id)
+            if committed:
+                deleted_ids.append(file_id)
+            else:
+                failed_ids.append(file_id)
 
-    if deleted_file_ids:
-        await record_pending_cleanups(db, deleted_file_ids)
-    await db.commit()
-
-    if deleted_file_ids:
-        background_tasks.add_task(cleanup_deleted_files_batch, deleted_file_ids)
+    if deleted_ids:
+        background_tasks.add_task(cleanup_deleted_files_batch, deleted_ids)
 
     return ResponseWrapper(
         data=BatchDeleteResponse(
-            deleted_count=deleted_count,
+            deleted_count=len(deleted_ids),
             failed_ids=failed_ids,
         ).model_dump()
     )
@@ -1018,20 +1039,14 @@ async def delete_file(
     MySQL 关联表立刻删完并提交;Milvus 向量与持久化 PDF 走后台
     清理,接口立即返回——前端列表轮询不会被 Milvus 调用阻塞。
     """
-    stmt = select(FileModel).where(FileModel.file_id == file_id)
+    stmt = select(FileModel.file_id).where(FileModel.file_id == file_id)
     result = await db.execute(stmt)
-    file_record = result.scalar_one_or_none()
+    exists = result.scalar_one_or_none()
 
-    if not file_record:
+    if not exists:
         raise HTTPException(status_code=404, detail="文件不存在")
 
-    await db.execute(delete(AnalysisResult).where(AnalysisResult.file_id == file_id))
-    await db.execute(delete(ExtractionResult).where(ExtractionResult.file_id == file_id))
-    await db.execute(delete(FileChunk).where(FileChunk.file_id == file_id))
-    await db.execute(delete(FileTable).where(FileTable.file_id == file_id))
-    await db.execute(delete(FileContent).where(FileContent.file_id == file_id))
-    await db.execute(delete(FileModel).where(FileModel.file_id == file_id))
-    await record_pending_cleanups(db, [file_id])
+    await _delete_file_rows(db, file_id)
     await db.commit()
 
     background_tasks.add_task(cleanup_deleted_files_batch, [file_id])

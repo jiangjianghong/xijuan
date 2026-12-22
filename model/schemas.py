@@ -1140,8 +1140,21 @@ class FileDetailResponse(BaseModel):
     end_analyzing_time: Optional[datetime] = None
 
 
+_FILE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+
+
 class BatchDeleteRequest(BaseModel):
-    file_ids: List[str]
+    file_ids: List[
+        Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_-]{1,64}$")]
+    ] = Field(..., min_length=1, max_length=200)
+
+    @field_validator("file_ids")
+    @classmethod
+    def _validate_file_ids(cls, value: List[str]) -> List[str]:
+        for fid in value:
+            if not _FILE_ID_RE.fullmatch(fid):
+                raise ValueError("file_id 仅允许字母、数字、下划线和短横线，长度 1-64")
+        return value
 
 
 class BatchDeleteResponse(BaseModel):

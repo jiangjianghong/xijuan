@@ -70,6 +70,7 @@ async def isolated_mysql_db(monkeypatch):
         monkeypatch.setattr(init_service, "get_engine", lambda: temp_engine)
         monkeypatch.setattr(init_service, "get_session_factory", lambda: temp_factory)
         monkeypatch.setattr(cleanup_service, "get_session_factory", lambda: temp_factory)
+        monkeypatch.setattr(file_router, "get_session_factory", lambda: temp_factory)
         yield temp_db, temp_engine, temp_factory
     finally:
         if temp_engine is not None:
@@ -363,12 +364,10 @@ async def test_file_router_delete_and_batch_delete_use_pending_cleanup(
 
     # 批删（含重复与不存在 ID）提交后仅调度单一后台任务
     bg_batch = BackgroundTasks()
-    async with temp_factory() as session:
-        resp = await file_router.batch_delete_files(
-            BatchDeleteRequest(file_ids=["f_del_3", "f_del_1", "f_del_3", "missing_id"]),
-            bg_batch,
-            session,
-        )
+    resp = await file_router.batch_delete_files(
+        BatchDeleteRequest(file_ids=["f_del_3", "f_del_1", "f_del_3", "missing_id"]),
+        bg_batch,
+    )
     assert resp.data["deleted_count"] == 2
     assert resp.data["failed_ids"] == ["missing_id"]
     assert len(bg_batch.tasks) == 1
