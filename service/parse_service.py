@@ -254,14 +254,22 @@ async def parse_file(
             # 解析请求独立限流；排队、提交与轮询期间均不占用数据库连接，取回结果后释放令牌。
             limiter = get_limiter("mineru_parse", get_config().mineru.queue_width)
             async with limiter.context({"file_id": file_id, "stage": "parsing"}):
+                # 拿到令牌后一次性抓取完整配置快照，消除排队前后配置撕裂。
+                run_cfg = get_config().mineru
                 result = await parse_pdf(
                     file_name=file_path,
                     **parse_pdf_source_kwargs,
                     file_id=file_id,
-                    base_url=cfg.base_url,
-                    timeout=cfg.parse_timeout,
+                    base_url=run_cfg.base_url,
+                    backend=run_cfg.backend,
+                    timeout=run_cfg.parse_timeout,
                     max_parse_pages=type_cfg.max_parse_pages,
                     request_mode="async",
+                    submit_timeout=run_cfg.submit_timeout,
+                    poll_interval=run_cfg.poll_interval,
+                    poll_timeout=run_cfg.poll_timeout,
+                    result_timeout=run_cfg.result_timeout,
+                    poll_max_consecutive_errors=run_cfg.poll_max_consecutive_errors,
                     resume_task_id=existing_mineru_task_id,
                     on_task_submitted=_save_mineru_task_id,
                     on_progress=on_progress,
@@ -272,13 +280,17 @@ async def parse_file(
             # 解析请求独立限流；排队与请求期间不占用数据库连接，响应后即释放令牌。
             limiter = get_limiter("mineru_parse", get_config().mineru.queue_width)
             async with limiter.context({"file_id": file_id, "stage": "parsing"}):
+                # 拿到令牌后一次性抓取完整配置快照，消除排队前后配置撕裂。
+                run_cfg = get_config().mineru
                 result = await parse_pdf(
                     file_name=file_path,
                     **parse_pdf_source_kwargs,
                     file_id=file_id,
-                    base_url=cfg.base_url,
-                    timeout=cfg.parse_timeout,
+                    base_url=run_cfg.base_url,
+                    backend=run_cfg.backend,
+                    timeout=run_cfg.parse_timeout,
                     max_parse_pages=type_cfg.max_parse_pages,
+                    request_mode="sync",
                 )
             content = result["md_content"]
             middle_json_str = result["middle_json"]

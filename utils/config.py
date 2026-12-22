@@ -100,16 +100,25 @@ class MineruConfig(BaseModel):
     pymupdf_queue_width: int = Field(4, ge=1)
     parse_timeout: int = Field(300, ge=1)
     submit_timeout: int = Field(60, ge=1)
-    poll_interval: float = Field(2.0, gt=0)
+    poll_interval: float = Field(2.0, ge=0.5, le=60.0)
     poll_timeout: int = Field(15, ge=1)
     result_timeout: int = Field(120, ge=1)
-    poll_max_consecutive_errors: int = Field(5, ge=1)
+    poll_max_consecutive_errors: int = Field(8, ge=1, le=50)
     max_file_size: int = Field(104857600, ge=1)
 
     @model_validator(mode="after")
     def validate_async_polling(self) -> "MineruConfig":
+        parsed = urlparse((self.base_url or "").strip())
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+            raise ValueError("base_url 必须为合法的 http:// 或 https:// 地址")
         if self.poll_interval > self.parse_timeout:
             raise ValueError("poll_interval 不能大于 parse_timeout")
+        if self.submit_timeout > self.parse_timeout:
+            raise ValueError("submit_timeout 不能大于 parse_timeout")
+        if self.poll_timeout > self.parse_timeout:
+            raise ValueError("poll_timeout 不能大于 parse_timeout")
+        if self.result_timeout > self.parse_timeout:
+            raise ValueError("result_timeout 不能大于 parse_timeout")
         return self
 
 
