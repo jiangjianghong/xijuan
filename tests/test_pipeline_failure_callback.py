@@ -155,7 +155,7 @@ async def test_run_pipeline_cancellation_marks_current_stage_failed(monkeypatch)
 async def test_background_pipeline_setup_failure_marks_parsing_failed(monkeypatch):
     file_router = import_module("blue_print.file_router")
     mark_failed = AsyncMock(return_value=True)
-    monkeypatch.setattr(file_router, "mark_file_failed_with_retry", mark_failed)
+    monkeypatch.setattr(file_router, "mark_file_failed_shielded", mark_failed)
 
     @asynccontextmanager
     async def _broken_pipeline_slot(*args, **kwargs):
@@ -168,8 +168,7 @@ async def test_background_pipeline_setup_failure_marks_parsing_failed(monkeypatc
     )
 
     mark_failed.assert_awaited_once()
-    assert mark_failed.await_args.args[0] is None
-    assert mark_failed.await_args.args[1:3] == ("f_setup_fail", "parsing_failed")
+    assert mark_failed.await_args.args[0:2] == ("f_setup_fail", "parsing_failed")
 
 
 @pytest.mark.anyio

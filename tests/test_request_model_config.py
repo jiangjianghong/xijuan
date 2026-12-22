@@ -200,7 +200,7 @@ def file_environment(monkeypatch, tmp_path):
     monkeypatch.setattr(database, "get_session_factory", lambda: session_factory)
     monkeypatch.setattr(router, "pipeline_slot", context)
     monkeypatch.setattr(router, "track_file_call", context)
-    monkeypatch.setattr(router, "_enforce_retention_background", noop)
+    monkeypatch.setattr(router, "trigger_retention_check", lambda: None)
     monkeypatch.setattr(invocation_log_service, "create_log", noop)
     monkeypatch.setattr(type_param_store, "load_type_param_defs", params)
     monkeypatch.setattr(vl_client, "_get_pdf_storage_dir", lambda: tmp_path)

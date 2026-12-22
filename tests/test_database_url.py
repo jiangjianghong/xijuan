@@ -330,7 +330,7 @@ async def test_file_parse_stream_uses_at_most_one_connection_per_request(
 
     monkeypatch.setattr(file_router, "pipeline_slot", _slot)
     monkeypatch.setattr(file_router, "track_file_call", _track)
-    monkeypatch.setattr(file_router, "_enforce_retention_background", _noop)
+    monkeypatch.setattr(file_router, "trigger_retention_check", lambda: None)
     monkeypatch.setattr(file_router, "run_pipeline_stream", _fake_pipeline_stream)
     monkeypatch.setattr(vl_client, "_get_pdf_storage_dir", lambda: tmp_path)
 

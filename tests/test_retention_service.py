@@ -122,11 +122,12 @@ async def test_retention_loop_calls_enforce_then_reraises_cancel(monkeypatch):
         calls.append(1)
         raise asyncio.CancelledError
 
-    async def fake_sleep(_secs):
-        return
+    async def fake_wait_for(awaitable, timeout):
+        awaitable.close()
+        return None
 
     monkeypatch.setattr(retention_service, "enforce_pdf_retention", fake_enforce)
-    monkeypatch.setattr(retention_service.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(retention_service.asyncio, "wait_for", fake_wait_for)
 
     with pytest.raises(asyncio.CancelledError):
         await retention_service.retention_loop()

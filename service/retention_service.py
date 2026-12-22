@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import weakref
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -90,15 +91,53 @@ async def enforce_pdf_retention(session: AsyncSession) -> None:
         logger.info("PDF 保留清理: 删除 {} 个, 释放 {} 字节", removed, freed)
 
 
-async def retention_loop() -> None:
-    """后台周期任务:每 cleanup_interval_minutes 分钟执行一次 PDF 保留清理。
+# 按事件循环隔离的保留清理唤醒信号，避免跨 loop 复用 asyncio.Event 报错
+_retention_events: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Event] = (
+    weakref.WeakKeyDictionary()
+)
 
-    启动时 run_init 已清理过一次,故循环先 sleep 再执行。整体 try/except
-    包裹,单轮失败只记日志不杀循环;收到取消向上抛出以便优雅退出。
+
+def _get_retention_event() -> asyncio.Event:
+    """获取当前运行事件循环对应的保留清理唤醒事件（惰性创建）。"""
+    loop = asyncio.get_running_loop()
+    event = _retention_events.get(loop)
+    if event is None:
+        event = asyncio.Event()
+        _retention_events[loop] = event
+    return event
+
+
+def trigger_retention_check() -> None:
+    """非阻塞合并唤醒后台 PDF 保留清理循环（O(1)，零扫盘、零阻塞）。
+
+    并发上传连续调用多次仅置位同一个 asyncio.Event，自然合并为一轮清理。
     """
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    event = _retention_events.get(loop)
+    if event is None:
+        event = asyncio.Event()
+        _retention_events[loop] = event
+    event.set()
+
+
+async def retention_loop() -> None:
+    """后台周期任务:每 cleanup_interval_minutes 分钟或收到合并唤醒后执行一次 PDF 保留清理。
+
+    启动时 run_init 已清理过一次,故循环先等待间隔或唤醒信号再执行。
+    clear() 位于执行前,确保清理期间到达的新唤醒不会丢失。
+    整体 try/except 包裹,单轮失败只记日志不杀循环;收到取消向上抛出以便优雅退出。
+    """
+    event = _get_retention_event()
     while True:
         interval = max(1, get_config().storage.cleanup_interval_minutes) * 60
-        await asyncio.sleep(interval)
+        try:
+            await asyncio.wait_for(event.wait(), timeout=interval)
+        except TimeoutError:
+            pass
+        event.clear()
         try:
             session_factory = get_session_factory()
             async with session_factory() as session:

@@ -7,7 +7,7 @@ from contextlib import ExitStack, aclosing
 import re
 import time
 from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Literal, Optional
 
 import anyio
 from fastapi import APIRouter, BackgroundTasks, Body, Depends, Form, HTTPException, Query, Request, UploadFile, File
@@ -60,15 +60,17 @@ from service.cleanup_service import (
     cleanup_deleted_files_batch,
     record_pending_cleanups,
 )
-from service.invocation_log_service import new_log_id, track_file_call
+from service.invocation_log_service import new_log_id, safe_update_log, track_file_call
 from service.lease_service import (
     ACTIVE_LEASE_STAGES,
     INSTANCE_ID,
     build_lease_expiry_expr,
+    heartbeat_loop,
     is_file_lease_active,
     release_file_lease,
     resolve_lease_ttl,
 )
+from service.retention_service import trigger_retention_check
 from service.file_context_service import query_file_context
 from service.pipeline_service import run_from_stage, run_from_stage_stream, run_pipeline, run_pipeline_stream
 from service.config_version_service import (
@@ -80,7 +82,7 @@ from service.config_version_service import (
     version_map_from_snapshot,
 )
 from service.pipeline_gate import pipeline_slot
-from service.stage_status import mark_file_failed_with_retry
+from service.stage_status import mark_file_failed_shielded, shield_async
 from service.type_config_service import normalize_parser, resolve_effective_parser
 from service.extraction_service import (
     derive_source_pages,
@@ -101,6 +103,8 @@ from utils.streaming import ClosingStreamingResponse, bind_context_stream
 from utils.token_usage import bind_token_usage_scope
 
 router = APIRouter(prefix="/file", tags=["file"])
+
+PipelineMode = Literal["async", "sync", "stream"]
 
 # 进程内活跃管线任务登记表（仅用于本机 force=true 删除时快速取消；跨实例一致性由 DB run_version 与 lease 保障）
 active_pipeline_tasks: Dict[str, asyncio.Task[Any]] = {}
@@ -737,6 +741,224 @@ def _pipeline_ambient_context_factory(
     return _factory
 
 
+async def _stop_heartbeat_safely(hb_task: asyncio.Task[Any] | None) -> None:
+    """安全取消并等待心跳续租任务退出。"""
+    if hb_task is None:
+        return
+    if not hb_task.done():
+        hb_task.cancel()
+    try:
+        await hb_task
+    except (asyncio.CancelledError, Exception):
+        pass
+
+
+async def _finalize_pre_start_failure(
+    file_id: str,
+    target_stage: str,
+    log_id: str | None,
+    exc: BaseException,
+    *,
+    run_version: int | None = None,
+    is_retry: bool = False,
+) -> None:
+    """排队期间或进入管线前取消/抛错的统一状态与日志兜底。
+
+    区分新上传（parsing_failed）与重试（{target_stage}_failed），绝不破坏上游已成功数据；
+    通过独立短会话 + shield + 短超时杜绝永久 queued / running。
+    """
+    failed_stage = f"{target_stage}_failed"
+    action_label = f"重试 {target_stage}" if is_retry else "文件解析"
+    logger.warning(
+        "{}进入管线前中断，执行兜底状态回写: file_id={}, failed_stage={}, run_version={}, error={}",
+        action_label,
+        file_id,
+        failed_stage,
+        run_version,
+        repr(exc),
+    )
+    await mark_file_failed_shielded(
+        file_id,
+        failed_stage,
+        exc,
+        run_version=run_version,
+    )
+    if log_id:
+        if isinstance(exc, (asyncio.CancelledError, GeneratorExit)):
+            reason = "请求取消或流式连接关闭，任务排队期间已中断"
+        else:
+            reason = f"{type(exc).__name__}: {exc}"
+        await shield_async(
+            safe_update_log(
+                log_id,
+                status="failed",
+                error=reason,
+                finished_at=datetime.now(),
+            ),
+            desc=f"finalize_pre_start_log:{log_id}:{file_id}",
+        )
+
+
+async def _execute_pipeline_entry(
+    file_id: str,
+    file_name: str,
+    target_stage: str,
+    log_id: str | None,
+    run_version: int | None,
+    coro_factory: Callable[[AsyncSession], Awaitable[Any]],
+    *,
+    type_id: str = "default",
+    is_retry: bool = False,
+    enable_heartbeat: bool = True,
+    reraise: bool = True,
+) -> Any:
+    """非流式管线统一执行包装器（parse/retry × async/sync 共 4 入口复用）。
+
+    统一负责：
+    1. pipeline_started 标记与排队/进入管线前取消或抛错兜底；
+    2. 登记/清理进程内 active_pipeline_tasks[file_id]（支持 force=true 取消）；
+    3. 拿到槽位进入执行期后对持租约任务（run_version 非 None）启停 heartbeat_loop；
+    4. 退出时安全释放本轮租约。
+    """
+    from model.database import get_session_factory
+
+    current_task = _register_active_task(file_id)
+    hb_task: asyncio.Task[Any] | None = None
+    pipeline_started = False
+    try:
+        ambient = {"file_id": file_id, **({"file_name": file_name} if file_name else {})}
+        with log_context(file_id=file_id, type_id=type_id), limiter_context(**ambient):
+            async with pipeline_slot(file_id, file_name=file_name):
+                session_factory = get_session_factory()
+                async with session_factory() as session:
+                    async with track_file_call(log_id, file_id, session):
+                        pipeline_started = True
+                        if enable_heartbeat and run_version is not None and current_task is not None:
+                            hb_task = asyncio.create_task(
+                                heartbeat_loop(file_id, current_task),
+                                name=f"lease-hb-{file_id}",
+                            )
+                        return await coro_factory(session)
+    except asyncio.CancelledError as e:
+        if not pipeline_started:
+            await _finalize_pre_start_failure(
+                file_id,
+                target_stage,
+                log_id,
+                e,
+                run_version=run_version,
+                is_retry=is_retry,
+            )
+        raise
+    except Exception as e:
+        logger.exception(
+            "{}执行失败: file_id={}, stage={}, type={}, repr={}",
+            "重试" if is_retry else "Pipeline 后台",
+            file_id,
+            target_stage,
+            type(e).__name__,
+            repr(e),
+        )
+        if not pipeline_started:
+            await _finalize_pre_start_failure(
+                file_id,
+                target_stage,
+                log_id,
+                e,
+                run_version=run_version,
+                is_retry=is_retry,
+            )
+        if reraise:
+            raise
+    finally:
+        with anyio.move_on_after(5.0, shield=True):
+            await _stop_heartbeat_safely(hb_task)
+        _unregister_active_task(file_id, current_task)
+        if run_version is not None:
+            with anyio.move_on_after(5.0, shield=True):
+                await _release_lease_safely(file_id, run_version)
+
+
+async def _stream_pipeline_entry(
+    file_id: str,
+    file_name: str,
+    target_stage: str,
+    log_id: str | None,
+    run_version: int | None,
+    stream_factory: Callable[[AsyncSession], Any],
+    *,
+    type_id: str = "default",
+    is_retry: bool = False,
+    enable_heartbeat: bool = True,
+):
+    """流式管线统一执行包装器（parse/retry × stream 共 2 入口复用）。
+
+    与 ClosingStreamingResponse / bind_context_stream 配合，保证排队期间
+    取消/断开/GeneratorExit 与进入管线前抛错均拥有一致的兜底与资源清理。
+    """
+    from model.database import get_session_factory
+
+    current_task = _register_active_task(file_id)
+    hb_task: asyncio.Task[Any] | None = None
+    pipeline_started = False
+    try:
+        async with pipeline_slot(file_id, file_name=file_name):
+            session_factory = get_session_factory()
+            async with session_factory() as session:
+                async with track_file_call(
+                    log_id, file_id, session, bind_scope=False
+                ) as usage:
+                    pipeline_started = True
+                    if enable_heartbeat and run_version is not None and current_task is not None:
+                        hb_task = asyncio.create_task(
+                            heartbeat_loop(file_id, current_task),
+                            name=f"lease-hb-{file_id}",
+                        )
+                    ctx_factory = _pipeline_ambient_context_factory(
+                        file_id=file_id,
+                        type_id=type_id,
+                        file_name=file_name,
+                        usage=usage,
+                    )
+                    async with aclosing(
+                        bind_context_stream(
+                            stream_factory(session),
+                            ctx_factory,
+                        )
+                    ) as stream:
+                        async for event in stream:
+                            yield event
+    except (asyncio.CancelledError, GeneratorExit) as e:
+        if not pipeline_started:
+            await _finalize_pre_start_failure(
+                file_id,
+                target_stage,
+                log_id,
+                e,
+                run_version=run_version,
+                is_retry=is_retry,
+            )
+        raise
+    except Exception as e:
+        if not pipeline_started:
+            await _finalize_pre_start_failure(
+                file_id,
+                target_stage,
+                log_id,
+                e,
+                run_version=run_version,
+                is_retry=is_retry,
+            )
+        raise
+    finally:
+        with anyio.move_on_after(5.0, shield=True):
+            await _stop_heartbeat_safely(hb_task)
+        _unregister_active_task(file_id, current_task)
+        if run_version is not None:
+            with anyio.move_on_after(5.0, shield=True):
+                await _release_lease_safely(file_id, run_version)
+
+
 async def _run_pipeline_background(
     file_id: str,
     file_name: str,
@@ -748,36 +970,24 @@ async def _run_pipeline_background(
     model_config: dict | None = None,
     parser: str | None = None,
 ):
-    """后台运行 pipeline。"""
-    from model.database import get_session_factory
-
-    pipeline_started = False
-    try:
-        ambient = {"file_id": file_id, **({"file_name": file_name} if file_name else {})}
-        with log_context(file_id=file_id, type_id=type_id), limiter_context(**ambient):
-            async with pipeline_slot(file_id, file_name=file_name):
-                session_factory = get_session_factory()
-                async with session_factory() as session:
-                    async with track_file_call(log_id, file_id, session):
-                        pipeline_started = True
-                        await run_pipeline(
-                            file_id, file_name, file_content_bytes, session,
-                            callback_url=callback_url, callback_mode=callback_mode,
-                            parser=parser,
-                            **({"model_config": model_config} if model_config is not None else {}),
-                        )
-    except asyncio.CancelledError as e:
-        if not pipeline_started:
-            await mark_file_failed_with_retry(
-                None, file_id, "parsing_failed", e
-            )
-        raise
-    except Exception as e:
-        logger.exception("Pipeline 后台执行失败: type={}, repr={}", type(e).__name__, repr(e))
-        if not pipeline_started:
-            await mark_file_failed_with_retry(
-                None, file_id, "parsing_failed", e
-            )
+    """后台运行 pipeline（委托统一入口包装器）。"""
+    await _execute_pipeline_entry(
+        file_id,
+        file_name,
+        "parsing",
+        log_id,
+        None,
+        lambda session: run_pipeline(
+            file_id, file_name, file_content_bytes, session,
+            callback_url=callback_url, callback_mode=callback_mode,
+            parser=parser,
+            **({"model_config": model_config} if model_config is not None else {}),
+        ),
+        type_id=type_id,
+        is_retry=False,
+        enable_heartbeat=False,
+        reraise=False,
+    )
 
 
 async def _stream_pipeline_generator(
@@ -789,62 +999,33 @@ async def _stream_pipeline_generator(
     model_config: dict | None = None,
     parser: str | None = None,
 ):
-    """流式 pipeline 生成器，内部管理数据库会话。"""
-    from model.database import get_session_factory
-
-    pipeline_started = False
-    try:
-        async with pipeline_slot(file_id, file_name=file_name):
-            session_factory = get_session_factory()
-            async with session_factory() as session:
-                async with track_file_call(
-                    log_id, file_id, session, bind_scope=False
-                ) as usage:
-                    pipeline_started = True
-                    ctx_factory = _pipeline_ambient_context_factory(
-                        file_id=file_id,
-                        type_id=type_id,
-                        file_name=file_name,
-                        usage=usage,
-                    )
-                    async with aclosing(
-                        bind_context_stream(
-                            run_pipeline_stream(
-                                file_id, file_name, file_content_bytes, session,
-                                parser=parser,
-                                **({"model_config": model_config} if model_config is not None else {}),
-                            ),
-                            ctx_factory,
-                        )
-                    ) as stream:
-                        async for event in stream:
-                            yield event
-    except asyncio.CancelledError as e:
-        if not pipeline_started:
-            await mark_file_failed_with_retry(
-                None, file_id, "parsing_failed", e
-            )
-        raise
-    except GeneratorExit as e:
-        if not pipeline_started:
-            with anyio.move_on_after(5.0, shield=True):
-                await mark_file_failed_with_retry(
-                    None, file_id, "parsing_failed", e
-                )
-        raise
-    except Exception as e:
-        if not pipeline_started:
-            await mark_file_failed_with_retry(
-                None, file_id, "parsing_failed", e
-            )
-        raise
+    """流式 pipeline 生成器（委托统一流式入口包装器）。"""
+    async with aclosing(
+        _stream_pipeline_entry(
+            file_id,
+            file_name,
+            "parsing",
+            log_id,
+            None,
+            lambda session: run_pipeline_stream(
+                file_id, file_name, file_content_bytes, session,
+                parser=parser,
+                **({"model_config": model_config} if model_config is not None else {}),
+            ),
+            type_id=type_id,
+            is_retry=False,
+            enable_heartbeat=False,
+        )
+    ) as stream:
+        async for event in stream:
+            yield event
 
 
 @router.post("/parse")
 async def parse_file(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
-    mode: str = "async",
+    mode: PipelineMode = Query("async"),
     type_id: str = "default",
     parser: Optional[str] = Query(
         None,
@@ -994,7 +1175,8 @@ async def parse_file(
             "model_config": redact_model_config(request_model_config)}, created_at=datetime.now(),
     )
 
-    background_tasks.add_task(_enforce_retention_background)
+    # 非阻塞合并唤醒后台 PDF 保留清理循环，避免在 BackgroundTasks 中串行阻断管线启动
+    trigger_retention_check()
 
     if mode == "async":
         background_tasks.add_task(
@@ -1029,18 +1211,24 @@ async def parse_file(
                 "X-Accel-Buffering": "no",
             },
         )
-    else:
-        ambient = {"file_id": file_id, **({"file_name": file_name} if file_name else {})}
-        with log_context(file_id=file_id, type_id=type_id), limiter_context(**ambient):
-            async with pipeline_slot(file_id, file_name=file_name):
-                async with get_session_factory()() as db:
-                    async with track_file_call(log_id, file_id, db):
-                        await run_pipeline(
-                            file_id, file_name, file_content_bytes, db,
-                            callback_url=callback_url, callback_mode=callback_mode.value,
-                            parser=effective_parser,
-                            **({"model_config": request_model_config} if request_model_config is not None else {}),
-                        )
+    elif mode == "sync":
+        await _execute_pipeline_entry(
+            file_id,
+            file_name,
+            "parsing",
+            log_id,
+            None,
+            lambda session: run_pipeline(
+                file_id, file_name, file_content_bytes, session,
+                callback_url=callback_url, callback_mode=callback_mode.value,
+                parser=effective_parser,
+                **({"model_config": request_model_config} if request_model_config is not None else {}),
+            ),
+            type_id=type_id,
+            is_retry=False,
+            enable_heartbeat=False,
+            reraise=True,
+        )
         return ResponseWrapper(
             message="文件处理完成",
             data={
@@ -1049,6 +1237,8 @@ async def parse_file(
                 "config_versions": version_map_from_snapshot(config_snapshot),
             },
         )
+    else:
+        raise HTTPException(status_code=422, detail=f"无效的 mode 参数: {mode}")
 
 
 @router.get("/{file_id}/status", response_model=ResponseWrapper)
@@ -1127,19 +1317,6 @@ def _cleanup_file_artifacts(file_id: str, type_id: str = "default") -> None:
             logger.warning("清理 PDF 失败 file_id={}: {}", file_id, e)
 
 
-async def _enforce_retention_background() -> None:
-    """上传后触发一次 PDF 保留清理(总量兜底)。独立 session,失败不影响上传。"""
-    from model.database import get_session_factory
-    from service.retention_service import enforce_pdf_retention
-
-    session_factory = get_session_factory()
-    async with session_factory() as session:
-        try:
-            await enforce_pdf_retention(session)
-        except Exception as e:
-            logger.warning("上传后 PDF 清理失败: {}", e)
-
-
 @router.delete("/{file_id}", response_model=ResponseWrapper)
 async def delete_file(
     file_id: str,
@@ -1209,7 +1386,7 @@ async def retry_file(
     file_id: str,
     stage: str,
     background_tasks: BackgroundTasks,
-    mode: str = "async",
+    mode: PipelineMode = Query("async"),
     parser: Optional[str] = Query(
         None,
         description="仅 stage=parsing 时有效：切换解析器（mineru / pymupdf）；不传沿用文件原解析器。",
@@ -1400,43 +1577,23 @@ async def retry_file(
     )
 
     if mode == "stream":
-        async def _retry_stream_generator():
-            from model.database import get_session_factory
-
-            task = _register_active_task(file_id)
-            try:
-                async with pipeline_slot(file_id, file_name=file_name):
-                    session_factory = get_session_factory()
-                    async with session_factory() as session:
-                        async with track_file_call(
-                            log_id, file_id, session, bind_scope=False
-                        ) as usage:
-                            ctx_factory = _pipeline_ambient_context_factory(
-                                file_id=file_id,
-                                type_id=type_id,
-                                file_name=file_name,
-                                usage=usage,
-                            )
-                            async with aclosing(
-                                bind_context_stream(
-                                    run_from_stage_stream(
-                                        file_id, stage, session, parser=effective_parser,
-                                        run_version=new_run_version,
-                                        frozen_config_snapshot=config_snapshot,
-                                        **({"model_config": request_model_config} if request_model_config is not None else {}),
-                                    ),
-                                    ctx_factory,
-                                )
-                            ) as stream:
-                                async for event in stream:
-                                    yield event
-            finally:
-                _unregister_active_task(file_id, task)
-                with anyio.move_on_after(5.0, shield=True):
-                    await _release_lease_safely(file_id, new_run_version)
-
         return ClosingStreamingResponse(
-            _retry_stream_generator(),
+            _stream_pipeline_entry(
+                file_id,
+                file_name,
+                stage,
+                log_id,
+                new_run_version,
+                lambda session: run_from_stage_stream(
+                    file_id, stage, session, parser=effective_parser,
+                    run_version=new_run_version,
+                    frozen_config_snapshot=config_snapshot,
+                    **({"model_config": request_model_config} if request_model_config is not None else {}),
+                ),
+                type_id=type_id,
+                is_retry=True,
+                enable_heartbeat=True,
+            ),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -1445,24 +1602,25 @@ async def retry_file(
             },
         )
     elif mode == "sync":
-        task = _register_active_task(file_id)
-        try:
-            ambient = {"file_id": file_id, **({"file_name": file_name} if file_name else {})}
-            with log_context(file_id=file_id, type_id=type_id), limiter_context(**ambient):
-                async with pipeline_slot(file_id, file_name=file_name):
-                    async with get_session_factory()() as db:
-                        async with track_file_call(log_id, file_id, db):
-                            await run_from_stage(
-                                file_id, stage, db, callback_url=callback_url,
-                                callback_mode=callback_mode.value,
-                                parser=effective_parser,
-                                run_version=new_run_version,
-                                frozen_config_snapshot=config_snapshot,
-                                **({"model_config": request_model_config} if request_model_config is not None else {}),
-                            )
-        finally:
-            _unregister_active_task(file_id, task)
-            await _release_lease_safely(file_id, new_run_version)
+        await _execute_pipeline_entry(
+            file_id,
+            file_name,
+            stage,
+            log_id,
+            new_run_version,
+            lambda session: run_from_stage(
+                file_id, stage, session, callback_url=callback_url,
+                callback_mode=callback_mode.value,
+                parser=effective_parser,
+                run_version=new_run_version,
+                frozen_config_snapshot=config_snapshot,
+                **({"model_config": request_model_config} if request_model_config is not None else {}),
+            ),
+            type_id=type_id,
+            is_retry=True,
+            enable_heartbeat=True,
+            reraise=True,
+        )
         retry_resp_data = {
             "config_versions": version_map_from_snapshot(config_snapshot),
             "run_version": new_run_version,
@@ -1473,53 +1631,27 @@ async def retry_file(
             message=f"已从 {stage} 阶段重试完成",
             data=retry_resp_data,
         )
-    else:
-        # async 模式（默认）
-        async def _run_from_stage_background():
-            from model.database import get_session_factory
-
-            task = _register_active_task(file_id)
-            pipeline_started = False
-            try:
-                ambient = {"file_id": file_id, **({"file_name": file_name} if file_name else {})}
-                with log_context(file_id=file_id, type_id=type_id), limiter_context(**ambient):
-                    async with pipeline_slot(file_id, file_name=file_name):
-                        session_factory = get_session_factory()
-                        async with session_factory() as session:
-                            async with track_file_call(log_id, file_id, session):
-                                pipeline_started = True
-                                await run_from_stage(
-                                    file_id, stage, session, callback_url=callback_url,
-                                    callback_mode=callback_mode.value,
-                                    parser=effective_parser,
-                                    run_version=new_run_version,
-                                    frozen_config_snapshot=config_snapshot,
-                                    **({"model_config": request_model_config} if request_model_config is not None else {}),
-                                )
-            except asyncio.CancelledError as e:
-                if not pipeline_started:
-                    await mark_file_failed_with_retry(
-                        None, file_id, f"{stage}_failed", e,
-                        run_version=new_run_version,
-                    )
-                raise
-            except Exception as e:
-                logger.exception(
-                    "从 {} 阶段重试失败: type={}, repr={}",
-                    stage,
-                    type(e).__name__,
-                    repr(e),
-                )
-                if not pipeline_started:
-                    await mark_file_failed_with_retry(
-                        None, file_id, f"{stage}_failed", e,
-                        run_version=new_run_version,
-                    )
-            finally:
-                _unregister_active_task(file_id, task)
-                await _release_lease_safely(file_id, new_run_version)
-
-        background_tasks.add_task(_run_from_stage_background)
+    elif mode == "async":
+        background_tasks.add_task(
+            _execute_pipeline_entry,
+            file_id,
+            file_name,
+            stage,
+            log_id,
+            new_run_version,
+            lambda session: run_from_stage(
+                file_id, stage, session, callback_url=callback_url,
+                callback_mode=callback_mode.value,
+                parser=effective_parser,
+                run_version=new_run_version,
+                frozen_config_snapshot=config_snapshot,
+                **({"model_config": request_model_config} if request_model_config is not None else {}),
+            ),
+            type_id=type_id,
+            is_retry=True,
+            enable_heartbeat=True,
+            reraise=False,
+        )
         retry_resp_data = {
             "config_versions": version_map_from_snapshot(config_snapshot),
             "run_version": new_run_version,
@@ -1530,13 +1662,15 @@ async def retry_file(
             message=f"已从 {stage} 阶段开始重试",
             data=retry_resp_data,
         )
+    else:
+        raise HTTPException(status_code=422, detail=f"无效的 mode 参数: {mode}")
 
 
 @router.post("/{file_id}/retry/extracting")
 async def retry_extracting(
     file_id: str,
     background_tasks: BackgroundTasks,
-    mode: str = "async",
+    mode: PipelineMode = Query("async"),
     callback_url: Optional[str] = None,
     callback_mode: CallbackModeEnum = CallbackModeEnum.full,
     db: AsyncSession = Depends(get_db),
@@ -1549,8 +1683,17 @@ async def retry_extracting(
 ):
     """重试字段提取（支持 async/stream/sync）。"""
     return await retry_file(
-        file_id, "extracting", background_tasks, mode, None, callback_url, callback_mode,
-        model_config_body, db, request, field_versions_body, rule_versions_body,
+        file_id=file_id,
+        stage="extracting",
+        background_tasks=background_tasks,
+        mode=mode,
+        parser=None,
+        callback_url=callback_url,
+        callback_mode=callback_mode,
+        model_config_body=model_config_body,
+        request=request,
+        field_versions_body=field_versions_body,
+        rule_versions_body=rule_versions_body,
     )
 
 
@@ -1558,7 +1701,7 @@ async def retry_extracting(
 async def retry_analyzing(
     file_id: str,
     background_tasks: BackgroundTasks,
-    mode: str = "async",
+    mode: PipelineMode = Query("async"),
     callback_url: Optional[str] = None,
     callback_mode: CallbackModeEnum = CallbackModeEnum.full,
     db: AsyncSession = Depends(get_db),
@@ -1571,8 +1714,17 @@ async def retry_analyzing(
 ):
     """重试逻辑分析（支持 async/stream/sync）。"""
     return await retry_file(
-        file_id, "analyzing", background_tasks, mode, None, callback_url, callback_mode,
-        model_config_body, db, request, field_versions_body, rule_versions_body,
+        file_id=file_id,
+        stage="analyzing",
+        background_tasks=background_tasks,
+        mode=mode,
+        parser=None,
+        callback_url=callback_url,
+        callback_mode=callback_mode,
+        model_config_body=model_config_body,
+        request=request,
+        field_versions_body=field_versions_body,
+        rule_versions_body=rule_versions_body,
     )
 
 
