@@ -15,6 +15,7 @@ from typing import Callable
 
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError
+from loguru import logger
 
 from utils.config import get_config
 
@@ -88,6 +89,7 @@ class SettingsAuthService:
     MAX_FAILURES = 5
     LOCK_SECONDS = 5 * 60
     MAX_TRACKED = 4096
+    SESSION_CLEANUP_INTERVAL = 60.0
     VERIFY_CONCURRENCY = AUTH_VERIFY_CONCURRENCY
     VERIFY_QUEUE_TIMEOUT = AUTH_VERIFY_QUEUE_TIMEOUT
 
@@ -114,6 +116,8 @@ class SettingsAuthService:
         self._hasher = PasswordHasher()
         self._sessions: dict[bytes, tuple[float, bytes]] = {}
         self._failures: dict[str, _FailureState] = {}
+        self._last_session_cleanup: float = self._clock()
+        self._fp_cache: tuple[tuple[str, str, str], bytes] | None = None
         self._lock = threading.RLock()
         self._verify_semaphore = threading.BoundedSemaphore(self.VERIFY_CONCURRENCY)
         self._async_semaphores: weakref.WeakKeyDictionary[
@@ -128,16 +132,38 @@ class SettingsAuthService:
         expired = [digest for digest, (expires_at, _) in self._sessions.items() if expires_at <= now]
         for digest in expired:
             self._sessions.pop(digest, None)
+        self._last_session_cleanup = now
 
     def _get_active_failure(self, client_ip: str, now: float) -> _FailureState:
         if client_ip not in self._failures and len(self._failures) >= self.MAX_TRACKED:
-            self._failures = {ip: state for ip, state in self._failures.items()
-                              if now - state.last_failed_at < self.LOCK_SECONDS}
+            # 先清理已过期的失败状态（未锁定且超时，或锁定期已过）。
+            self._failures = {
+                ip: state
+                for ip, state in self._failures.items()
+                if (state.locked_until > now)
+                or (state.locked_until == 0.0 and now - state.last_failed_at < self.LOCK_SECONDS)
+            }
             if len(self._failures) >= self.MAX_TRACKED:
-                raise LoginRateLimitedError(
-                    "登录尝试过多，请稍后重试",
-                    retry_after=self.LOCK_SECONDS,
-                )
+                unlocked = [
+                    (ip, state.last_failed_at)
+                    for ip, state in self._failures.items()
+                    if state.locked_until <= now
+                ]
+                if unlocked:
+                    # LRU 淘汰未锁定条目中最久未失败者，防止分散 IP 占满表导致全局拒登 DoS。
+                    victim_ip = min(unlocked, key=lambda item: item[1])[0]
+                    self._failures.pop(victim_ip, None)
+                else:
+                    # 全部处于锁定态时淘汰最早到期的记录并告警，保证新 IP 合法管理员仍可登录。
+                    victim_ip = min(
+                        self._failures.items(),
+                        key=lambda item: item[1].locked_until,
+                    )[0]
+                    self._failures.pop(victim_ip, None)
+                    logger.warning(
+                        "登录限速表已满且全部处于锁定态，淘汰最早到期记录以接纳新请求 count={}",
+                        self.MAX_TRACKED,
+                    )
         state = self._failures.setdefault(client_ip, _FailureState())
         if state.locked_until and state.locked_until <= now:
             state.attempts = 0
@@ -149,10 +175,24 @@ class SettingsAuthService:
     def is_rate_limited(self, client_ip: str) -> bool:
         with self._lock:
             now = self._clock()
-            return self._get_active_failure(client_ip, now).locked_until > now
+            state = self._failures.get(client_ip)
+            if state is None:
+                return False
+            if state.locked_until and state.locked_until <= now:
+                state.attempts = 0
+                state.locked_until = 0.0
+            elif state.attempts and now - state.last_failed_at >= self.LOCK_SECONDS:
+                state.attempts = 0
+            return state.locked_until > now
 
     def _compute_fingerprint(self, expected_user: str, expected_plain: str, encoded_hash: str) -> bytes:
-        return self._digest(repr((expected_user, expected_plain, encoded_hash)))
+        key = (expected_user, expected_plain, encoded_hash)
+        cached = self._fp_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        digest = self._digest(repr(key))
+        self._fp_cache = (key, digest)
+        return digest
 
     def _credential_fingerprint(self) -> bytes:
         return self._compute_fingerprint(
@@ -293,12 +333,18 @@ class SettingsAuthService:
     def validate(self, token: str | None) -> bool:
         if not token:
             return False
+        digest = self._digest(token)
         with self._lock:
             now = self._clock()
-            self._cleanup_sessions(now)
-            session = self._sessions.get(self._digest(token))
-            return (session is not None and session[0] > now
-                    and secrets.compare_digest(session[1], self._credential_fingerprint()))
+            if now - self._last_session_cleanup >= self.SESSION_CLEANUP_INTERVAL:
+                self._cleanup_sessions(now)
+            session = self._sessions.get(digest)
+            if session is None:
+                return False
+            if session[0] <= now:
+                self._sessions.pop(digest, None)
+                return False
+            return secrets.compare_digest(session[1], self._credential_fingerprint())
 
     def revoke(self, token: str | None) -> None:
         if not token:

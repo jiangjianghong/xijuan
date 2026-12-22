@@ -638,3 +638,115 @@ def test_native_yaml_timestamps_are_supported(environment):
     text = re.sub(r"created_at: ['\"]([^'\"]+)['\"]", r"created_at: \1", text)
     path.write_text(text, encoding="utf-8")
     assert service.read()["api_keys"][0]["created_at"]
+
+
+async def test_public_paths_skip_session_validate_even_with_cookie(http, environment, monkeypatch):
+    """带 Cookie 请求公开路径（/health、/ui/js/app.js）不得调用 auth.validate()。"""
+    auth = environment[1]
+    calls = 0
+    original = auth.validate
+
+    def spy_validate(token):
+        nonlocal calls
+        calls += 1
+        return original(token)
+
+    monkeypatch.setattr(auth, "validate", spy_validate)
+    headers = {"Cookie": f"{COOKIE_NAME}=fake-session-token"}
+    assert (await http.get("/health", headers=headers)).status_code == 200
+    assert (await http.get("/ui/js/app.js", headers=headers)).status_code == 200
+    assert calls == 0
+
+
+async def test_api_key_short_circuits_ip_checks_and_hot_revocation_returns_401(http, environment, monkeypatch):
+    """有效 API Key 短路跳过 client_ip/in_networks；配置热替换禁用 Key 后立即 401；IP 白名单仅调 1 次 client_ip。"""
+    from utils import auth_middleware as mw
+
+    await login(http)
+    data = (await create_key(http)).json()["data"]
+    key = data["key"]
+    entry_id = data["api_keys"][0]["id"]
+    http.cookies.clear()
+
+    client_ip_calls = 0
+    in_networks_calls = 0
+    orig_client_ip = mw.client_ip
+    orig_in_networks = mw.in_networks
+
+    def spy_client_ip(request, **kwargs):
+        nonlocal client_ip_calls
+        client_ip_calls += 1
+        return orig_client_ip(request, **kwargs)
+
+    def spy_in_networks(address, networks):
+        nonlocal in_networks_calls
+        in_networks_calls += 1
+        return orig_in_networks(address, networks)
+
+    monkeypatch.setattr(mw, "client_ip", spy_client_ip)
+    monkeypatch.setattr(mw, "in_networks", spy_in_networks)
+
+    # 使用不调用 client_ip() 的探针路由，避免路由自身干扰中间件调用计数
+    @environment[0].get("/api-key-probe")
+    async def api_key_probe(request: Request):
+        return {"identity": request.state.auth_identity}
+
+    headers = {"Authorization": f"Bearer {key}"}
+    assert (await http.get("/api-key-probe", headers=headers)).status_code == 200
+    assert client_ip_calls == 0
+    assert in_networks_calls == 0
+
+    # 通过 AccessControlService 走完整 YAML 写入 + replace_config 热替换禁用该 Key
+    service = environment[2]
+    service.mutate(
+        version=data["version"],
+        kind="api_keys",
+        operation="update",
+        entry_id=entry_id,
+        values={"enabled": False},
+    )
+    assert (await http.get("/api-key-probe", headers=headers)).status_code == 401
+
+    # 未命中 API Key 时，中间件仅调用 1 次 client_ip（其内部查 1 次 trusted_proxies）+ 1 次 ip_allowlist
+    service.mutate(
+        version=service.read()["version"],
+        kind="ip_allowlist",
+        operation="create",
+        values={"name": "单次解析验证", "network": "10.20.30.40"},
+    )
+    client_ip_calls = 0
+    in_networks_calls = 0
+    assert (await http.get("/api-key-probe")).status_code == 200
+    assert client_ip_calls == 1
+    assert in_networks_calls == 2
+
+
+def test_compiled_access_control_200_cidrs_1000_checks_under_30ms():
+    """200 条 CIDR 满配下连续校验 1,000 次耗时 <30ms，并覆盖不同前缀长度与 IPv4/IPv6。"""
+    import time
+    from utils.auth_config import AccessControlConfig, IPAllowEntry
+    from utils.auth_middleware import get_compiled_access_control, in_networks
+
+    entries = [
+        IPAllowEntry(id=f"{i:016x}", name=f"net-{i}", network=f"10.{i}.0.0/16")
+        for i in range(190)
+    ] + [
+        IPAllowEntry(id=f"{190 + i:016x}", name=f"v6-{i}", network=f"2001:db8:{i}::/48")
+        for i in range(10)
+    ]
+    ac = AccessControlConfig(ip_allowlist=entries)
+    compiled = get_compiled_access_control(ac)
+    assert len(compiled.ip_allowlist) == 200
+
+    # 正确性核对
+    assert in_networks("10.0.1.2", compiled.ip_allowlist) is True
+    assert in_networks("10.189.255.254", compiled.ip_allowlist) is True
+    assert in_networks("::ffff:10.5.6.7", compiled.ip_allowlist) is True
+    assert in_networks("2001:db8:9::1", compiled.ip_allowlist) is True
+    assert in_networks("192.0.2.1", compiled.ip_allowlist) is False
+
+    start = time.perf_counter()
+    for _ in range(1000):
+        assert in_networks("192.0.2.1", compiled.ip_allowlist) is False
+    elapsed_ms = (time.perf_counter() - start) * 1000.0
+    assert elapsed_ms < 30.0, f"200 CIDR x 1000 次校验耗时过高: {elapsed_ms:.2f}ms"

@@ -379,3 +379,113 @@ def test_real_argon2_n01_without_lock_contention():
 
     assert elapsed_ms < 2.0
     assert errors and isinstance(errors[0], AuthenticationError)
+
+
+def test_failures_lru_evicts_unlocked_oldest_prevents_global_dos():
+    """4096 个分散 IP 各错 1 次后，第 4097 个新 IP 合法登录仍成功且优先淘汰最旧未锁定条目。"""
+    clock = FakeClock()
+    service = make_service(clock)
+
+    for i in range(service.MAX_TRACKED):
+        ip = f"198.51.{i // 256}.{i % 256}"
+        with pytest.raises(AuthenticationError):
+            service.authenticate("wrong", ip)
+        clock.advance(0.01)
+
+    oldest_ip = "198.51.0.0"
+    newest_ip = f"198.51.{(service.MAX_TRACKED - 1) // 256}.{(service.MAX_TRACKED - 1) % 256}"
+    assert len(service._failures) == service.MAX_TRACKED
+
+    # 第 4097 个新 IP 输错 1 次触发 LRU 淘汰最旧未锁定 IP，不抛 LoginRateLimitedError
+    with pytest.raises(AuthenticationError):
+        service.authenticate("wrong", "203.0.113.10")
+    assert oldest_ip not in service._failures
+    assert newest_ip in service._failures
+    assert len(service._failures) == service.MAX_TRACKED
+
+    # 第 4098 个新 IP 使用正确密码登录直接成功
+    token = service.authenticate("admin-password", "203.0.113.11")
+    assert service.validate(token) is True
+
+
+def test_failures_all_locked_evicts_earliest_expiry_with_warning(monkeypatch):
+    """全部 4096 条均处于锁定态时，淘汰最早到期记录并打 WARNING 日志，放行新 IP 登录。"""
+    from service import settings_auth_service as mod
+
+    clock = FakeClock()
+    service = make_service(clock)
+    warnings: list[str] = []
+    monkeypatch.setattr(mod.logger, "warning", lambda msg, *args: warnings.append(msg.format(*args)))
+
+    now = clock()
+    for i in range(service.MAX_TRACKED):
+        ip = f"192.0.{i // 256}.{i % 256}"
+        service._failures[ip] = mod._FailureState(
+            attempts=service.MAX_FAILURES,
+            locked_until=now + 100.0 + i,
+            last_failed_at=now,
+        )
+
+    token = service.authenticate("admin-password", "203.0.113.99")
+    assert service.validate(token) is True
+    assert "192.0.0.0" not in service._failures
+    assert "192.0.0.1" in service._failures
+    assert len(warnings) == 1
+    assert "锁定态" in warnings[0]
+
+
+def test_validate_lazy_session_cleanup_and_fingerprint_cache(monkeypatch):
+    """validate() 惰性清理：单 token 过期立即 pop；60s 内不全量扫描，超 60s 触发；凭证指纹缓存生效。"""
+    clock = FakeClock()
+    service = make_service(clock)
+    token_a = service.authenticate("admin-password", "127.0.0.1")
+    clock.advance(10)
+    token_b = service.authenticate("admin-password", "127.0.0.1")
+
+    cleanup_calls = 0
+    orig_cleanup = service._cleanup_sessions
+
+    def spy_cleanup(now):
+        nonlocal cleanup_calls
+        cleanup_calls += 1
+        return orig_cleanup(now)
+
+    monkeypatch.setattr(service, "_cleanup_sessions", spy_cleanup)
+
+    # 60s 内 validate 不触发全量 _cleanup_sessions
+    clock.advance(30)
+    assert service.validate(token_a) is True
+    assert service.validate(token_b) is True
+    assert cleanup_calls == 0
+
+    # 手工将 token_a 置为过期，单次 validate 直接 pop token_a 且仍不触发全量清理
+    digest_a = service._digest(token_a)
+    service._sessions[digest_a] = (clock() - 1, service._sessions[digest_a][1])
+    assert service.validate(token_a) is False
+    assert digest_a not in service._sessions
+    assert cleanup_calls == 0
+
+    # 距上次清理超过 60s，validate 触发一次全量清理
+    clock.advance(35)
+    assert service.validate(token_b) is True
+    assert cleanup_calls == 1
+
+    # 凭证指纹按 (username, password, password_hash) 缓存，仅变更时重算
+    digest_calls = 0
+    orig_digest = service._digest
+
+    def spy_digest(value):
+        nonlocal digest_calls
+        digest_calls += 1
+        return orig_digest(value)
+
+    monkeypatch.setattr(service, "_digest", spy_digest)
+    fp1 = service._credential_fingerprint()
+    fp2 = service._credential_fingerprint()
+    assert fp1 == fp2
+    assert digest_calls == 0
+
+    service._password_provider = lambda: "rotated-password"
+    fp3 = service._credential_fingerprint()
+    assert fp3 != fp1
+    assert digest_calls == 1

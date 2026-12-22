@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import secrets
+import weakref
+from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from loguru import logger
@@ -12,12 +14,101 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, RedirectResponse
 
 from service.settings_auth_service import settings_auth
-from utils.config import get_config
+from utils.auth_config import APIKeyEntry, AccessControlConfig, normalize_origin
 from utils.auth_context import request_identity
-from utils.auth_config import normalize_origin
+from utils.config import get_config
 
 COOKIE_NAME = "xijuan_session"
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+
+IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+
+class _CompiledNetworks:
+    """预编译网段索引：按前缀掩码分组实现高速精确匹配，同时保留 tuple 只读语义。"""
+
+    __slots__ = ("networks", "_v4_groups", "_v6_groups")
+
+    def __init__(self, networks: tuple[IPNetwork, ...]) -> None:
+        self.networks = networks
+        v4: dict[int, set[int]] = {}
+        v6: dict[int, set[int]] = {}
+        for net in networks:
+            mask = int(net.netmask)
+            addr = int(net.network_address)
+            target = v4 if net.version == 4 else v6
+            target.setdefault(mask, set()).add(addr)
+        self._v4_groups = tuple((mask, frozenset(addrs)) for mask, addrs in v4.items())
+        self._v6_groups = tuple((mask, frozenset(addrs)) for mask, addrs in v6.items())
+
+    def __contains__(self, parsed: object) -> bool:
+        if isinstance(parsed, ipaddress.IPv4Address):
+            addr_int = int(parsed)
+            return any((addr_int & mask) in addrs for mask, addrs in self._v4_groups)
+        if isinstance(parsed, ipaddress.IPv6Address):
+            addr_int = int(parsed)
+            return any((addr_int & mask) in addrs for mask, addrs in self._v6_groups)
+        return False
+
+    def __iter__(self):
+        return iter(self.networks)
+
+    def __len__(self) -> int:
+        return len(self.networks)
+
+    def __bool__(self) -> bool:
+        return bool(self.networks)
+
+
+@dataclass(frozen=True)
+class CompiledAccessControl:
+    """访问控制预编译索引；API Key 仅建哈希映射，enabled/expires_at 仍动态判定。"""
+
+    trusted_proxies: _CompiledNetworks
+    ip_allowlist: _CompiledNetworks
+    api_keys_by_hash: dict[str, APIKeyEntry]
+
+
+_compiled_cache: tuple[weakref.ReferenceType[AccessControlConfig], tuple, CompiledAccessControl] | None = None
+
+
+def _compile_networks(raw_networks) -> _CompiledNetworks:
+    return _CompiledNetworks(tuple(ipaddress.ip_network(net) for net in raw_networks))
+
+
+def _compile_access_control(ac: AccessControlConfig) -> CompiledAccessControl:
+    api_keys_by_hash: dict[str, APIKeyEntry] = {}
+    for entry in ac.api_keys:
+        api_keys_by_hash.setdefault(entry.key_hash, entry)
+    return CompiledAccessControl(
+        trusted_proxies=_compile_networks(ac.trusted_proxies),
+        ip_allowlist=_compile_networks(entry.network for entry in ac.ip_allowlist if entry.enabled),
+        api_keys_by_hash=api_keys_by_hash,
+    )
+
+
+def get_compiled_access_control(access_control: AccessControlConfig | None = None) -> CompiledAccessControl:
+    """获取当前配置快照对应的预编译索引，使用弱引用对象身份 + 内容签名防撞号与原地修改。"""
+    global _compiled_cache
+    ac = get_config().access_control if access_control is None else access_control
+    signature = (
+        tuple(ac.trusted_proxies),
+        tuple((entry.network, entry.enabled) for entry in ac.ip_allowlist),
+        tuple((entry.key_hash, entry.id) for entry in ac.api_keys),
+    )
+    cached = _compiled_cache
+    if cached is not None:
+        cached_ref, cached_sig, cached_compiled = cached
+        if cached_ref() is ac and cached_sig == signature:
+            return cached_compiled
+    compiled = _compile_access_control(ac)
+    try:
+        ref = weakref.ref(ac)
+    except TypeError:
+        return compiled
+    _compiled_cache = (ref, signature, compiled)
+    return compiled
+
 
 def _address(value: str):
     try:
@@ -29,12 +120,22 @@ def _address(value: str):
 
 def in_networks(address: str, networks) -> bool:
     parsed = _address(address)
-    return parsed is not None and any(parsed in ipaddress.ip_network(net) for net in networks)
+    if parsed is None:
+        return False
+    if isinstance(networks, _CompiledNetworks):
+        return parsed in networks
+    return any(
+        parsed in (
+            net if isinstance(net, (ipaddress.IPv4Network, ipaddress.IPv6Network))
+            else ipaddress.ip_network(net)
+        )
+        for net in networks
+    )
 
 
-def client_ip(request: Request) -> str:
+def client_ip(request: Request, *, compiled: CompiledAccessControl | None = None) -> str:
     peer = request.client.host if request.client else "unknown"
-    trusted = get_config().access_control.trusted_proxies
+    trusted = (compiled or get_compiled_access_control()).trusted_proxies
     if not in_networks(peer, trusted):
         return peer
     forwarded = request.headers.get("x-forwarded-for", "")
@@ -67,7 +168,7 @@ def same_origin(request: Request) -> bool:
         return True
     scheme = request.url.scheme
     peer = request.client.host if request.client else "unknown"
-    if in_networks(peer, get_config().access_control.trusted_proxies):
+    if in_networks(peer, get_compiled_access_control().trusted_proxies):
         forwarded = request.headers.get("x-forwarded-proto")
         if forwarded in {"http", "https"}:
             scheme = forwarded
@@ -100,23 +201,28 @@ def _log_login_origin_rejection(request: Request) -> None:
         forwarded_proto if forwarded_proto in {None, "http", "https"} else "<无效协议>",
         fetch_site if fetch_site in {None, "same-origin", "same-site", "cross-site", "none"} else "<无效标记>",
         str(_address(peer) or "unknown"),
-        in_networks(peer, get_config().access_control.trusted_proxies),
+        in_networks(peer, get_compiled_access_control().trusted_proxies),
     )
 
 
-def api_key_identity(header: str | None) -> str | None:
+def api_key_identity(header: str | None, *, compiled: CompiledAccessControl | None = None) -> str | None:
     if not header:
         return None
     scheme, _, token = header.partition(" ")
     if scheme.lower() != "bearer" or not token.startswith("xj_") or len(token) > 256:
         return None
     digest = hashlib.sha256(token.encode()).hexdigest()
-    now = datetime.now(timezone.utc)
-    for entry in get_config().access_control.api_keys:
-        if (entry.enabled and (entry.expires_at is None or entry.expires_at > now)
-                and secrets.compare_digest(entry.key_hash, digest)):
-            return entry.id
-    return None
+    entry = (compiled or get_compiled_access_control()).api_keys_by_hash.get(digest)
+    if entry is None:
+        return None
+    # 命中哈希索引后再做常量时间复核，并动态判定启用状态与过期时间。
+    if not secrets.compare_digest(entry.key_hash, digest):
+        return None
+    if not entry.enabled:
+        return None
+    if entry.expires_at is not None and entry.expires_at <= datetime.now(timezone.utc):
+        return None
+    return entry.id
 
 
 class AuthMiddleware:
@@ -170,30 +276,32 @@ class AuthMiddleware:
                 return
             public = True
 
-        authenticated = self.auth.validate(request.cookies.get(COOKIE_NAME))
         identity = None
         if not public:
+            authenticated = self.auth.validate(request.cookies.get(COOKIE_NAME))
             if authenticated:
                 identity = "admin"
                 if method not in SAFE_METHODS and request.headers.get("x-requested-with") != "XMLHttpRequest":
                     await respond(JSONResponse({"detail": "请求缺少安全请求头，请刷新页面"}, status_code=403))
                     return
             else:
-                key_id = api_key_identity(request.headers.get("authorization"))
-                allowed_ip = in_networks(client_ip(request), (
-                    entry.network for entry in get_config().access_control.ip_allowlist if entry.enabled
-                ))
-                if key_id or allowed_ip:
-                    identity = f"key:{key_id}" if key_id else f"ip:{client_ip(request)}"
+                compiled = get_compiled_access_control()
+                key_id = api_key_identity(request.headers.get("authorization"), compiled=compiled)
+                if key_id:
+                    identity = f"key:{key_id}"
                 else:
-                    if path == "/" or path.startswith("/ui"):
-                        await respond(RedirectResponse("/ui/login", status_code=303))
+                    ip = client_ip(request, compiled=compiled)
+                    if in_networks(ip, compiled.ip_allowlist):
+                        identity = f"ip:{ip}"
                     else:
-                        await respond(JSONResponse(
-                            {"detail": "请登录或提供有效 API Key"},
-                            status_code=401, headers={"WWW-Authenticate": "Bearer"},
-                        ))
-                    return
+                        if path == "/" or path.startswith("/ui"):
+                            await respond(RedirectResponse("/ui/login", status_code=303))
+                        else:
+                            await respond(JSONResponse(
+                                {"detail": "请登录或提供有效 API Key"},
+                                status_code=401, headers={"WWW-Authenticate": "Bearer"},
+                            ))
+                        return
         scope.setdefault("state", {})["auth_identity"] = identity
 
         async def secured_send(message):
