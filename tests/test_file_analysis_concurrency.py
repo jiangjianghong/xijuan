@@ -193,7 +193,7 @@ async def test_run_analysis_persists_and_callbacks_in_rule_order(monkeypatch):
     callbacks = []
     compute_active = 0
 
-    async def fake_load(file_id, session):
+    async def fake_load(file_id, session, **_kwargs):
         return rules, {}, {}, {}
 
     async def fake_compute(rule, *args, **kwargs):
@@ -203,7 +203,7 @@ async def test_run_analysis_persists_and_callbacks_in_rule_order(monkeypatch):
         compute_active -= 1
         return _computed(rule, result=rule.rule_id)
 
-    async def fake_persist(file_id, item, session):
+    async def fake_persist(file_id, item, session, **_kwargs):
         assert compute_active == 0
         persisted.append(item.rule_id)
         await asyncio.sleep(0)
@@ -242,13 +242,13 @@ async def test_run_analysis_simple_callback_skips_rule_done(monkeypatch):
     rules = [_rule("r1"), _rule("r2")]
     callbacks = []
 
-    async def fake_load(file_id, session):
+    async def fake_load(file_id, session, **_kwargs):
         return rules, {}, {}, {}
 
     async def fake_compute(rule, *args, **kwargs):
         return _computed(rule, result=rule.rule_id)
 
-    async def fake_persist(file_id, item, session):
+    async def fake_persist(file_id, item, session, **_kwargs):
         return None
 
     async def fake_callback(url, file_id, status, *, event=None, data=None):
@@ -280,14 +280,14 @@ async def test_run_analysis_stream_yields_in_rule_order(monkeypatch):
     rules = [_rule("r1"), _rule("r2"), _rule("r3")]
     persisted = []
 
-    async def fake_load(file_id, session):
+    async def fake_load(file_id, session, **_kwargs):
         return rules, {}, {}, {}
 
     async def fake_compute(rule, *args, **kwargs):
         await asyncio.sleep({"r1": .03, "r2": .02, "r3": .01}[rule.rule_id])
         return _computed(rule, result=rule.rule_id)
 
-    async def fake_persist(file_id, item, session):
+    async def fake_persist(file_id, item, session, **_kwargs):
         persisted.append(item.rule_id)
 
     monkeypatch.setattr(
