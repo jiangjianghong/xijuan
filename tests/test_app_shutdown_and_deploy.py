@@ -150,6 +150,7 @@ async def test_lifespan_shutdown_order_and_task_names(monkeypatch):
     monkeypatch.setattr(app_module, "retention_loop", fake_loop)
     monkeypatch.setattr(app_module, "agent_conversation_retention_loop", fake_loop)
     monkeypatch.setattr(app_module, "sampler_loop", fake_loop)
+    monkeypatch.setattr(app_module, "lease_reaper_loop", fake_loop)
     monkeypatch.setattr(app_module, "close_http_pools", fake_close_http)
     monkeypatch.setattr(app_module, "_close_milvus_safely", fake_close_milvus)
     monkeypatch.setattr(app_module, "get_engine", lambda: _DummyEngine(fake_dispose))
@@ -160,6 +161,7 @@ async def test_lifespan_shutdown_order_and_task_names(monkeypatch):
         await asyncio.sleep(0)
         assert sorted(created_names) == [
             "agent-conversation-retention-loop",
+            "lease-reaper-loop",
             "pdf-retention-loop",
             "runtime-monitor-sampler",
         ]
@@ -174,7 +176,7 @@ async def test_lifespan_shutdown_order_and_task_names(monkeypatch):
         "logger_complete",
     ]
     cancel_indices = [i for i, e in enumerate(events) if e.startswith("cancelled:")]
-    assert len(cancel_indices) == 3
+    assert len(cancel_indices) == 4
     assert max(cancel_indices) < events.index("close_http")
 
 
@@ -214,6 +216,7 @@ async def test_lifespan_shutdown_exception_isolation(monkeypatch):
     monkeypatch.setattr(app_module, "retention_loop", idle_loop)
     monkeypatch.setattr(app_module, "agent_conversation_retention_loop", idle_loop)
     monkeypatch.setattr(app_module, "sampler_loop", idle_loop)
+    monkeypatch.setattr(app_module, "lease_reaper_loop", idle_loop)
     monkeypatch.setattr(app_module, "close_http_pools", boom_http)
     monkeypatch.setattr(app_module, "_close_milvus_safely", boom_milvus)
     monkeypatch.setattr(app_module, "get_engine", lambda: _DummyEngine(boom_dispose))
@@ -270,6 +273,7 @@ async def test_lifespan_shutdown_times_out_stubborn_task(monkeypatch):
     monkeypatch.setattr(app_module, "retention_loop", stubborn_loop)
     monkeypatch.setattr(app_module, "agent_conversation_retention_loop", quick_loop)
     monkeypatch.setattr(app_module, "sampler_loop", quick_loop)
+    monkeypatch.setattr(app_module, "lease_reaper_loop", quick_loop)
     monkeypatch.setattr(app_module, "close_http_pools", lambda: asyncio.sleep(0))
     monkeypatch.setattr(app_module, "_close_milvus_safely", lambda: asyncio.sleep(0))
     monkeypatch.setattr(app_module, "get_engine", lambda: _DummyEngine(fake_dispose))

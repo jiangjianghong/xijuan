@@ -86,6 +86,9 @@ class ServerConfig(BaseModel):
     limit_concurrency: int = Field(200, ge=10)
     timeout_keep_alive: int = Field(15, ge=1)
     timeout_graceful_shutdown: int = Field(20, ge=1)
+    lease_ttl_seconds: int = Field(90, ge=30)
+    lease_heartbeat_seconds: int = Field(20, ge=5)
+    lease_reaper_interval_seconds: int = Field(30, ge=10)
 
 
 class MineruConfig(BaseModel):

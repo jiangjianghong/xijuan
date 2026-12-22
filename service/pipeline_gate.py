@@ -11,24 +11,87 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 
 from loguru import logger
-from sqlalchemy import update
+from sqlalchemy import or_, select, update
 
 from model.tables import File
+from service.lease_service import (
+    INSTANCE_ID,
+    build_lease_expiry_expr,
+    build_now_expr,
+    resolve_lease_ttl,
+)
 from utils.concurrency import get_limiter, limiter_context
 from utils.config import get_config
 
+_ACTIVE_STAGES = frozenset({
+    "parsing",
+    "tableing",
+    "chunking",
+    "embedding",
+    "extracting",
+    "analyzing",
+})
 
-async def mark_file_queued(file_id: str) -> None:
-    """把文件标记为排队中。用独立短会话并立即提交，让前端轮询可见。"""
+
+async def mark_file_queued(
+    file_id: str,
+    *,
+    retry_from_stage: str | None = None,
+    last_stable_progress: str | None = None,
+    claim_lease: bool = False,
+    owner: str | None = None,
+    ttl_seconds: int | None = None,
+) -> None:
+    """把文件标记为排队中。用独立短会话并立即提交，让前端轮询可见。
+
+    Bug 13 阶段 1：支持记录 `retry_from_stage`、保护 `last_stable_progress`，
+    并可选通过 `claim_lease=True` 原子写入轻量租约。
+    """
     from model.database import get_session_factory
 
     session_factory = get_session_factory()
     async with session_factory() as session:
-        await session.execute(
-            update(File)
-            .where(File.file_id == file_id)
-            .values(progress="queued", error=None)
-        )
+        values: dict[str, object] = {"progress": "queued", "error": None}
+        if retry_from_stage is not None:
+            values["retry_from_stage"] = retry_from_stage
+
+        if last_stable_progress is not None:
+            values["last_stable_progress"] = last_stable_progress
+        else:
+            row = (
+                await session.execute(
+                    select(File.progress, File.last_stable_progress).where(
+                        File.file_id == file_id
+                    )
+                )
+            ).first()
+            if row is not None:
+                curr_progress, curr_stable = row
+                if (
+                    curr_progress
+                    and curr_progress != "queued"
+                    and curr_progress not in _ACTIVE_STAGES
+                ):
+                    values["last_stable_progress"] = curr_progress
+                elif curr_stable:
+                    values["last_stable_progress"] = curr_stable
+
+        stmt = update(File).where(File.file_id == file_id)
+        if claim_lease:
+            lease_owner = owner or INSTANCE_ID
+            ttl = resolve_lease_ttl(ttl_seconds)
+            now_expr = build_now_expr(session)
+            values["lease_owner"] = lease_owner
+            values["lease_expires_at"] = build_lease_expiry_expr(session, ttl)
+            stmt = stmt.where(
+                or_(
+                    File.lease_expires_at.is_(None),
+                    File.lease_expires_at < now_expr,
+                    File.lease_owner == lease_owner,
+                )
+            )
+
+        await session.execute(stmt.values(**values))
         await session.commit()
 
 

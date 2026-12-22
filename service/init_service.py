@@ -10,27 +10,21 @@ from contextlib import asynccontextmanager
 from typing import Optional
 
 from loguru import logger
-from sqlalchemy import select, update, delete, text
+from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from model.database import build_mysql_url, get_engine, get_session_factory
 from utils.config import get_config
 from model.tables import (
-    AnalysisResult,
     Base,
-    DocType,
-    ExtractionResult,
     File,
-    FileChunk,
-    FileContent,
-    FileTable,
 )
 from utils.milvus_client import MilvusClient
 
 
 # 数据库 schema 版本与初始化锁配置
-CURRENT_SCHEMA_VERSION = 3
+CURRENT_SCHEMA_VERSION = 4
 SCHEMA_VERSION_META_KEY = "schema_version"
 SCHEMA_INIT_LOCK_NAME = "xijuan_schema_init"
 SCHEMA_INIT_LOCK_TIMEOUT = 30
@@ -114,6 +108,13 @@ _COLUMN_MIGRATIONS: list[tuple[str, str, str]] = [
     ("extraction_result", "field_version", "INT NULL"),
     ("analysis_result", "rule_version", "INT NULL"),
     ("files", "mineru_task_id", "VARCHAR(128) NULL"),
+    # Bug 13 阶段 1：轻量租约、重试起始阶段与运行版本列
+    ("files", "retry_from_stage", "VARCHAR(32) NULL"),
+    ("files", "last_stable_progress", "VARCHAR(32) NULL"),
+    ("files", "lease_owner", "VARCHAR(128) NULL"),
+    ("files", "lease_expires_at", "DATETIME NULL"),
+    ("files", "run_version", "BIGINT NOT NULL DEFAULT 0"),
+    ("files", "parsing_substage", "VARCHAR(32) NULL"),
 ]
 
 # ENUM 扩展迁移清单：(表名, 列名, 必须包含的枚举字面量, 目标列定义, 日志说明)
@@ -626,142 +627,34 @@ async def init_database() -> None:
 
 
 async def recover_abnormal_status(session: AsyncSession) -> None:
-    """将所有处理中（*ing）状态恢复为对应的失败状态。
+    """按租约过期精准恢复异常状态（Bug 13 阶段 1 最小止血）。
 
-    - queued → parsing_failed
-    - parsing → parsing_failed
-    - tableing → tableing_failed
-    - chunking → chunking_failed
-    - embedding → embedding_failed
-    - extracting → extracting_failed
-    - analyzing → analyzing_failed
+    不再无差别把全表 `*ing` / `queued` 改写为 `parsing_failed`，
+    改为调用 `reap_expired_leases()`：
+    - 仅回收已过期或无租约的异常行；
+    - 绝不触碰 `lease_expires_at >= NOW()` 的活跃任务；
+    - 绝不删除任何上游已成功数据。
     """
-    # 先归一化历史状态名，确保后续统一按 tableing/tableing_failed 处理
-    legacy_status_mapping = {
-        "table_name_validating": "tableing",
-        "table_name_validating_failed": "tableing_failed",
-    }
-    for old_status, new_status in legacy_status_mapping.items():
-        stmt = (
-            update(File)
-            .where(File.progress == old_status)
-            .values(progress=new_status)
-        )
-        result = await session.execute(stmt)
-        if result.rowcount > 0:
-            logger.info("归一化历史状态 {} -> {}: {} 条记录", old_status, new_status, result.rowcount)
+    from service.lease_service import reap_expired_leases
 
-    status_mapping = {
-        # 排队中的文件在重启后不会自行启动（BackgroundTasks 已丢失），
-        # 归入 parsing_failed 让用户可以显式重试
-        "queued": "parsing_failed",
-        "parsing": "parsing_failed",
-        "tableing": "tableing_failed",
-        "chunking": "chunking_failed",
-        "embedding": "embedding_failed",
-        "extracting": "extracting_failed",
-        "analyzing": "analyzing_failed",
-    }
-
-    for ing_status, failed_status in status_mapping.items():
-        stmt = (
-            update(File)
-            .where(File.progress == ing_status)
-            .values(progress=failed_status, error=f"服务重启时状态恢复：{ing_status} -> {failed_status}")
-        )
-        result = await session.execute(stmt)
-        if result.rowcount > 0:
-            logger.info("恢复 {} 状态为 {}: {} 条记录", ing_status, failed_status, result.rowcount)
-
-    await session.commit()
-    logger.info("异常状态恢复完成")
+    stats = await reap_expired_leases(session)
+    logger.info("异常状态恢复完成（按租约精准回收）: {}", stats)
 
 
 async def cleanup_garbage_data(
     session: AsyncSession,
     milvus_client: Optional[MilvusClient] = None,
 ) -> None:
-    """根据失败状态执行对应的垃圾数据清理。
+    """已停用启动时对历史全表 `*_failed` 的破坏性清空（Bug 13 阶段 1）。
 
-    - parsing_failed → 清理 file_content, file_table, file_chunk, Milvus
-    - tableing_failed → 清理 file_table, file_chunk, extraction_result, analysis_result, Milvus
-    - chunking_failed → 清理 file_chunk, Milvus
-    - embedding_failed → 清理 Milvus 中 file_id 对应记录
-    - extracting_failed → 清理 extraction_result 中 file_id 对应记录
-    - analyzing_failed → 清理 analysis_result 中 file_id 对应记录
+    保留函数签名与 `milvus_client` 可选参数以兼容既有调用方；
+    启动时绝不再凭 `*_failed` 状态清空正文、表格、分块、抽取、分析、向量或原件。
     """
-    def delete_milvus_file(file_id: str) -> None:
-        if milvus_client is None:
-            return
-        try:
-            milvus_client.delete_by_file_id(file_id)
-        except Exception as e:
-            logger.warning("Milvus 删除 file_id={} 失败: {}", file_id, e)
-
-    # parsing_failed: 清理 file_content, file_table, file_chunk, Milvus
-    stmt = select(File.file_id).where(File.progress == "parsing_failed")
-    result = await session.execute(stmt)
-    parsing_failed_ids = [row[0] for row in result.fetchall()]
-    for file_id in parsing_failed_ids:
-        await session.execute(delete(FileContent).where(FileContent.file_id == file_id))
-        await session.execute(delete(FileTable).where(FileTable.file_id == file_id))
-        await session.execute(delete(FileChunk).where(FileChunk.file_id == file_id))
-        delete_milvus_file(file_id)
-    if parsing_failed_ids:
-        logger.info("清理 parsing_failed 数据: {} 个文件", len(parsing_failed_ids))
-
-    # tableing_failed: 清理 file_table, file_chunk, extraction_result, analysis_result, Milvus
-    stmt = select(File.file_id).where(File.progress == "tableing_failed")
-    result = await session.execute(stmt)
-    tableing_failed_ids = [row[0] for row in result.fetchall()]
-    for file_id in tableing_failed_ids:
-        await session.execute(delete(FileTable).where(FileTable.file_id == file_id))
-        await session.execute(delete(FileChunk).where(FileChunk.file_id == file_id))
-        await session.execute(delete(ExtractionResult).where(ExtractionResult.file_id == file_id))
-        await session.execute(delete(AnalysisResult).where(AnalysisResult.file_id == file_id))
-        delete_milvus_file(file_id)
-    if tableing_failed_ids:
-        logger.info("清理 tableing_failed 数据: {} 个文件", len(tableing_failed_ids))
-
-    # chunking_failed: 清理 file_chunk, Milvus
-    stmt = select(File.file_id).where(File.progress == "chunking_failed")
-    result = await session.execute(stmt)
-    chunking_failed_ids = [row[0] for row in result.fetchall()]
-    for file_id in chunking_failed_ids:
-        await session.execute(delete(FileChunk).where(FileChunk.file_id == file_id))
-        delete_milvus_file(file_id)
-    if chunking_failed_ids:
-        logger.info("清理 chunking_failed 数据: {} 个文件", len(chunking_failed_ids))
-
-    # embedding_failed: 清理 Milvus
-    stmt = select(File.file_id).where(File.progress == "embedding_failed")
-    result = await session.execute(stmt)
-    embedding_failed_ids = [row[0] for row in result.fetchall()]
-    for file_id in embedding_failed_ids:
-        delete_milvus_file(file_id)
-    if embedding_failed_ids:
-        logger.info("清理 embedding_failed 数据: {} 个文件", len(embedding_failed_ids))
-
-    # extracting_failed: 清理 extraction_result
-    stmt = select(File.file_id).where(File.progress == "extracting_failed")
-    result = await session.execute(stmt)
-    extracting_failed_ids = [row[0] for row in result.fetchall()]
-    for file_id in extracting_failed_ids:
-        await session.execute(delete(ExtractionResult).where(ExtractionResult.file_id == file_id))
-    if extracting_failed_ids:
-        logger.info("清理 extracting_failed 数据: {} 个文件", len(extracting_failed_ids))
-
-    # analyzing_failed: 清理 analysis_result
-    stmt = select(File.file_id).where(File.progress == "analyzing_failed")
-    result = await session.execute(stmt)
-    analyzing_failed_ids = [row[0] for row in result.fetchall()]
-    for file_id in analyzing_failed_ids:
-        await session.execute(delete(AnalysisResult).where(AnalysisResult.file_id == file_id))
-    if analyzing_failed_ids:
-        logger.info("清理 analyzing_failed 数据: {} 个文件", len(analyzing_failed_ids))
-
-    await session.commit()
-    logger.info("垃圾数据清理完成")
+    _ = (session, milvus_client)
+    logger.warning(
+        "已停用启动时 cleanup_garbage_data 对历史 *_failed 数据的全表破坏性清理"
+        "（Bug 13 阶段 1）；已有解析/表格/分块/抽取/分析/向量/原件全部保留"
+    )
 
 
 async def cleanup_orphan_pdfs(

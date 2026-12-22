@@ -18,6 +18,7 @@ from blue_print import register_routers
 from model.database import get_engine
 from service.init_service import run_init
 from service.agent_conversation_retention_service import agent_conversation_retention_loop
+from service.lease_service import lease_reaper_loop
 from service.retention_service import retention_loop
 from service.runtime_monitor_service import sampler_loop
 from service.settings_auth_service import shutdown_auth_executor
@@ -105,7 +106,17 @@ async def lifespan(app: FastAPI):
     )
     # 并发水位按秒采样,供运行台展示历史曲线(纯内存,重启清零)
     sampler_task = asyncio.create_task(sampler_loop(), name="runtime-monitor-sampler")
-    background_tasks = (cleanup_task, agent_cleanup_task, sampler_task)
+    # Bug 13 阶段 1：后台租约回收巡检（仅回收过期/无租约异常行，不删上游数据）
+    lease_reaper_task = asyncio.create_task(
+        lease_reaper_loop(),
+        name="lease-reaper-loop",
+    )
+    background_tasks = (
+        cleanup_task,
+        agent_cleanup_task,
+        sampler_task,
+        lease_reaper_task,
+    )
     for task in background_tasks:
         task.add_done_callback(_on_background_task_done)
     try:

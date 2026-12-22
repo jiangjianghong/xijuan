@@ -264,6 +264,15 @@ class File(Base):
     start_analyzing_time: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     end_analyzing_time: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     progress: Mapped[str] = mapped_column(String(32), default="parsing")
+    # Bug 13 阶段 1：轻量租约、重试起始阶段与运行版本列（不引入 job_run 多版本表）
+    retry_from_stage: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    last_stable_progress: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    lease_owner: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    run_version: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
+    parsing_substage: Mapped[str | None] = mapped_column(String(32), nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), onupdate=func.now()

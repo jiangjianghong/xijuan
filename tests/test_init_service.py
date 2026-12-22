@@ -209,36 +209,33 @@ async def test_startup_continues_when_milvus_is_unavailable(monkeypatch):
 
 @pytest.mark.anyio
 async def test_garbage_cleanup_keeps_sql_cleanup_when_milvus_is_unavailable():
+    """Bug 13 阶段 1：已停用启动时对历史 *_failed 数据的破坏性清空。"""
     from service.init_service import cleanup_garbage_data
-
-    class FakeResult:
-        def __init__(self, rows=()):
-            self.rows = list(rows)
-
-        def fetchall(self):
-            return self.rows
 
     class FakeSession:
         def __init__(self):
             self.statements = []
-            self.select_count = 0
             self.committed = False
 
         async def execute(self, statement):
-            sql = str(statement)
-            self.statements.append(sql)
-            if sql.lstrip().upper().startswith("SELECT"):
-                self.select_count += 1
-                rows = [("failed-file",)] if self.select_count == 1 else []
-                return FakeResult(rows)
-            return FakeResult()
+            self.statements.append(str(statement))
+            raise AssertionError("Bug 13 阶段 1 起 cleanup_garbage_data 不应再执行全表 SQL 删除")
 
         async def commit(self):
             self.committed = True
 
+    class SpyMilvus:
+        def __init__(self):
+            self.deleted_ids = []
+
+        def delete_by_file_id(self, file_id):
+            self.deleted_ids.append(file_id)
+
     session = FakeSession()
+    milvus = SpyMilvus()
 
-    await cleanup_garbage_data(session, milvus_client=None)
+    await cleanup_garbage_data(session, milvus_client=milvus)
 
-    assert sum(sql.lstrip().upper().startswith("DELETE") for sql in session.statements) == 3
-    assert session.committed
+    assert session.statements == []
+    assert milvus.deleted_ids == []
+    assert not session.committed

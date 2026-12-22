@@ -419,7 +419,7 @@ async def test_migration_drops_redundant_indexes_and_keeps_primary_plan(
             )
         )
 
-    assert init_service.CURRENT_SCHEMA_VERSION == 3
+    assert init_service.CURRENT_SCHEMA_VERSION >= 3
     await init_service.init_database()
 
     async with temp_engine.begin() as conn:
@@ -429,7 +429,7 @@ async def test_migration_drops_redundant_indexes_and_keeps_primary_plan(
             )
         ).scalar()
         assert meta_ver == init_service.build_schema_version_tag()
-        assert str(meta_ver).startswith("3:")
+        assert int(str(meta_ver).split(":", 1)[0]) >= 3
 
         # 断言 4 个冗余索引已全部移除
         for table_name, index_name in redundant_indexes:

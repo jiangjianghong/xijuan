@@ -124,13 +124,14 @@ async def test_mark_queued_failure_does_not_block_pipeline():
     assert result == "进来了"
 
 
-def test_queued_is_recovered_as_parsing_failed():
-    """queued 属于「重启后不会自己跑起来」的状态，必须归为 parsing_failed。"""
+def test_queued_recovery_delegates_to_lease_reaper():
+    """Bug 13 阶段 1：重启恢复改为按租约精准回收，不再把全部 queued 无差别标为 parsing_failed。"""
     import inspect
 
     import service.init_service as init_service
 
-    source = inspect.getsource(init_service)
-    assert '"queued": "parsing_failed"' in source, (
-        "崩溃恢复未覆盖 queued，排队中的文件会成为永久幽灵"
+    source = inspect.getsource(init_service.recover_abnormal_status)
+    assert "reap_expired_leases" in source, "recover_abnormal_status 应委托给 reap_expired_leases"
+    assert '"queued": "parsing_failed"' not in source, (
+        "禁止再将全部 queued 无差别改写为 parsing_failed（会触发 E01）"
     )
