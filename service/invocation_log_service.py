@@ -4,17 +4,20 @@ from __future__ import annotations
 
 import uuid
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime
 from typing import Any
 
+import anyio
 from sqlalchemy import update
 from loguru import logger
 
 from model.database import get_session_factory
 from model.tables import File, InvocationLog
 from utils.model_config import redact_model_config
-from utils.token_usage import token_usage_scope
+from utils.token_usage import TokenUsageScope, bind_token_usage_scope
+
+_LOG_FINALIZE_TIMEOUT = 5.0
 
 
 def new_log_id() -> str:
@@ -54,17 +57,34 @@ async def safe_update_log(log_id: str | None, **values: Any) -> None:
 @asynccontextmanager
 async def track_analysis_call(log_id: str | None):
     await safe_update_log(log_id, status="running", started_at=datetime.now())
-    async with token_usage_scope("independent_analysis") as usage:
-        try:
+    usage = TokenUsageScope("independent_analysis", {})
+    error: str | None = None
+    try:
+        with bind_token_usage_scope(usage):
             yield usage
-        except asyncio.CancelledError:
-            await safe_update_log(log_id, status="failed", error="流式连接关闭，独立分析已中断", finished_at=datetime.now())
-            raise
-        except Exception as exc:
-            await safe_update_log(log_id, status="failed", error=f"{type(exc).__name__}: {exc}", finished_at=datetime.now())
-            raise
-        finally:
-            await safe_update_log(log_id, **_usage_log_fields(usage.snapshot()))
+    except (asyncio.CancelledError, GeneratorExit):
+        error = "流式连接关闭，独立分析已中断"
+        raise
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        raise
+    except BaseException as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        raise
+    finally:
+        with anyio.move_on_after(_LOG_FINALIZE_TIMEOUT, shield=True) as scope:
+            if error is not None:
+                await safe_update_log(
+                    log_id,
+                    status="failed",
+                    error=error,
+                    finished_at=datetime.now(),
+                    **_usage_log_fields(usage.snapshot()),
+                )
+            else:
+                await safe_update_log(log_id, **_usage_log_fields(usage.snapshot()))
+        if scope.cancelled_caught:
+            logger.warning("收尾独立分析调用日志超时: log_id={}", log_id)
 
 
 async def complete_analysis_log(log_id: str | None, result: dict) -> None:
@@ -80,31 +100,54 @@ async def complete_analysis_log(log_id: str | None, result: dict) -> None:
 
 
 @asynccontextmanager
-async def track_file_call(log_id: str | None, file_id: str, session):
-    """仅正式上传和重试使用；调试接口不进入此上下文。"""
+async def track_file_call(
+    log_id: str | None,
+    file_id: str,
+    session,
+    *,
+    bind_scope: bool = True,
+):
+    """仅正式上传和重试使用；调试接口不进入此上下文。
+
+    流式路径传 ``bind_scope=False``，改由 ``bind_context_stream`` 逐 ``anext()``
+    绑定 ``bind_token_usage_scope(usage)``，避免跨 ``yield`` 持有 ``ContextVar``。
+    """
     await safe_update_log(log_id, status="running", started_at=datetime.now())
-    error = None
-    async with token_usage_scope("file_processing") as usage:
-        try:
+    error: str | None = None
+    usage = TokenUsageScope("file_processing", {})
+    scope_cm = bind_token_usage_scope(usage) if bind_scope else nullcontext(usage)
+    try:
+        with scope_cm:
             yield usage
-        except asyncio.CancelledError:
-            error = "流式连接关闭，文件处理已中断"
-            raise
-        except Exception as exc:
-            error = f"{type(exc).__name__}: {exc}"
-            raise
-        finally:
-            if log_id:
+    except (asyncio.CancelledError, GeneratorExit):
+        error = "流式连接关闭，文件处理已中断"
+        raise
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        raise
+    except BaseException as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        raise
+    finally:
+        if log_id:
+            with anyio.move_on_after(_LOG_FINALIZE_TIMEOUT, shield=True) as shield_scope:
                 try:
                     # 业务写入失败时先释放事务，否则查询快照也会失败。
                     await session.rollback()
-                    await finalize_file_log(log_id, file_id, error, token_usage=usage.snapshot())
+                    await finalize_file_log(
+                        log_id, file_id, error, token_usage=usage.snapshot()
+                    )
                 except Exception:
                     logger.exception("保存文件调用日志快照失败: log_id={}", log_id)
                     await safe_update_log(
-                        log_id, status="failed", error=error or "保存结果快照失败",
-                        finished_at=datetime.now(), **_usage_log_fields(usage.snapshot()),
+                        log_id,
+                        status="failed",
+                        error=error or "保存结果快照失败",
+                        finished_at=datetime.now(),
+                        **_usage_log_fields(usage.snapshot()),
                     )
+            if shield_scope.cancelled_caught:
+                logger.warning("收尾文件调用日志快照超时: log_id={}, file_id={}", log_id, file_id)
 
 
 def _usage_log_fields(usage: dict | None) -> dict:

@@ -137,6 +137,11 @@ async def pipeline_slot(
     if file_name:
         ambient["file_name"] = file_name
 
+    # 不跨 yield 持有 limiter_context（ContextVar），防止异步生成器跨 Task 关闭时 reset() 报错；
+    # acquire/release 通过显式 token 配对，释放阶段不依赖 ContextVar token reset。
     with limiter_context(**ambient):
-        async with limiter.context(context):
-            yield
+        token = await limiter.acquire(context)
+    try:
+        yield
+    finally:
+        limiter.release(token)

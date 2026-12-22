@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import ExitStack, aclosing
 import re
 import time
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
+import anyio
 from fastapi import APIRouter, BackgroundTasks, Body, Depends, Form, HTTPException, Query, Request, UploadFile, File
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse
 from loguru import logger
 from sqlalchemy import case, delete, func, select, text, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -87,6 +89,7 @@ from service.extraction_service import (
     split_md_by_pages,
     strip_legacy_model_pages,
 )
+from utils.concurrency import limiter_context
 from utils.config import get_config
 from utils.file_utils import generate_file_id
 from utils.milvus_client import get_milvus_client
@@ -94,6 +97,8 @@ from utils.page_mapping import build_page_mapping, lookup_section_page_range
 from utils.model_config import (
     MODEL_CONFIG_DESCRIPTION, parse_model_config, redact_model_config, validate_model_config,
 )
+from utils.streaming import ClosingStreamingResponse, bind_context_stream
+from utils.token_usage import bind_token_usage_scope
 
 router = APIRouter(prefix="/file", tags=["file"])
 
@@ -709,6 +714,29 @@ async def _raw_file_request(request: Request) -> dict:
     }
 
 
+def _pipeline_ambient_context_factory(
+    *,
+    file_id: str,
+    type_id: str,
+    file_name: str | None = None,
+    usage=None,
+):
+    """构造单次 anext() 期间临时绑定日志/并发/用量 ContextVar 的上下文工厂。"""
+    ambient: Dict[str, Any] = {"file_id": file_id}
+    if file_name:
+        ambient["file_name"] = file_name
+
+    def _factory() -> ExitStack:
+        stack = ExitStack()
+        stack.enter_context(log_context(file_id=file_id, type_id=type_id))
+        stack.enter_context(limiter_context(**ambient))
+        if usage is not None:
+            stack.enter_context(bind_token_usage_scope(usage))
+        return stack
+
+    return _factory
+
+
 async def _run_pipeline_background(
     file_id: str,
     file_name: str,
@@ -725,7 +753,8 @@ async def _run_pipeline_background(
 
     pipeline_started = False
     try:
-        with log_context(file_id=file_id, type_id=type_id):
+        ambient = {"file_id": file_id, **({"file_name": file_name} if file_name else {})}
+        with log_context(file_id=file_id, type_id=type_id), limiter_context(**ambient):
             async with pipeline_slot(file_id, file_name=file_name):
                 session_factory = get_session_factory()
                 async with session_factory() as session:
@@ -765,23 +794,43 @@ async def _stream_pipeline_generator(
 
     pipeline_started = False
     try:
-        with log_context(file_id=file_id, type_id=type_id):
-            async with pipeline_slot(file_id, file_name=file_name):
-                session_factory = get_session_factory()
-                async with session_factory() as session:
-                    async with track_file_call(log_id, file_id, session):
-                        pipeline_started = True
-                        async for event in run_pipeline_stream(
-                            file_id, file_name, file_content_bytes, session,
-                            parser=parser,
-                            **({"model_config": model_config} if model_config is not None else {}),
-                        ):
+        async with pipeline_slot(file_id, file_name=file_name):
+            session_factory = get_session_factory()
+            async with session_factory() as session:
+                async with track_file_call(
+                    log_id, file_id, session, bind_scope=False
+                ) as usage:
+                    pipeline_started = True
+                    ctx_factory = _pipeline_ambient_context_factory(
+                        file_id=file_id,
+                        type_id=type_id,
+                        file_name=file_name,
+                        usage=usage,
+                    )
+                    async with aclosing(
+                        bind_context_stream(
+                            run_pipeline_stream(
+                                file_id, file_name, file_content_bytes, session,
+                                parser=parser,
+                                **({"model_config": model_config} if model_config is not None else {}),
+                            ),
+                            ctx_factory,
+                        )
+                    ) as stream:
+                        async for event in stream:
                             yield event
     except asyncio.CancelledError as e:
         if not pipeline_started:
             await mark_file_failed_with_retry(
                 None, file_id, "parsing_failed", e
             )
+        raise
+    except GeneratorExit as e:
+        if not pipeline_started:
+            with anyio.move_on_after(5.0, shield=True):
+                await mark_file_failed_with_retry(
+                    None, file_id, "parsing_failed", e
+                )
         raise
     except Exception as e:
         if not pipeline_started:
@@ -969,7 +1018,7 @@ async def parse_file(
             },
         )
     elif mode == "stream":
-        return StreamingResponse(
+        return ClosingStreamingResponse(
             _stream_pipeline_generator(
                 file_id, file_name, file_content_bytes, type_id, log_id, request_model_config, effective_parser
             ),
@@ -981,7 +1030,8 @@ async def parse_file(
             },
         )
     else:
-        with log_context(file_id=file_id, type_id=type_id):
+        ambient = {"file_id": file_id, **({"file_name": file_name} if file_name else {})}
+        with log_context(file_id=file_id, type_id=type_id), limiter_context(**ambient):
             async with pipeline_slot(file_id, file_name=file_name):
                 async with get_session_factory()() as db:
                     async with track_file_call(log_id, file_id, db):
@@ -1355,23 +1405,37 @@ async def retry_file(
 
             task = _register_active_task(file_id)
             try:
-                with log_context(file_id=file_id, type_id=type_id):
-                    async with pipeline_slot(file_id, file_name=file_name):
-                        session_factory = get_session_factory()
-                        async with session_factory() as session:
-                            async with track_file_call(log_id, file_id, session):
-                                async for event in run_from_stage_stream(
-                                    file_id, stage, session, parser=effective_parser,
-                                    run_version=new_run_version,
-                                    frozen_config_snapshot=config_snapshot,
-                                    **({"model_config": request_model_config} if request_model_config is not None else {}),
-                                ):
+                async with pipeline_slot(file_id, file_name=file_name):
+                    session_factory = get_session_factory()
+                    async with session_factory() as session:
+                        async with track_file_call(
+                            log_id, file_id, session, bind_scope=False
+                        ) as usage:
+                            ctx_factory = _pipeline_ambient_context_factory(
+                                file_id=file_id,
+                                type_id=type_id,
+                                file_name=file_name,
+                                usage=usage,
+                            )
+                            async with aclosing(
+                                bind_context_stream(
+                                    run_from_stage_stream(
+                                        file_id, stage, session, parser=effective_parser,
+                                        run_version=new_run_version,
+                                        frozen_config_snapshot=config_snapshot,
+                                        **({"model_config": request_model_config} if request_model_config is not None else {}),
+                                    ),
+                                    ctx_factory,
+                                )
+                            ) as stream:
+                                async for event in stream:
                                     yield event
             finally:
                 _unregister_active_task(file_id, task)
-                await _release_lease_safely(file_id, new_run_version)
+                with anyio.move_on_after(5.0, shield=True):
+                    await _release_lease_safely(file_id, new_run_version)
 
-        return StreamingResponse(
+        return ClosingStreamingResponse(
             _retry_stream_generator(),
             media_type="text/event-stream",
             headers={
@@ -1383,7 +1447,8 @@ async def retry_file(
     elif mode == "sync":
         task = _register_active_task(file_id)
         try:
-            with log_context(file_id=file_id, type_id=type_id):
+            ambient = {"file_id": file_id, **({"file_name": file_name} if file_name else {})}
+            with log_context(file_id=file_id, type_id=type_id), limiter_context(**ambient):
                 async with pipeline_slot(file_id, file_name=file_name):
                     async with get_session_factory()() as db:
                         async with track_file_call(log_id, file_id, db):
@@ -1416,7 +1481,8 @@ async def retry_file(
             task = _register_active_task(file_id)
             pipeline_started = False
             try:
-                with log_context(file_id=file_id, type_id=type_id):
+                ambient = {"file_id": file_id, **({"file_name": file_name} if file_name else {})}
+                with log_context(file_id=file_id, type_id=type_id), limiter_context(**ambient):
                     async with pipeline_slot(file_id, file_name=file_name):
                         session_factory = get_session_factory()
                         async with session_factory() as session:

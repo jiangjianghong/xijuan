@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from functools import wraps
-from typing import Any, AsyncIterator, Mapping
+from typing import Any, AsyncIterator, Iterator, Mapping
 
 
 _TOKEN_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens")
@@ -53,6 +53,16 @@ class TokenUsageScope:
             category_bucket[f"{source}_total_known_calls"] += 1
         for field, value in values.items():
             category_bucket[source][field] += value
+
+
+@contextmanager
+def bind_token_usage_scope(scope: TokenUsageScope) -> Iterator[TokenUsageScope]:
+    """临时绑定既有 TokenUsageScope，适合流式生成器逐 anext() 绑定而不跨 yield 持有。"""
+    token = _SCOPES.set((*_SCOPES.get(), scope))
+    try:
+        yield scope
+    finally:
+        _SCOPES.reset(token)
 
 
 @asynccontextmanager

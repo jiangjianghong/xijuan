@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import json
 import time
 from datetime import datetime
 from typing import Any, AsyncGenerator, Dict, List
+
+import anyio
 
 from loguru import logger
 from sqlalchemy import delete, select, update
@@ -132,7 +135,14 @@ async def _parse_file_with_stream_progress(
     except BaseException:
         if not task.done():
             task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        with anyio.move_on_after(_STREAM_FINALIZE_TIMEOUT, shield=True) as scope:
+            await asyncio.gather(task, return_exceptions=True)
+        if scope.cancelled_caught:
+            logger.warning(
+                "关闭解析进度子任务超时: file_id={}, task_done={}",
+                file_id,
+                task.done(),
+            )
         raise
 
 
@@ -477,6 +487,33 @@ async def _cleanup_milvus_after_prepare(file_id: str, stage: str) -> None:
         )
 
 
+_STREAM_FINALIZE_TIMEOUT = 5.0
+
+
+async def _finalize_aborted_stream(
+    session: AsyncSession,
+    file_id: str,
+    stage: str,
+    exc: BaseException,
+    run_version: int | None,
+) -> None:
+    """在原任务上下文内带 shield 与短超时收尾中断的流式管线，绝不 yield。"""
+    with anyio.move_on_after(_STREAM_FINALIZE_TIMEOUT, shield=True) as scope:
+        await mark_file_failed_with_retry(
+            session,
+            file_id,
+            f"{stage}_failed",
+            exc,
+            run_version=run_version,
+        )
+    if scope.cancelled_caught:
+        logger.warning(
+            "流式管线中断收尾超时: file_id={}, stage={}",
+            file_id,
+            stage,
+        )
+
+
 @with_model_config
 async def run_pipeline_stream(
     file_id: str,
@@ -510,6 +547,8 @@ async def run_pipeline_stream(
     logger.info("开始流式处理管线: {}", file_id)
     current_stage = "parsing"
     completed = False
+    finalized = False
+    abort_exc: BaseException | None = None
     effective_run_version = run_version
     effective_snapshot = frozen_config_snapshot
 
@@ -525,14 +564,17 @@ async def run_pipeline_stream(
         })
 
         content, middle_json_str = "", ""
-        async for kind, payload in _parse_file_with_stream_progress(
-            file_path, file_content_bytes, file_id, session, parser=parser,
-            run_version=effective_run_version,
-        ):
-            if kind == "event":
-                yield payload
-            else:
-                content, middle_json_str = payload
+        async with contextlib.aclosing(
+            _parse_file_with_stream_progress(
+                file_path, file_content_bytes, file_id, session, parser=parser,
+                run_version=effective_run_version,
+            )
+        ) as parse_stream:
+            async for kind, payload in parse_stream:
+                if kind == "event":
+                    yield payload
+                else:
+                    content, middle_json_str = payload
         page_mapping = _build_page_mapping_with_metrics(
             file_id, content, middle_json_str
         )
@@ -745,24 +787,27 @@ async def run_pipeline_stream(
 
         try:
             # 使用流式版本，每提取完一个字段发送一个事件
-            async for field_result in run_extraction_stream(
-                file_id,
-                session,
-                emit_stage_done=False,
-                **_stage_run_kwargs(effective_snapshot, effective_run_version),
-            ):
-                yield _sse_event("field_extracted", {
-                    "file_id": file_id,
-                    "stage": "field_extracted",
-                    "message": f"字段提取完成: {field_result.get('field_name', '')}",
-                    "field_id": field_result.get("field_id"),
-                    "field_name": field_result.get("field_name"),
-                    "extracted_value": field_result.get("extracted_value"),
-                    "reason": field_result.get("reason"),
-                    "success": field_result.get("success"),
-                    "current": field_result.get("current"),
-                    "total": field_result.get("total"),
-                })
+            async with contextlib.aclosing(
+                run_extraction_stream(
+                    file_id,
+                    session,
+                    emit_stage_done=False,
+                    **_stage_run_kwargs(effective_snapshot, effective_run_version),
+                )
+            ) as extraction_stream:
+                async for field_result in extraction_stream:
+                    yield _sse_event("field_extracted", {
+                        "file_id": file_id,
+                        "stage": "field_extracted",
+                        "message": f"字段提取完成: {field_result.get('field_name', '')}",
+                        "field_id": field_result.get("field_id"),
+                        "field_name": field_result.get("field_name"),
+                        "extracted_value": field_result.get("extracted_value"),
+                        "reason": field_result.get("reason"),
+                        "success": field_result.get("success"),
+                        "current": field_result.get("current"),
+                        "total": field_result.get("total"),
+                    })
 
             await _update_file_for_run(
                 session, file_id, effective_run_version,
@@ -798,27 +843,30 @@ async def run_pipeline_stream(
 
         try:
             # 使用流式版本，每分析完一条规则发送一个事件
-            async for rule_result in run_analysis_stream(
-                file_id,
-                session,
-                emit_stage_done=False,
-                mark_complete=False,
-                **_stage_run_kwargs(effective_snapshot, effective_run_version),
-            ):
-                yield _sse_event("rule_analyzed", {
-                    "file_id": file_id,
-                    "stage": "rule_analyzed",
-                    "message": f"规则分析完成: {rule_result.get('rule_name', '')}",
-                    "rule_id": rule_result.get("rule_id"),
-                    "rule_name": rule_result.get("rule_name"),
-                    "rule_type": rule_result.get("rule_type"),
-                    "result_value": rule_result.get("result_value"),
-                    "input_values": rule_result.get("input_values"),
-                    "reason": rule_result.get("reason"),
-                    "success": rule_result.get("success"),
-                    "current": rule_result.get("current"),
-                    "total": rule_result.get("total"),
-                })
+            async with contextlib.aclosing(
+                run_analysis_stream(
+                    file_id,
+                    session,
+                    emit_stage_done=False,
+                    mark_complete=False,
+                    **_stage_run_kwargs(effective_snapshot, effective_run_version),
+                )
+            ) as analysis_stream:
+                async for rule_result in analysis_stream:
+                    yield _sse_event("rule_analyzed", {
+                        "file_id": file_id,
+                        "stage": "rule_analyzed",
+                        "message": f"规则分析完成: {rule_result.get('rule_name', '')}",
+                        "rule_id": rule_result.get("rule_id"),
+                        "rule_name": rule_result.get("rule_name"),
+                        "rule_type": rule_result.get("rule_type"),
+                        "result_value": rule_result.get("result_value"),
+                        "input_values": rule_result.get("input_values"),
+                        "reason": rule_result.get("reason"),
+                        "success": rule_result.get("success"),
+                        "current": rule_result.get("current"),
+                        "total": rule_result.get("total"),
+                    })
 
             await _commit_pipeline_complete(session, file_id, effective_run_version)
             completed = True
@@ -834,21 +882,19 @@ async def run_pipeline_stream(
             raise
 
     except StaleRunError as e:
+        finalized = True
         logger.warning(
             "执行版本已失效，静默退出流式管线: file_id={}, stage={}, error={}",
             file_id, current_stage, e,
         )
         return
-    except asyncio.CancelledError as e:
-        if not completed:
-            await mark_file_failed_with_retry(
-                session, file_id, f"{current_stage}_failed", e,
-                run_version=effective_run_version,
-            )
+    except (asyncio.CancelledError, GeneratorExit) as e:
+        abort_exc = e
         raise
     except Exception as e:
         if completed:
             raise
+        finalized = True
         logger.error("流式处理管线失败: {}, error={}", file_id, _format_exception(e))
         await mark_file_failed_with_retry(
             session, file_id, f"{current_stage}_failed", e,
@@ -860,6 +906,16 @@ async def run_pipeline_stream(
             "message": _format_exception(e),
         })
         return
+    finally:
+        # 绝不在 finally / GeneratorExit 中 yield；StaleRunError 与已完成态绝不标记失败
+        if not completed and not finalized:
+            await _finalize_aborted_stream(
+                session,
+                file_id,
+                current_stage,
+                abort_exc or asyncio.CancelledError("流式连接关闭，管线已中断"),
+                effective_run_version,
+            )
 
     # 终态已原子提交，独立于失败标记分支之外发送完成事件
     yield _sse_event("analysis", {
@@ -1216,6 +1272,8 @@ async def run_from_stage_stream(
 
     current_stage = stage
     completed = False
+    finalized = False
+    abort_exc: BaseException | None = None
     effective_run_version = run_version
     effective_snapshot = frozen_config_snapshot
 
@@ -1255,14 +1313,17 @@ async def run_from_stage_stream(
             })
 
             content, middle_json_str = "", ""
-            async for kind, payload in _parse_file_with_stream_progress(
-                orig_name, pdf_bytes, file_id, session, parser=parser,
-                run_version=effective_run_version,
-            ):
-                if kind == "event":
-                    yield payload
-                else:
-                    content, middle_json_str = payload
+            async with contextlib.aclosing(
+                _parse_file_with_stream_progress(
+                    orig_name, pdf_bytes, file_id, session, parser=parser,
+                    run_version=effective_run_version,
+                )
+            ) as parse_stream:
+                async for kind, payload in parse_stream:
+                    if kind == "event":
+                        yield payload
+                    else:
+                        content, middle_json_str = payload
             page_mapping = _build_page_mapping_with_metrics(file_id, content, middle_json_str)
             yield _sse_event("parsing", {
                 "file_id": file_id,
@@ -1503,24 +1564,27 @@ async def run_from_stage_stream(
             })
 
             try:
-                async for field_result in run_extraction_stream(
-                    file_id,
-                    session,
-                    emit_stage_done=False,
-                    **_stage_run_kwargs(effective_snapshot, effective_run_version),
-                ):
-                    yield _sse_event("field_extracted", {
-                        "file_id": file_id,
-                        "stage": "field_extracted",
-                        "message": f"字段提取完成: {field_result.get('field_name', '')}",
-                        "field_id": field_result.get("field_id"),
-                        "field_name": field_result.get("field_name"),
-                        "extracted_value": field_result.get("extracted_value"),
-                        "reason": field_result.get("reason"),
-                        "success": field_result.get("success"),
-                        "current": field_result.get("current"),
-                        "total": field_result.get("total"),
-                    })
+                async with contextlib.aclosing(
+                    run_extraction_stream(
+                        file_id,
+                        session,
+                        emit_stage_done=False,
+                        **_stage_run_kwargs(effective_snapshot, effective_run_version),
+                    )
+                ) as extraction_stream:
+                    async for field_result in extraction_stream:
+                        yield _sse_event("field_extracted", {
+                            "file_id": file_id,
+                            "stage": "field_extracted",
+                            "message": f"字段提取完成: {field_result.get('field_name', '')}",
+                            "field_id": field_result.get("field_id"),
+                            "field_name": field_result.get("field_name"),
+                            "extracted_value": field_result.get("extracted_value"),
+                            "reason": field_result.get("reason"),
+                            "success": field_result.get("success"),
+                            "current": field_result.get("current"),
+                            "total": field_result.get("total"),
+                        })
 
                 await _update_file_for_run(
                     session, file_id, effective_run_version,
@@ -1557,27 +1621,30 @@ async def run_from_stage_stream(
             )
 
             try:
-                async for rule_result in run_analysis_stream(
-                    file_id,
-                    session,
-                    emit_stage_done=False,
-                    mark_complete=False,
-                    **_stage_run_kwargs(effective_snapshot, effective_run_version),
-                ):
-                    yield _sse_event("rule_analyzed", {
-                        "file_id": file_id,
-                        "stage": "rule_analyzed",
-                        "message": f"规则分析完成: {rule_result.get('rule_name', '')}",
-                        "rule_id": rule_result.get("rule_id"),
-                        "rule_name": rule_result.get("rule_name"),
-                        "rule_type": rule_result.get("rule_type"),
-                        "result_value": rule_result.get("result_value"),
-                        "input_values": rule_result.get("input_values"),
-                        "reason": rule_result.get("reason"),
-                        "success": rule_result.get("success"),
-                        "current": rule_result.get("current"),
-                        "total": rule_result.get("total"),
-                    })
+                async with contextlib.aclosing(
+                    run_analysis_stream(
+                        file_id,
+                        session,
+                        emit_stage_done=False,
+                        mark_complete=False,
+                        **_stage_run_kwargs(effective_snapshot, effective_run_version),
+                    )
+                ) as analysis_stream:
+                    async for rule_result in analysis_stream:
+                        yield _sse_event("rule_analyzed", {
+                            "file_id": file_id,
+                            "stage": "rule_analyzed",
+                            "message": f"规则分析完成: {rule_result.get('rule_name', '')}",
+                            "rule_id": rule_result.get("rule_id"),
+                            "rule_name": rule_result.get("rule_name"),
+                            "rule_type": rule_result.get("rule_type"),
+                            "result_value": rule_result.get("result_value"),
+                            "input_values": rule_result.get("input_values"),
+                            "reason": rule_result.get("reason"),
+                            "success": rule_result.get("success"),
+                            "current": rule_result.get("current"),
+                            "total": rule_result.get("total"),
+                        })
 
                 await _commit_pipeline_complete(session, file_id, effective_run_version)
                 completed = True
@@ -1593,21 +1660,19 @@ async def run_from_stage_stream(
                 raise
 
     except StaleRunError as e:
+        finalized = True
         logger.warning(
             "执行版本已失效，静默退出流式重试管线: file_id={}, stage={}, error={}",
             file_id, current_stage, e,
         )
         return
-    except asyncio.CancelledError as e:
-        if not completed:
-            await mark_file_failed_with_retry(
-                session, file_id, f"{current_stage}_failed", e,
-                run_version=effective_run_version,
-            )
+    except (asyncio.CancelledError, GeneratorExit) as e:
+        abort_exc = e
         raise
     except Exception as e:
         if completed:
             raise
+        finalized = True
         logger.error("从 {} 阶段流式重新开始失败: {}, error={}", stage, file_id, _format_exception(e))
         await mark_file_failed_with_retry(
             session, file_id, f"{current_stage}_failed", e,
@@ -1619,6 +1684,16 @@ async def run_from_stage_stream(
             "message": _format_exception(e),
         })
         return
+    finally:
+        # 绝不在 finally / GeneratorExit 中 yield；StaleRunError 与已完成态绝不标记失败
+        if not completed and not finalized:
+            await _finalize_aborted_stream(
+                session,
+                file_id,
+                current_stage,
+                abort_exc or asyncio.CancelledError("流式连接关闭，重试管线已中断"),
+                effective_run_version,
+            )
 
     # 终态已原子提交，独立于失败标记分支之外发送完成事件
     yield _sse_event("analysis", {
