@@ -53,12 +53,12 @@ async def test_mark_file_failed_retries_with_backoff_then_succeeds(monkeypatch):
 
     assert marked is True
     assert factory.attempts == 3
-    assert delays == [1, 2]
+    assert delays == [0.5, 1.0]
 
 
 @pytest.mark.asyncio
-async def test_mark_file_failed_stops_after_three_retries(monkeypatch):
-    factory = _SessionFactory(fail_attempts=4)
+async def test_mark_file_failed_stops_after_two_retries(monkeypatch):
+    factory = _SessionFactory(fail_attempts=3)
     delays = []
 
     async def record_sleep(delay):
@@ -72,5 +72,5 @@ async def test_mark_file_failed_stops_after_three_retries(monkeypatch):
     )
 
     assert marked is False
-    assert factory.attempts == 4
-    assert delays == [1, 2, 4]
+    assert factory.attempts == 3
+    assert delays == [0.5, 1.0]

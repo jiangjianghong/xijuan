@@ -9,8 +9,10 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+import time
+from typing import Any, Awaitable, TypeVar
 
+import anyio
 from loguru import logger
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -20,7 +22,38 @@ from model.tables import File
 from utils.errors import format_exception
 
 
-_FAILURE_STATUS_RETRY_DELAYS = (1, 2, 4)
+_T = TypeVar("_T")
+
+# 取消态/收尾写库默认单次超时（秒），避免阻塞停机与取消链路
+_DEFAULT_SHIELD_TIMEOUT = 3.0
+# 非取消态常规瞬断重试退避与总预算（秒），避免 47 秒重试风暴
+_FAILURE_STATUS_RETRY_DELAYS = (0.5, 1.0)
+_FAILURE_STATUS_RETRY_BUDGET = 5.0
+
+
+def _is_cancellation_exc(exc: BaseException) -> bool:
+    return isinstance(exc, (asyncio.CancelledError, GeneratorExit))
+
+
+async def shield_async(
+    coro: Awaitable[_T],
+    timeout: float = _DEFAULT_SHIELD_TIMEOUT,
+    *,
+    desc: str = "shielded_op",
+) -> _T | None:
+    """在原 Task 上下文内用 anyio shield + 短超时执行收尾协程。
+
+    同时保护 anyio CancelScope 取消与单次超时放弃；避免 asyncio.shield 新建
+    子 Task 带来的 ContextVar 错位风险。超时时记录 WARNING 日志并返回 None，
+    绝不阻塞停机与取消链路超过 ``timeout`` 秒。
+    """
+    result: _T | None = None
+    with anyio.move_on_after(timeout, shield=True) as scope:
+        result = await coro
+    if scope.cancelled_caught:
+        logger.warning("shield 操作超时已放弃: desc={}, timeout={}s", desc, timeout)
+        return None
+    return result
 
 
 class StaleRunError(RuntimeError):
@@ -130,67 +163,194 @@ async def mark_file_failed(
         return False
 
 
+def _build_failure_conditions(file_id: str, run_version: int | None) -> list[Any]:
+    conditions: list[Any] = [File.file_id == file_id, File.progress != "complete"]
+    if run_version is not None:
+        conditions.append(File.run_version == int(run_version))
+    return conditions
+
+
+async def _mark_file_failed_once_with_new_session(
+    file_id: str,
+    progress: str,
+    failure_message: str,
+    *,
+    run_version: int | None = None,
+    release_lease: bool = True,
+    **extra: Any,
+) -> bool:
+    """使用独立短会话执行单次失败态 UPDATE（带终态与执行版本守卫）。"""
+    values: dict[str, Any] = {
+        "progress": progress,
+        "error": failure_message,
+        **extra,
+    }
+    if release_lease:
+        values.setdefault("lease_owner", None)
+        values.setdefault("lease_expires_at", None)
+    conditions = _build_failure_conditions(file_id, run_version)
+    async with get_session_factory()() as new_session:
+        result = await new_session.execute(
+            update(File).where(*conditions).values(**values)
+        )
+        await new_session.commit()
+    if getattr(result, "rowcount", None) == 0:
+        logger.warning(
+            "忽略失败状态写入（文件已完成或执行版本已过期）: file_id={}, progress={}, run_version={}",
+            file_id,
+            progress,
+            run_version,
+        )
+        return False
+    return True
+
+
+async def mark_file_failed_shielded(
+    file_id: str,
+    failed_stage: str,
+    exc: BaseException,
+    *,
+    run_version: int | None = None,
+    timeout: float = _DEFAULT_SHIELD_TIMEOUT,
+    release_lease: bool = True,
+    **extra: Any,
+) -> bool:
+    """取消/收尾路径专用：shield + 短超时 + 独立短会话单次写失败态。
+
+    不触碰可能已卡死或失效的外部共享 ``session``；默认释放租约字段；
+    总耗时严格受 ``timeout`` 限制，超时或异常仅记告警并返回 False，
+    交由启动/租约巡检兜底。
+    """
+    failure_message = format_exception(exc)
+    try:
+        result = await shield_async(
+            _mark_file_failed_once_with_new_session(
+                file_id,
+                failed_stage,
+                failure_message,
+                run_version=run_version,
+                release_lease=release_lease,
+                **extra,
+            ),
+            timeout=timeout,
+            desc=f"mark_file_failed:{file_id}:{failed_stage}",
+        )
+        if result is None:
+            logger.warning(
+                "取消/失败态落库超时未完成（交由租约巡检兜底）: file_id={}, stage={}, timeout={}s",
+                file_id,
+                failed_stage,
+                timeout,
+            )
+            return False
+        return bool(result)
+    except Exception as mark_exc:
+        logger.warning(
+            "取消/失败态落库未完成（交由租约巡检兜底）: file_id={}, stage={}, error={}",
+            file_id,
+            failed_stage,
+            format_exception(mark_exc),
+        )
+        return False
+
+
 async def mark_file_failed_with_retry(
     session: AsyncSession | None,
     file_id: str,
     progress: str,
     exc: BaseException,
     run_version: int | None = None,
+    *,
+    release_lease: bool = True,
     **extra: Any,
 ) -> bool:
-    """使用独立会话写失败状态；首次失败后按 1/2/4 秒间隔最多重试三次。"""
-    if session is not None:
-        try:
-            await session.rollback()
-        except Exception as rollback_exc:
-            logger.warning(
-                "失败状态写入前回滚原会话失败: file_id={}, error={}",
-                file_id,
-                format_exception(rollback_exc),
-            )
+    """使用独立短会话写失败状态。
+
+    - 取消态（``CancelledError`` / ``GeneratorExit``）：直接转调
+      ``mark_file_failed_shielded``，单次写库且受 3s 超时与 shield 保护。
+    - 非取消态：不触碰可能阻塞的外部共享 ``session``，按 ``(0.5, 1.0)``
+      短退避重试且总预算严格不超过 ``5.0s``；保留 ``progress != 'complete'``
+      与 ``run_version`` 守卫，默认顺带释放租约。
+    """
+    del session  # 不再对外部共享 session 执行可能阻塞的回滚/写入
+    if _is_cancellation_exc(exc):
+        return await mark_file_failed_shielded(
+            file_id,
+            progress,
+            exc,
+            run_version=run_version,
+            timeout=_DEFAULT_SHIELD_TIMEOUT,
+            release_lease=release_lease,
+            **extra,
+        )
 
     failure_message = format_exception(exc)
-    conditions = [File.file_id == file_id, File.progress != "complete"]
-    if run_version is not None:
-        conditions.append(File.run_version == int(run_version))
-    for attempt in range(len(_FAILURE_STATUS_RETRY_DELAYS) + 1):
+    deadline = time.monotonic() + _FAILURE_STATUS_RETRY_BUDGET
+    max_attempts = len(_FAILURE_STATUS_RETRY_DELAYS) + 1
+    for attempt in range(max_attempts):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            logger.error(
+                "失败状态写入超出总预算放弃: file_id={}, progress={}, budget={}s, original_error={}",
+                file_id,
+                progress,
+                _FAILURE_STATUS_RETRY_BUDGET,
+                failure_message,
+            )
+            return False
         try:
-            async with get_session_factory()() as retry_session:
-                result = await retry_session.execute(
-                    update(File)
-                    .where(*conditions)
-                    .values(progress=progress, error=failure_message, **extra)
-                )
-                await retry_session.commit()
-            if getattr(result, "rowcount", None) == 0:
-                logger.warning(
-                    "忽略失败状态重试写入（文件已完成或执行版本已过期）: file_id={}, progress={}, run_version={}",
+            with anyio.move_on_after(remaining, shield=True) as scope:
+                marked = await _mark_file_failed_once_with_new_session(
                     file_id,
                     progress,
-                    run_version,
+                    failure_message,
+                    run_version=run_version,
+                    release_lease=release_lease,
+                    **extra,
+                )
+            if scope.cancelled_caught:
+                logger.warning(
+                    "失败状态写入单次尝试超出剩余预算（交由租约巡检兜底）: file_id={}, progress={}, attempt={}/{}",
+                    file_id,
+                    progress,
+                    attempt + 1,
+                    max_attempts,
                 )
                 return False
-            if attempt:
+            if marked and attempt:
                 logger.info(
                     "失败状态重试写入成功: file_id={}, progress={}, attempt={}",
                     file_id,
                     progress,
                     attempt + 1,
                 )
-            return True
+            return marked
         except Exception as mark_exc:
             if attempt < len(_FAILURE_STATUS_RETRY_DELAYS):
                 delay = _FAILURE_STATUS_RETRY_DELAYS[attempt]
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    logger.error(
+                        "失败状态写入超出总预算放弃: file_id={}, progress={}, attempt={}/{}, original_error={}, mark_error={}",
+                        file_id,
+                        progress,
+                        attempt + 1,
+                        max_attempts,
+                        failure_message,
+                        format_exception(mark_exc),
+                    )
+                    return False
+                sleep_seconds = min(delay, remaining)
                 logger.warning(
                     "写入失败状态失败，{} 秒后重试: file_id={}, progress={}, attempt={}/{}, error={}",
-                    delay,
+                    sleep_seconds,
                     file_id,
                     progress,
                     attempt + 1,
-                    len(_FAILURE_STATUS_RETRY_DELAYS) + 1,
+                    max_attempts,
                     format_exception(mark_exc),
                 )
-                await asyncio.sleep(delay)
+                await asyncio.sleep(sleep_seconds)
             else:
                 logger.error(
                     "失败状态写入重试耗尽: file_id={}, progress={}, original_error={}, mark_error={}",

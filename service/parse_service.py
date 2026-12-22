@@ -121,6 +121,7 @@ async def parse_file(
     parser: Optional[str] = None,
     on_progress: Optional[Callable[[str, str], Any]] = None,
     run_version: int | None = None,
+    mark_on_failure: bool = True,
 ) -> Tuple[str, str]:
     """调用 MinerU 或 PyMuPDF 解析文件，返回 Markdown 内容和 middle_json。"""
     logger.info("开始解析文件: {}", file_id)
@@ -298,9 +299,10 @@ async def parse_file(
                     file_id,
                     clear_exc,
                 )
-        await mark_file_failed(
-            session, file_id, "parsing_failed", e, run_version=run_version
-        )
+        if mark_on_failure:
+            await mark_file_failed(
+                session, file_id, "parsing_failed", e, run_version=run_version
+            )
         logger.error("文件解析失败: {}, 错误: {}", file_id, e)
         raise
 

@@ -8,16 +8,16 @@ from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime
 from typing import Any
 
-import anyio
 from sqlalchemy import update
 from loguru import logger
 
 from model.database import get_session_factory
 from model.tables import File, InvocationLog
+from service.stage_status import shield_async
 from utils.model_config import redact_model_config
 from utils.token_usage import TokenUsageScope, bind_token_usage_scope
 
-_LOG_FINALIZE_TIMEOUT = 5.0
+_LOG_FINALIZE_TIMEOUT = 3.0
 
 
 def new_log_id() -> str:
@@ -72,19 +72,21 @@ async def track_analysis_call(log_id: str | None):
         error = f"{type(exc).__name__}: {exc}"
         raise
     finally:
-        with anyio.move_on_after(_LOG_FINALIZE_TIMEOUT, shield=True) as scope:
-            if error is not None:
-                await safe_update_log(
-                    log_id,
-                    status="failed",
-                    error=error,
-                    finished_at=datetime.now(),
-                    **_usage_log_fields(usage.snapshot()),
-                )
-            else:
-                await safe_update_log(log_id, **_usage_log_fields(usage.snapshot()))
-        if scope.cancelled_caught:
-            logger.warning("收尾独立分析调用日志超时: log_id={}", log_id)
+        if error is not None:
+            finalize_coro = safe_update_log(
+                log_id,
+                status="failed",
+                error=error,
+                finished_at=datetime.now(),
+                **_usage_log_fields(usage.snapshot()),
+            )
+        else:
+            finalize_coro = safe_update_log(log_id, **_usage_log_fields(usage.snapshot()))
+        await shield_async(
+            finalize_coro,
+            timeout=_LOG_FINALIZE_TIMEOUT,
+            desc=f"finalize_analysis_log:{log_id}",
+        )
 
 
 async def complete_analysis_log(log_id: str | None, result: dict) -> None:
@@ -111,7 +113,11 @@ async def track_file_call(
 
     流式路径传 ``bind_scope=False``，改由 ``bind_context_stream`` 逐 ``anext()``
     绑定 ``bind_token_usage_scope(usage)``，避免跨 ``yield`` 持有 ``ContextVar``。
+
+    收尾日志一律使用独立短会话，不在 ``finally`` 中对外部共享 ``session``
+    执行可能阻塞的回滚。
     """
+    del session  # 保留参数签名兼容；收尾日志使用独立短会话
     await safe_update_log(log_id, status="running", started_at=datetime.now())
     error: str | None = None
     usage = TokenUsageScope("file_processing", {})
@@ -130,10 +136,8 @@ async def track_file_call(
         raise
     finally:
         if log_id:
-            with anyio.move_on_after(_LOG_FINALIZE_TIMEOUT, shield=True) as shield_scope:
+            async def _finalize_file() -> None:
                 try:
-                    # 业务写入失败时先释放事务，否则查询快照也会失败。
-                    await session.rollback()
                     await finalize_file_log(
                         log_id, file_id, error, token_usage=usage.snapshot()
                     )
@@ -146,8 +150,12 @@ async def track_file_call(
                         finished_at=datetime.now(),
                         **_usage_log_fields(usage.snapshot()),
                     )
-            if shield_scope.cancelled_caught:
-                logger.warning("收尾文件调用日志快照超时: log_id={}, file_id={}", log_id, file_id)
+
+            await shield_async(
+                _finalize_file(),
+                timeout=_LOG_FINALIZE_TIMEOUT,
+                desc=f"finalize_file_log:{log_id}:{file_id}",
+            )
 
 
 def _usage_log_fields(usage: dict | None) -> dict:

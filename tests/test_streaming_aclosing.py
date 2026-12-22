@@ -313,7 +313,7 @@ async def test_track_file_call_handles_generator_exit_and_bind_scope_false(monke
     assert "finalize" in recorded
     assert recorded["finalize"]["error"] == "流式连接关闭，文件处理已中断"
     assert recorded["finalize"]["token_usage"]["actual"]["total_tokens"] == 15
-    assert session.rollbacks == 1
+    assert session.rollbacks == 0
 
 
 @pytest.mark.asyncio
@@ -450,7 +450,7 @@ def _patch_fast_pipeline_stages(monkeypatch, *, inner_closed_flags: list[str], m
         if commit_complete_hook:
             commit_complete_hook()
 
-    async def _fake_mark_failed_with_retry(session, file_id, progress, exc, run_version=None, **extra):
+    async def _fake_mark_failed_shielded(file_id, progress, exc, *, run_version=None, **extra):
         mark_failed_calls.append({"file_id": file_id, "progress": progress, "run_version": run_version})
         return True
 
@@ -469,7 +469,7 @@ def _patch_fast_pipeline_stages(monkeypatch, *, inner_closed_flags: list[str], m
     monkeypatch.setattr(pipeline_service, "run_extraction_stream", _fake_extract_stream)
     monkeypatch.setattr(pipeline_service, "run_analysis_stream", _fake_analysis_stream)
     monkeypatch.setattr(pipeline_service, "_commit_pipeline_complete", _fake_commit_complete)
-    monkeypatch.setattr(pipeline_service, "mark_file_failed_with_retry", _fake_mark_failed_with_retry)
+    monkeypatch.setattr(pipeline_service, "mark_file_failed_shielded", _fake_mark_failed_shielded)
 
 
 @pytest.mark.asyncio
