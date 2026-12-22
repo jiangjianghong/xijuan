@@ -235,6 +235,97 @@ async def _update_file_for_run(
     await session.commit()
 
 
+async def _commit_pipeline_complete(
+    session: AsyncSession,
+    file_id: str,
+    run_version: int | None,
+) -> None:
+    """管线完成态唯一原子提交：带 run_version 栅栏，释放租约并清空 error。"""
+    conditions = [File.file_id == file_id]
+    if run_version is not None:
+        conditions.append(File.run_version == int(run_version))
+    result = await session.execute(
+        update(File)
+        .where(*conditions)
+        .values(
+            progress="complete",
+            end_analyzing_time=datetime.now(),
+            lease_owner=None,
+            lease_expires_at=None,
+            retry_from_stage=None,
+            last_stable_progress="complete",
+            error=None,
+        )
+    )
+    if run_version is not None and (getattr(result, "rowcount", None) == 0):
+        await session.rollback()
+        raise StaleRunError(
+            file_id,
+            int(run_version),
+            None,
+            message=(
+                f"完成态提交未命中有效执行版本: file_id={file_id}, "
+                f"run_version={run_version}"
+            ),
+        )
+    await session.commit()
+
+
+async def _emit_extraction_stage_done_callback(
+    callback_url: str | None,
+    file_id: str,
+    extraction_summary: Dict[str, Any] | None,
+) -> None:
+    """在 end_extracting_time 提交后发送 extracting stage_done 回调。"""
+    try:
+        await notify_callback(
+            callback_url,
+            file_id,
+            "extracting",
+            event="stage_done",
+            data=extraction_summary,
+        )
+    except Exception as exc:
+        logger.warning(
+            "提取完成 stage_done 回调失败（不影响主流程）: file_id={}, error={}",
+            file_id,
+            _format_exception(exc),
+        )
+
+
+async def _emit_completion_callbacks(
+    callback_url: str | None,
+    file_id: str,
+    analysis_summary: Dict[str, Any] | None,
+) -> None:
+    """在 complete 终态原子提交后发送 analyzing stage_done 与 complete 回调。
+
+    普通异常仅记录日志，绝不影响已完成终态；CancelledError 保持向上传播。
+    """
+    try:
+        await notify_callback(
+            callback_url,
+            file_id,
+            "analyzing",
+            event="stage_done",
+            data=analysis_summary,
+        )
+    except Exception as exc:
+        logger.warning(
+            "完成态 analyzing stage_done 回调失败（不影响 complete 终态）: file_id={}, error={}",
+            file_id,
+            _format_exception(exc),
+        )
+    try:
+        await notify_callback(callback_url, file_id, "complete")
+    except Exception as exc:
+        logger.warning(
+            "完成态 complete 回调失败（不影响 complete 终态）: file_id={}, error={}",
+            file_id,
+            _format_exception(exc),
+        )
+
+
 async def _prepare_retry_transaction(
     session: AsyncSession,
     file_id: str,
@@ -418,6 +509,7 @@ async def run_pipeline_stream(
     """
     logger.info("开始流式处理管线: {}", file_id)
     current_stage = "parsing"
+    completed = False
     effective_run_version = run_version
     effective_snapshot = frozen_config_snapshot
 
@@ -517,7 +609,7 @@ async def run_pipeline_stream(
 
         await _update_file_for_run(
             session, file_id, effective_run_version,
-            progress="chunking", start_chunking_time=datetime.now(),
+            progress="chunking", start_chunking_time=datetime.now(), error=None,
         )
 
         try:
@@ -635,7 +727,7 @@ async def run_pipeline_stream(
 
         await _update_file_for_run(
             session, file_id, effective_run_version,
-            progress="extracting", start_extracting_time=datetime.now(),
+            progress="extracting", start_extracting_time=datetime.now(), error=None,
         )
 
         # 获取提取/分析任务信息
@@ -654,7 +746,10 @@ async def run_pipeline_stream(
         try:
             # 使用流式版本，每提取完一个字段发送一个事件
             async for field_result in run_extraction_stream(
-                file_id, session, **_stage_run_kwargs(effective_snapshot, effective_run_version)
+                file_id,
+                session,
+                emit_stage_done=False,
+                **_stage_run_kwargs(effective_snapshot, effective_run_version),
             ):
                 yield _sse_event("field_extracted", {
                     "file_id": file_id,
@@ -669,16 +764,16 @@ async def run_pipeline_stream(
                     "total": field_result.get("total"),
                 })
 
+            await _update_file_for_run(
+                session, file_id, effective_run_version,
+                end_extracting_time=datetime.now(),
+            )
+
             yield _sse_event("extraction", {
                 "file_id": file_id,
                 "stage": "extraction",
                 "message": "关键词提取完成",
             })
-
-            await _update_file_for_run(
-                session, file_id, effective_run_version,
-                end_extracting_time=datetime.now(),
-            )
         except StaleRunError:
             raise
         except Exception as e:
@@ -698,13 +793,17 @@ async def run_pipeline_stream(
 
         await _update_file_for_run(
             session, file_id, effective_run_version,
-            progress="analyzing", start_analyzing_time=datetime.now(),
+            progress="analyzing", start_analyzing_time=datetime.now(), error=None,
         )
 
         try:
             # 使用流式版本，每分析完一条规则发送一个事件
             async for rule_result in run_analysis_stream(
-                file_id, session, **_stage_run_kwargs(effective_snapshot, effective_run_version)
+                file_id,
+                session,
+                emit_stage_done=False,
+                mark_complete=False,
+                **_stage_run_kwargs(effective_snapshot, effective_run_version),
             ):
                 yield _sse_event("rule_analyzed", {
                     "file_id": file_id,
@@ -721,33 +820,18 @@ async def run_pipeline_stream(
                     "total": rule_result.get("total"),
                 })
 
-            yield _sse_event("analysis", {
-                "file_id": file_id,
-                "stage": "analysis",
-                "message": "逻辑分析完成",
-            })
-
-            await _update_file_for_run(
-                session, file_id, effective_run_version,
-                progress="complete", end_analyzing_time=datetime.now(),
-            )
+            await _commit_pipeline_complete(session, file_id, effective_run_version)
+            completed = True
         except StaleRunError:
             raise
         except Exception as e:
+            if completed:
+                raise
             await mark_file_failed(
                 session, file_id, "analyzing_failed", e,
                 run_version=effective_run_version,
             )
             raise
-
-        # 完成
-        yield _sse_event("complete", {
-            "file_id": file_id,
-            "stage": "complete",
-            "message": "文件处理完成",
-        })
-
-        logger.info("流式处理管线完成: {}", file_id)
 
     except StaleRunError as e:
         logger.warning(
@@ -756,12 +840,15 @@ async def run_pipeline_stream(
         )
         return
     except asyncio.CancelledError as e:
-        await mark_file_failed_with_retry(
-            session, file_id, f"{current_stage}_failed", e,
-            run_version=effective_run_version,
-        )
+        if not completed:
+            await mark_file_failed_with_retry(
+                session, file_id, f"{current_stage}_failed", e,
+                run_version=effective_run_version,
+            )
         raise
     except Exception as e:
+        if completed:
+            raise
         logger.error("流式处理管线失败: {}, error={}", file_id, _format_exception(e))
         await mark_file_failed_with_retry(
             session, file_id, f"{current_stage}_failed", e,
@@ -772,6 +859,21 @@ async def run_pipeline_stream(
             "stage": "error",
             "message": _format_exception(e),
         })
+        return
+
+    # 终态已原子提交，独立于失败标记分支之外发送完成事件
+    yield _sse_event("analysis", {
+        "file_id": file_id,
+        "stage": "analysis",
+        "message": "逻辑分析完成",
+    })
+    yield _sse_event("complete", {
+        "file_id": file_id,
+        "stage": "complete",
+        "message": "文件处理完成",
+    })
+
+    logger.info("流式处理管线完成: {}", file_id)
 
 
 @with_model_config
@@ -808,6 +910,8 @@ async def run_pipeline(
 
     # 失败回调归因用的阶段跟踪,新增阶段时同步更新
     current_stage = "parsing"
+    completed = False
+    analysis_summary: Dict[str, Any] | None = None
     effective_run_version = run_version
     effective_snapshot = frozen_config_snapshot
 
@@ -878,7 +982,7 @@ async def run_pipeline(
         current_stage = "chunking"
         await _update_file_for_run(
             session, file_id, effective_run_version,
-            progress="chunking", start_chunking_time=datetime.now(),
+            progress="chunking", start_chunking_time=datetime.now(), error=None,
         )
 
         await notify_callback(callback_url, file_id, "chunking")
@@ -953,13 +1057,17 @@ async def run_pipeline(
         current_stage = "extracting"
         await _update_file_for_run(
             session, file_id, effective_run_version,
-            progress="extracting", start_extracting_time=datetime.now(),
+            progress="extracting", start_extracting_time=datetime.now(), error=None,
         )
 
         await notify_callback(callback_url, file_id, "extracting")
         try:
-            await run_extraction(
-                file_id, session, callback_url=callback_url, callback_mode=callback_mode,
+            extraction_summary = await run_extraction(
+                file_id,
+                session,
+                callback_url=callback_url,
+                callback_mode=callback_mode,
+                emit_stage_done=False,
                 **_stage_run_kwargs(effective_snapshot, effective_run_version),
             )
 
@@ -976,35 +1084,41 @@ async def run_pipeline(
             )
             raise
 
+        await _emit_extraction_stage_done_callback(
+            callback_url, file_id, extraction_summary
+        )
+
         # ── 阶段 6: 逻辑分析 ──────────────────────────────────────
         current_stage = "analyzing"
         await _update_file_for_run(
             session, file_id, effective_run_version,
-            progress="analyzing", start_analyzing_time=datetime.now(),
+            progress="analyzing", start_analyzing_time=datetime.now(), error=None,
         )
 
         await notify_callback(callback_url, file_id, "analyzing")
         try:
-            await run_analysis(
-                file_id, session, callback_url=callback_url, callback_mode=callback_mode,
+            analysis_summary = await run_analysis(
+                file_id,
+                session,
+                callback_url=callback_url,
+                callback_mode=callback_mode,
+                emit_stage_done=False,
+                mark_complete=False,
                 **_stage_run_kwargs(effective_snapshot, effective_run_version),
             )
 
-            await _update_file_for_run(
-                session, file_id, effective_run_version,
-                progress="complete", end_analyzing_time=datetime.now(),
-            )
+            await _commit_pipeline_complete(session, file_id, effective_run_version)
+            completed = True
         except StaleRunError:
             raise
         except Exception as e:
+            if completed:
+                raise
             await mark_file_failed(
                 session, file_id, "analyzing_failed", e,
                 run_version=effective_run_version,
             )
             raise
-
-        await notify_callback(callback_url, file_id, "complete")
-        logger.info("处理管线完成: {}", file_id)
 
     except StaleRunError as e:
         logger.warning(
@@ -1013,12 +1127,15 @@ async def run_pipeline(
         )
         return
     except asyncio.CancelledError as e:
-        await mark_file_failed_with_retry(
-            session, file_id, f"{current_stage}_failed", e,
-            run_version=effective_run_version,
-        )
+        if not completed:
+            await mark_file_failed_with_retry(
+                session, file_id, f"{current_stage}_failed", e,
+                run_version=effective_run_version,
+            )
         raise
     except Exception as e:
+        if completed:
+            raise
         logger.error("处理管线失败: {}, error={}", file_id, _format_exception(e))
         await mark_file_failed_with_retry(
             session, file_id, f"{current_stage}_failed", e,
@@ -1032,6 +1149,9 @@ async def run_pipeline(
             data={"stage": current_stage, "error": _format_exception(e)},
         )
         raise
+
+    await _emit_completion_callbacks(callback_url, file_id, analysis_summary)
+    logger.info("处理管线完成: {}", file_id)
 
 
 @with_model_config
@@ -1095,6 +1215,7 @@ async def run_from_stage_stream(
         })
 
     current_stage = stage
+    completed = False
     effective_run_version = run_version
     effective_snapshot = frozen_config_snapshot
 
@@ -1383,7 +1504,10 @@ async def run_from_stage_stream(
 
             try:
                 async for field_result in run_extraction_stream(
-                    file_id, session, **_stage_run_kwargs(effective_snapshot, effective_run_version)
+                    file_id,
+                    session,
+                    emit_stage_done=False,
+                    **_stage_run_kwargs(effective_snapshot, effective_run_version),
                 ):
                     yield _sse_event("field_extracted", {
                         "file_id": file_id,
@@ -1398,16 +1522,16 @@ async def run_from_stage_stream(
                         "total": field_result.get("total"),
                     })
 
+                await _update_file_for_run(
+                    session, file_id, effective_run_version,
+                    end_extracting_time=datetime.now(),
+                )
+
                 yield _sse_event("extraction", {
                     "file_id": file_id,
                     "stage": "extraction",
                     "message": "关键词提取完成",
                 })
-
-                await _update_file_for_run(
-                    session, file_id, effective_run_version,
-                    end_extracting_time=datetime.now(),
-                )
             except StaleRunError:
                 raise
             except Exception as e:
@@ -1434,7 +1558,11 @@ async def run_from_stage_stream(
 
             try:
                 async for rule_result in run_analysis_stream(
-                    file_id, session, **_stage_run_kwargs(effective_snapshot, effective_run_version)
+                    file_id,
+                    session,
+                    emit_stage_done=False,
+                    mark_complete=False,
+                    **_stage_run_kwargs(effective_snapshot, effective_run_version),
                 ):
                     yield _sse_event("rule_analyzed", {
                         "file_id": file_id,
@@ -1451,33 +1579,18 @@ async def run_from_stage_stream(
                         "total": rule_result.get("total"),
                     })
 
-                yield _sse_event("analysis", {
-                    "file_id": file_id,
-                    "stage": "analysis",
-                    "message": "逻辑分析完成",
-                })
-
-                await _update_file_for_run(
-                    session, file_id, effective_run_version,
-                    progress="complete", end_analyzing_time=datetime.now(),
-                )
+                await _commit_pipeline_complete(session, file_id, effective_run_version)
+                completed = True
             except StaleRunError:
                 raise
             except Exception as e:
+                if completed:
+                    raise
                 await mark_file_failed(
                     session, file_id, "analyzing_failed", e,
                     run_version=effective_run_version,
                 )
                 raise
-
-        # 完成
-        yield _sse_event("complete", {
-            "file_id": file_id,
-            "stage": "complete",
-            "message": "文件处理完成",
-        })
-
-        logger.info("从 {} 阶段流式重新开始完成: {}", stage, file_id)
 
     except StaleRunError as e:
         logger.warning(
@@ -1486,12 +1599,15 @@ async def run_from_stage_stream(
         )
         return
     except asyncio.CancelledError as e:
-        await mark_file_failed_with_retry(
-            session, file_id, f"{current_stage}_failed", e,
-            run_version=effective_run_version,
-        )
+        if not completed:
+            await mark_file_failed_with_retry(
+                session, file_id, f"{current_stage}_failed", e,
+                run_version=effective_run_version,
+            )
         raise
     except Exception as e:
+        if completed:
+            raise
         logger.error("从 {} 阶段流式重新开始失败: {}, error={}", stage, file_id, _format_exception(e))
         await mark_file_failed_with_retry(
             session, file_id, f"{current_stage}_failed", e,
@@ -1502,6 +1618,21 @@ async def run_from_stage_stream(
             "stage": "error",
             "message": _format_exception(e),
         })
+        return
+
+    # 终态已原子提交，独立于失败标记分支之外发送完成事件
+    yield _sse_event("analysis", {
+        "file_id": file_id,
+        "stage": "analysis",
+        "message": "逻辑分析完成",
+    })
+    yield _sse_event("complete", {
+        "file_id": file_id,
+        "stage": "complete",
+        "message": "文件处理完成",
+    })
+
+    logger.info("从 {} 阶段流式重新开始完成: {}", stage, file_id)
 
 
 @with_model_config
@@ -1530,8 +1661,11 @@ async def run_from_stage(
     if stage not in ("parsing", "tableing", "chunking", "embedding", "extracting", "analyzing"):
         raise ValueError(f"无效的阶段: {stage}")
 
+    initial_stage = stage
     # 失败回调归因用的阶段跟踪,新增阶段时同步更新
     current_stage = stage
+    completed = False
+    analysis_summary: Dict[str, Any] | None = None
     effective_run_version = run_version
     effective_snapshot = frozen_config_snapshot
     try:
@@ -1740,8 +1874,12 @@ async def run_from_stage(
 
             await notify_callback(callback_url, file_id, "extracting")
             try:
-                await run_extraction(
-                    file_id, session, callback_url=callback_url, callback_mode=callback_mode,
+                extraction_summary = await run_extraction(
+                    file_id,
+                    session,
+                    callback_url=callback_url,
+                    callback_mode=callback_mode,
+                    emit_stage_done=False,
                     **_stage_run_kwargs(effective_snapshot, effective_run_version),
                 )
 
@@ -1758,6 +1896,10 @@ async def run_from_stage(
                 )
                 raise
 
+            await _emit_extraction_stage_done_callback(
+                callback_url, file_id, extraction_summary
+            )
+
             stage = "analyzing"
 
         if stage in ("analyzing",):
@@ -1769,26 +1911,29 @@ async def run_from_stage(
 
             await notify_callback(callback_url, file_id, "analyzing")
             try:
-                await run_analysis(
-                    file_id, session, callback_url=callback_url, callback_mode=callback_mode,
+                analysis_summary = await run_analysis(
+                    file_id,
+                    session,
+                    callback_url=callback_url,
+                    callback_mode=callback_mode,
+                    emit_stage_done=False,
+                    mark_complete=False,
                     **_stage_run_kwargs(effective_snapshot, effective_run_version),
                 )
 
-                await _update_file_for_run(
-                    session, file_id, effective_run_version,
-                    progress="complete", end_analyzing_time=datetime.now(),
-                )
+                await _commit_pipeline_complete(session, file_id, effective_run_version)
+                completed = True
             except StaleRunError:
                 raise
             except Exception as e:
+                if completed:
+                    raise
                 await mark_file_failed(
                     session, file_id, "analyzing_failed", e,
                     run_version=effective_run_version,
                 )
                 raise
 
-        await notify_callback(callback_url, file_id, "complete")
-        logger.info("从 {} 阶段重新开始完成: {}", stage, file_id)
     except StaleRunError as e:
         logger.warning(
             "执行版本已失效，静默退出重试管线: file_id={}, stage={}, error={}",
@@ -1796,12 +1941,15 @@ async def run_from_stage(
         )
         return
     except asyncio.CancelledError as e:
-        await mark_file_failed_with_retry(
-            session, file_id, f"{current_stage}_failed", e,
-            run_version=effective_run_version,
-        )
+        if not completed:
+            await mark_file_failed_with_retry(
+                session, file_id, f"{current_stage}_failed", e,
+                run_version=effective_run_version,
+            )
         raise
     except Exception as e:
+        if completed:
+            raise
         logger.error(
             "从阶段重试失败: {}, stage={}, error={}",
             file_id, current_stage, _format_exception(e),
@@ -1818,3 +1966,6 @@ async def run_from_stage(
             data={"stage": current_stage, "error": _format_exception(e)},
         )
         raise
+
+    await _emit_completion_callbacks(callback_url, file_id, analysis_summary)
+    logger.info("从 {} 阶段重新开始完成: {}", initial_stage, file_id)

@@ -4011,7 +4011,8 @@ async def run_extraction(
     *,
     config_snapshot: Optional[Dict[str, Any]] = None,
     run_version: Optional[int] = None,
-) -> None:
+    emit_stage_done: bool = True,
+) -> Dict[str, Any]:
     """执行文件的完整字段提取流程。
 
     1. 获取所有 enabled=1 的 extraction_field，按 priority 排序
@@ -4101,20 +4102,23 @@ async def run_extraction(
     # field_done 按完成序推送，stage_done.results 按配置序回填，聚合口径与串行时代一致
     aggregated.sort(key=lambda i: i["index"])
 
-    await notify_callback(
-        callback_url,
-        file_id,
-        "extracting",
-        event="stage_done",
-        data={
-            "total": total,
-            "succeeded": succeeded,
-            "failed": failed,
-            "results": aggregated,
-        },
-    )
+    summary: Dict[str, Any] = {
+        "total": total,
+        "succeeded": succeeded,
+        "failed": failed,
+        "results": aggregated,
+    }
+    if emit_stage_done:
+        await notify_callback(
+            callback_url,
+            file_id,
+            "extracting",
+            event="stage_done",
+            data=summary,
+        )
 
     logger.info("字段提取完成: {}", file_id)
+    return summary
 
 
 async def run_extraction_stream(
@@ -4123,6 +4127,7 @@ async def run_extraction_stream(
     *,
     config_snapshot: Optional[Dict[str, Any]] = None,
     run_version: Optional[int] = None,
+    emit_stage_done: bool = True,
 ):
     """流式执行文件的完整字段提取流程，每提取完一个字段 yield 一次结果。
 

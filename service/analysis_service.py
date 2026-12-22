@@ -862,7 +862,9 @@ async def run_analysis(
     *,
     config_snapshot: Optional[Dict[str, Any]] = None,
     run_version: Optional[int] = None,
-) -> None:
+    emit_stage_done: bool = True,
+    mark_complete: bool = True,
+) -> Dict[str, Any]:
     """并发计算文件规则，并按配置顺序落库和发送回调。
 
     callback_mode=simple 时跳过全部 rule_done，只发一次 stage_done。
@@ -903,29 +905,33 @@ async def run_analysis(
                 data=outward,
             )
 
-    complete_conds = [File.file_id == file_id]
-    if run_version is not None:
-        complete_conds.append(File.run_version == int(run_version))
-    complete_res = await session.execute(
-        update(File).where(*complete_conds).values(progress="complete")
-    )
-    if run_version is not None and (getattr(complete_res, "rowcount", None) == 0):
-        await assert_run_active(session, file_id, run_version)
-    await session.commit()
+    if mark_complete:
+        complete_conds = [File.file_id == file_id]
+        if run_version is not None:
+            complete_conds.append(File.run_version == int(run_version))
+        complete_res = await session.execute(
+            update(File).where(*complete_conds).values(progress="complete")
+        )
+        if run_version is not None and (getattr(complete_res, "rowcount", None) == 0):
+            await assert_run_active(session, file_id, run_version)
+        await session.commit()
     succeeded = sum(bool(item["success"]) for item in aggregated)
-    await notify_callback(
-        callback_url,
-        file_id,
-        "analyzing",
-        event="stage_done",
-        data={
-            "total": total,
-            "succeeded": succeeded,
-            "failed": total - succeeded,
-            "results": aggregated,
-        },
-    )
+    summary: Dict[str, Any] = {
+        "total": total,
+        "succeeded": succeeded,
+        "failed": total - succeeded,
+        "results": aggregated,
+    }
+    if emit_stage_done:
+        await notify_callback(
+            callback_url,
+            file_id,
+            "analyzing",
+            event="stage_done",
+            data=summary,
+        )
     logger.info("逻辑分析完成: {}", file_id)
+    return summary
 
 
 async def run_analysis_stream(
@@ -934,6 +940,8 @@ async def run_analysis_stream(
     *,
     config_snapshot: Optional[Dict[str, Any]] = None,
     run_version: Optional[int] = None,
+    emit_stage_done: bool = True,
+    mark_complete: bool = True,
 ):
     """并发计算文件规则，并按配置顺序落库和流式输出。"""
     logger.info("开始流式逻辑分析: {}", file_id)
@@ -961,15 +969,16 @@ async def run_analysis_stream(
         )
         yield _stream_item(settled, index, total)
 
-    complete_conds = [File.file_id == file_id]
-    if run_version is not None:
-        complete_conds.append(File.run_version == int(run_version))
-    complete_res = await session.execute(
-        update(File).where(*complete_conds).values(progress="complete")
-    )
-    if run_version is not None and (getattr(complete_res, "rowcount", None) == 0):
-        await assert_run_active(session, file_id, run_version)
-    await session.commit()
+    if mark_complete:
+        complete_conds = [File.file_id == file_id]
+        if run_version is not None:
+            complete_conds.append(File.run_version == int(run_version))
+        complete_res = await session.execute(
+            update(File).where(*complete_conds).values(progress="complete")
+        )
+        if run_version is not None and (getattr(complete_res, "rowcount", None) == 0):
+            await assert_run_active(session, file_id, run_version)
+        await session.commit()
     logger.info("流式逻辑分析完成: {}", file_id)
 
 

@@ -170,6 +170,7 @@ async def parse_file(
             "progress": "parsing",
             "parser": effective_parser,
             "start_parsing_time": datetime.now(),
+            "error": None,
         }
         if not is_mineru_async:
             parsing_values["mineru_task_id"] = None

@@ -76,12 +76,15 @@ async def mark_file_failed(
     exc: BaseException,
     run_version: int | None = None,
     **extra: Any,
-) -> None:
-    """把文件标记为失败态。
+) -> bool:
+    """把文件标记为失败态，返回本次更新是否实际生效。
 
     先修复会话：DB 写失败后 SQLAlchemy 会话处于 DEACTIVE，此时任何 execute
     都会抛 PendingRollbackError，反而掩盖 exc 这个真正的失败原因，并让文件
     progress 永久卡在 *ing 态（2026-07-28 线上事故即此）。
+
+    终态防御：SQL 固定携带 `progress != 'complete'`，绝不允许将已完成文件
+    降级为 `*_failed`；若传入 `run_version`，同时校验执行版本。
 
     自身异常一律吞掉并记日志 —— 标记失败失败了也不能盖住原始异常，
     调用方靠 raise 把 exc 继续往上冒。
@@ -93,10 +96,13 @@ async def mark_file_failed(
         exc: 触发失败的原始异常，其文案写入 files.error。
         run_version: 可选执行版本栅栏；传入后仅在版本仍匹配时才写失败态。
         **extra: 需要一并写入 files 的其他列。
+
+    Returns:
+        bool: SQL 更新生效返回 True；被终态/版本栅栏拦截或写库异常返回 False。
     """
     try:
         await rollback_if_broken(session)
-        conditions = [File.file_id == file_id]
+        conditions = [File.file_id == file_id, File.progress != "complete"]
         if run_version is not None:
             conditions.append(File.run_version == int(run_version))
         result = await session.execute(
@@ -105,13 +111,15 @@ async def mark_file_failed(
             .values(progress=progress, error=format_exception(exc), **extra)
         )
         await session.commit()
-        if run_version is not None and (getattr(result, "rowcount", None) == 0):
+        if getattr(result, "rowcount", None) == 0:
             logger.warning(
-                "忽略过期执行版本的失败状态写入: file_id={}, progress={}, run_version={}",
+                "忽略失败状态写入（文件已完成或执行版本已过期）: file_id={}, progress={}, run_version={}",
                 file_id,
                 progress,
                 run_version,
             )
+            return False
+        return True
     except Exception as mark_exc:
         logger.error(
             "标记失败态失败（不影响原始异常上抛）: file_id={}, progress={}, error={}",
@@ -119,6 +127,7 @@ async def mark_file_failed(
             progress,
             format_exception(mark_exc),
         )
+        return False
 
 
 async def mark_file_failed_with_retry(
@@ -141,7 +150,7 @@ async def mark_file_failed_with_retry(
             )
 
     failure_message = format_exception(exc)
-    conditions = [File.file_id == file_id]
+    conditions = [File.file_id == file_id, File.progress != "complete"]
     if run_version is not None:
         conditions.append(File.run_version == int(run_version))
     for attempt in range(len(_FAILURE_STATUS_RETRY_DELAYS) + 1):
@@ -153,9 +162,9 @@ async def mark_file_failed_with_retry(
                     .values(progress=progress, error=failure_message, **extra)
                 )
                 await retry_session.commit()
-            if run_version is not None and (getattr(result, "rowcount", None) == 0):
+            if getattr(result, "rowcount", None) == 0:
                 logger.warning(
-                    "忽略过期执行版本的失败状态重试写入: file_id={}, progress={}, run_version={}",
+                    "忽略失败状态重试写入（文件已完成或执行版本已过期）: file_id={}, progress={}, run_version={}",
                     file_id,
                     progress,
                     run_version,

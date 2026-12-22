@@ -35,16 +35,19 @@ async def _post_callback_payload(
     callback_url: Optional[str],
     payload: Dict[str, Any],
     *,
-    timeout: float,
+    timeout: Optional[float] = None,
 ) -> None:
-    """发送回调；任何网络或接收端错误都只记录日志。"""
+    """发送回调；任何网络、配置解析或接收端错误都只记录日志。"""
 
     if not callback_url:
         return
 
     try:
+        resolved_timeout = _resolve_timeout(timeout)
         client = get_callback_client()
-        req_timeout = build_httpx_timeout(timeout, connect_timeout=min(timeout, 2.0))
+        req_timeout = build_httpx_timeout(
+            resolved_timeout, connect_timeout=min(resolved_timeout, 2.0)
+        )
         resp = await client.post(callback_url, json=payload, timeout=req_timeout)
         logger.debug(
             "回调通知已发送: url={}, status={}, event={}, status_code={}",
@@ -96,9 +99,7 @@ async def notify_callback(
         if data is not None:
             payload["data"] = data
 
-    await _post_callback_payload(
-        callback_url, payload, timeout=_resolve_timeout(timeout)
-    )
+    await _post_callback_payload(callback_url, payload, timeout=timeout)
 
 
 def build_analysis_task_payload(
@@ -140,5 +141,5 @@ async def notify_analysis_task_callback(
             event=event,
             data=data,
         ),
-        timeout=_resolve_timeout(timeout),
+        timeout=timeout,
     )
