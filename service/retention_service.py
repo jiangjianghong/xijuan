@@ -2,18 +2,23 @@
 
 只删物理 PDF 文件,不动数据库;被清文件的解析/抽取结果仍可查,
 仅 PDF 预览(GET /file/{id}/pdf)与 VL 抽取会 404。
-孤儿 PDF(不在 files 表)不在本模块职责内,由 init_service.cleanup_orphan_pdfs 处理。
+同时顺带清理超过保护窗且无活跃登记的孤儿 `.pdf` 与残留 `.part` 临时文件。
 """
 
 from __future__ import annotations
 
 import asyncio
+import os
+import threading
+import time
 import weakref
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Iterator, Literal
 
 from loguru import logger
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from model.database import get_session_factory
@@ -21,80 +26,433 @@ from model.tables import File
 from utils import vl_client
 from utils.config import get_config
 
+PROTECTED_STATES: tuple[str, ...] = (
+    "queued",
+    "parsing",
+    "table_name_validating",
+    "tableing",
+    "chunking",
+    "embedding",
+    "extracting",
+    "analyzing",
+)
 
-def _try_unlink(path: Path) -> bool:
-    """删除单个 PDF,失败只记日志不抛。返回是否删成功。"""
+# mineru_task_id 非空但非活跃、无有效租约时的常规保护窗下限（分钟），避免僵尸 ID 永久豁免
+_MINERU_TASK_PROTECT_MINUTES_FLOOR = 24 * 60
+
+_active_lock = threading.Lock()
+_active_pdf_refs: dict[str, int] = {}
+_active_part_refs: dict[str, int] = {}
+
+
+def _normalize_part_key(path_or_name: str | Path) -> str:
+    """将活跃临时文件登记项归一化为绝对路径或裸文件名键。"""
+    raw = str(path_or_name)
+    if not raw:
+        return ""
+    p = Path(path_or_name)
+    if not p.is_absolute() and p.parent == Path("."):
+        return p.name
+    try:
+        return str(p.resolve())
+    except OSError:
+        return os.path.abspath(raw)
+
+
+def register_active_pdf(file_id: str) -> None:
+    """登记正在被读取（如 PDF 预览 / VL 抽取）的 file_id（引用计数 +1）。"""
+    if not file_id:
+        return
+    with _active_lock:
+        _active_pdf_refs[file_id] = _active_pdf_refs.get(file_id, 0) + 1
+
+
+def unregister_active_pdf(file_id: str) -> None:
+    """解除 file_id 活跃读取登记（引用计数 -1，归零后移除）。"""
+    if not file_id:
+        return
+    with _active_lock:
+        count = _active_pdf_refs.get(file_id, 0)
+        if count <= 1:
+            _active_pdf_refs.pop(file_id, None)
+        else:
+            _active_pdf_refs[file_id] = count - 1
+
+
+@contextmanager
+def active_pdf_scope(file_id: str) -> Iterator[None]:
+    """上下文管理器：在作用域内保护指定 file_id 的物理 PDF 不被保留策略淘汰。"""
+    register_active_pdf(file_id)
+    try:
+        yield
+    finally:
+        unregister_active_pdf(file_id)
+
+
+def _is_active_pdf(file_id: str) -> bool:
+    with _active_lock:
+        return _active_pdf_refs.get(file_id, 0) > 0
+
+
+def _snapshot_active_pdfs() -> set[str]:
+    with _active_lock:
+        return set(_active_pdf_refs.keys())
+
+
+def register_active_upload_part(path_or_name: str | Path) -> None:
+    """登记正在写入中的上传临时 `.part` 文件（引用计数 +1）。"""
+    key = _normalize_part_key(path_or_name)
+    if not key:
+        return
+    with _active_lock:
+        _active_part_refs[key] = _active_part_refs.get(key, 0) + 1
+
+
+def unregister_active_upload_part(path_or_name: str | Path) -> None:
+    """解除上传临时 `.part` 文件的活跃登记（引用计数 -1，归零后移除）。"""
+    key = _normalize_part_key(path_or_name)
+    if not key:
+        return
+    with _active_lock:
+        count = _active_part_refs.get(key, 0)
+        if count <= 1:
+            _active_part_refs.pop(key, None)
+        else:
+            _active_part_refs[key] = count - 1
+
+
+def _is_active_upload_part(path: Path) -> bool:
+    try:
+        resolved = str(path.resolve())
+    except OSError:
+        resolved = os.path.abspath(str(path))
+    name = path.name
+    with _active_lock:
+        return _active_part_refs.get(resolved, 0) > 0 or _active_part_refs.get(name, 0) > 0
+
+
+def _try_unlink(path: Path) -> Literal["deleted", "missing", "error"]:
+    """删除单个物理文件，失败只记日志不抛。返回三态: deleted / missing / error。"""
     try:
         path.unlink()
-        return True
+        return "deleted"
+    except FileNotFoundError:
+        logger.debug("待清理文件已不存在，按已释放计入: {}", path)
+        return "missing"
     except OSError as e:
         logger.warning("删除 PDF 失败 {}: {}", path, e)
-        return False
+        return "error"
 
 
-async def enforce_pdf_retention(session: AsyncSession) -> None:
-    """按 storage 配置清理 uploads 下的 PDF。两项配置 ≤0 时对应策略关闭。"""
+def _normalize_dt_pair(a: datetime, b: datetime) -> tuple[datetime, datetime]:
+    """确保两个 datetime 具备一致的 tzinfo 语义以便比较。"""
+    if (a.tzinfo is None) == (b.tzinfo is None):
+        return a, b
+    return a.replace(tzinfo=None), b.replace(tzinfo=None)
+
+
+async def _fetch_db_now(session: AsyncSession) -> datetime:
+    """读取数据库当前时间，确保与 File.create_time / lease_expires_at 同源。"""
+    raw = (await session.execute(select(func.now()))).scalar_one()
+    if isinstance(raw, datetime):
+        return raw
+    if isinstance(raw, str):
+        for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
+            try:
+                return datetime.strptime(raw, fmt)
+            except ValueError:
+                continue
+        try:
+            return datetime.fromisoformat(raw)
+        except ValueError:
+            pass
+    return datetime.now()
+
+
+def _build_protected_ids(
+    rows: list[tuple[str, datetime | None, str | None, str | None, datetime | None]],
+    db_now: datetime,
+    protect_recent_minutes: int,
+    active_pdf_ids: set[str],
+) -> tuple[set[str], dict[str, datetime], set[str]]:
+    """根据 DB 快照与活跃读者登记构建 (all_db_ids, create_time_map, protected_ids)。"""
+    all_db_ids: set[str] = set()
+    create_time_map: dict[str, datetime] = {}
+    protected_ids: set[str] = set(active_pdf_ids)
+
+    recent_delta = timedelta(minutes=protect_recent_minutes)
+    mineru_protect_delta = timedelta(
+        minutes=max(_MINERU_TASK_PROTECT_MINUTES_FLOOR, protect_recent_minutes)
+    )
+
+    for file_id, create_time, progress, mineru_task_id, lease_expires_at in rows:
+        all_db_ids.add(file_id)
+        if create_time is not None:
+            create_time_map[file_id] = create_time
+
+        if progress in PROTECTED_STATES:
+            protected_ids.add(file_id)
+            continue
+
+        if lease_expires_at is not None:
+            lease_dt, now_dt = _normalize_dt_pair(lease_expires_at, db_now)
+            if lease_dt >= now_dt:
+                protected_ids.add(file_id)
+                continue
+
+        if create_time is not None:
+            ct_dt, now_dt = _normalize_dt_pair(create_time, db_now)
+            age = now_dt - ct_dt
+            if age < recent_delta:
+                protected_ids.add(file_id)
+                continue
+            # mineru_task_id 不再永久豁免：仅在常规长保护窗内保留，超时僵尸 ID 允许淘汰
+            if mineru_task_id is not None and str(mineru_task_id).strip() and age < mineru_protect_delta:
+                protected_ids.add(file_id)
+                continue
+
+    return all_db_ids, create_time_map, protected_ids
+
+
+def _scan_and_evict(
+    storage_dir: Path,
+    all_db_ids: set[str],
+    create_time_map: dict[str, datetime],
+    protected_ids: set[str],
+    db_now: datetime,
+    max_bytes: int,
+    max_minutes: int,
+    protect_recent_minutes: int,
+    host_now: float,
+) -> tuple[int, int, int]:
+    """在工作线程中执行扫盘、孤儿清理与 TTL/容量淘汰。"""
+    if not storage_dir.exists():
+        return 0, 0, 0
+
+    protect_recent_seconds = max(1, protect_recent_minutes) * 60
+    pdfs: list[tuple[Path, str, datetime, int]] = []
+    orphan_candidates: list[tuple[Path, int, bool]] = []  # (path, size, is_part_or_tmp)
+
+    try:
+        with os.scandir(storage_dir) as it:
+            for entry in it:
+                try:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    name = entry.name
+                    if name.endswith(".pdf"):
+                        st = entry.stat(follow_symlinks=False)
+                        file_id = name[:-4]
+                        if file_id in all_db_ids:
+                            ct = create_time_map.get(file_id)
+                            if ct is not None:
+                                pdfs.append((Path(entry.path), file_id, ct, st.st_size))
+                        elif (host_now - st.st_mtime) > protect_recent_seconds:
+                            orphan_candidates.append((Path(entry.path), st.st_size, False))
+                    elif name.endswith(".part"):
+                        st = entry.stat(follow_symlinks=False)
+                        p = Path(entry.path)
+                        if (host_now - st.st_mtime) > protect_recent_seconds and not _is_active_upload_part(p):
+                            orphan_candidates.append((p, st.st_size, True))
+                except OSError:
+                    continue
+    except OSError as e:
+        logger.warning("扫描 PDF 目录失败 {}: {}", storage_dir, e)
+        return 0, 0, 0
+
+    tmp_dir = storage_dir / ".tmp"
+    if tmp_dir.is_dir():
+        try:
+            with os.scandir(tmp_dir) as it:
+                for entry in it:
+                    try:
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        name = entry.name
+                        if not (name.endswith(".pdf") or name.endswith(".part")):
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                        if (host_now - st.st_mtime) <= protect_recent_seconds:
+                            continue
+                        p = Path(entry.path)
+                        if _is_active_upload_part(p):
+                            continue
+                        if name.endswith(".pdf") and name[:-4] in protected_ids:
+                            continue
+                        orphan_candidates.append((p, st.st_size, True))
+                    except OSError:
+                        continue
+        except OSError as e:
+            logger.warning("扫描临时上传目录失败 {}: {}", tmp_dir, e)
+
+    removed = 0
+    freed = 0
+    orphan_removed = 0
+
+    # 清理超保护窗且无活跃登记的孤儿 PDF 与临时 .part 文件
+    for p, size, is_part_or_tmp in orphan_candidates:
+        if is_part_or_tmp and _is_active_upload_part(p):
+            continue
+        if p.name.endswith(".pdf") and _is_active_pdf(p.stem):
+            continue
+        if _try_unlink(p) == "deleted":
+            removed += 1
+            freed += size
+            orphan_removed += 1
+
+    total = sum(size for _, _, _, size in pdfs)
+
+    # ① 最久保存时间(TTL)：一律与 DB 时钟 db_now 比较，绝不混用容器本地 datetime.now()
+    if max_minutes > 0:
+        cutoff = db_now - timedelta(minutes=max_minutes)
+        survivors: list[tuple[Path, str, datetime, int]] = []
+        for p, file_id, ct, size in pdfs:
+            if file_id in protected_ids:
+                survivors.append((p, file_id, ct, size))
+                continue
+            ct_dt, cutoff_dt = _normalize_dt_pair(ct, cutoff)
+            if ct_dt < cutoff_dt:
+                # 删除前再次复核活跃读者登记
+                if _is_active_pdf(file_id):
+                    survivors.append((p, file_id, ct, size))
+                    continue
+                status = _try_unlink(p)
+                if status == "deleted":
+                    removed += 1
+                    freed += size
+                    total -= size
+                elif status == "missing":
+                    total -= size
+                else:
+                    survivors.append((p, file_id, ct, size))
+            else:
+                survivors.append((p, file_id, ct, size))
+        pdfs = survivors
+
+    # ② 总容量上限(按 (create_time, file_id) 从最旧稳定淘汰,直到回落到上限以下)
+    if max_bytes > 0 and total > max_bytes:
+        pdfs.sort(key=lambda t: (t[2], t[1]))
+        for p, file_id, _ct, size in pdfs:
+            if total <= max_bytes:
+                break
+            if file_id in protected_ids:
+                continue
+            # 删除前再次复核活跃读者登记
+            if _is_active_pdf(file_id):
+                continue
+            status = _try_unlink(p)
+            if status == "deleted":
+                removed += 1
+                freed += size
+                total -= size
+            elif status == "missing":
+                # 已被并发协程删除时仍扣减 total，彻底杜绝双倍过度淘汰
+                total -= size
+
+    return removed, freed, orphan_removed
+
+
+async def _run_retention_pass(session: AsyncSession) -> None:
+    """执行单轮 PDF 保留清理：短事务查 DB 后立即 rollback 释放连接，再线程化扫盘删除。"""
     cfg = get_config().storage
     max_bytes = cfg.max_total_bytes
     max_minutes = cfg.max_retention_minutes
     if max_bytes <= 0 and max_minutes <= 0:
         return
 
+    protect_recent_minutes = max(1, getattr(cfg, "protect_recent_minutes", 15))
     storage_dir = vl_client._get_pdf_storage_dir()
-    if not storage_dir.exists():
-        return
 
-    rows = (await session.execute(select(File.file_id, File.create_time))).all()
-    create_time_map = {fid: ct for fid, ct in rows}
+    stmt = (
+        select(
+            File.file_id,
+            File.create_time,
+            File.progress,
+            File.mineru_task_id,
+            File.lease_expires_at,
+        )
+        .order_by(File.create_time.asc(), File.file_id.asc())
+    )
+    try:
+        db_now = await _fetch_db_now(session)
+        rows = (await session.execute(stmt)).all()
+    finally:
+        # 查完立刻释放 DB 连接，绝不携带读事务进入磁盘扫描与删除
+        await session.rollback()
 
-    # 仅处理 files 表中登记的 PDF;孤儿交给 cleanup_orphan_pdfs
-    pdfs: list[tuple[Path, datetime, int]] = []
-    for p in storage_dir.glob("*.pdf"):
-        ct = create_time_map.get(p.stem)
-        if ct is None:
-            continue
-        try:
-            size = p.stat().st_size
-        except OSError:
-            continue
-        pdfs.append((p, ct, size))
+    active_pdf_ids = _snapshot_active_pdfs()
+    all_db_ids, create_time_map, protected_ids = _build_protected_ids(
+        rows=rows,
+        db_now=db_now,
+        protect_recent_minutes=protect_recent_minutes,
+        active_pdf_ids=active_pdf_ids,
+    )
 
-    removed = 0
-    freed = 0
-
-    # ① 最久保存时间(TTL)
-    if max_minutes > 0:
-        cutoff = datetime.now() - timedelta(minutes=max_minutes)
-        survivors: list[tuple[Path, datetime, int]] = []
-        for p, ct, size in pdfs:
-            if ct < cutoff and _try_unlink(p):
-                removed += 1
-                freed += size
-            else:
-                survivors.append((p, ct, size))
-        pdfs = survivors
-
-    # ② 总容量上限(按 create_time 从最旧淘汰,直到回落到上限以下)
-    if max_bytes > 0:
-        total = sum(size for _, _, size in pdfs)
-        if total > max_bytes:
-            pdfs.sort(key=lambda t: t[1])  # create_time 升序,最旧在前
-            for p, ct, size in pdfs:
-                if total <= max_bytes:
-                    break
-                if _try_unlink(p):
-                    removed += 1
-                    freed += size
-                    total -= size
+    removed, freed, orphan_removed = await asyncio.to_thread(
+        _scan_and_evict,
+        storage_dir,
+        all_db_ids,
+        create_time_map,
+        protected_ids,
+        db_now,
+        max_bytes,
+        max_minutes,
+        protect_recent_minutes,
+        time.time(),
+    )
 
     if removed:
-        logger.info("PDF 保留清理: 删除 {} 个, 释放 {} 字节", removed, freed)
+        logger.info(
+            "PDF 保留清理: 删除 {} 个（含孤儿/临时 {} 个）, 释放 {} 字节",
+            removed,
+            orphan_removed,
+            freed,
+        )
 
 
-# 按事件循环隔离的保留清理唤醒信号，避免跨 loop 复用 asyncio.Event 报错
+# 按事件循环隔离的保留清理唤醒信号与防重入锁/脏位，避免跨 loop 复用报错
 _retention_events: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Event] = (
     weakref.WeakKeyDictionary()
 )
+_retention_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+    weakref.WeakKeyDictionary()
+)
+_retention_dirty_flags: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, list[bool]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_retention_lock_and_dirty() -> tuple[asyncio.Lock, list[bool]]:
+    """获取当前运行事件循环对应的防重入锁与合并脏位（惰性创建）。"""
+    loop = asyncio.get_running_loop()
+    lock = _retention_locks.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _retention_locks[loop] = lock
+    dirty = _retention_dirty_flags.get(loop)
+    if dirty is None:
+        dirty = [False]
+        _retention_dirty_flags[loop] = dirty
+    return lock, dirty
+
+
+async def enforce_pdf_retention(session: AsyncSession) -> None:
+    """按 storage 配置清理 uploads 下的 PDF。两项配置 ≤0 时对应策略关闭。
+
+    并发防重入：同一事件循环内若已有清理在执行，仅置位合并脏位并立刻返回；
+    持锁方结束当前轮次前若脏位为真则清脏位并补跑 1 轮。
+    """
+    lock, dirty = _get_retention_lock_and_dirty()
+    if lock.locked():
+        dirty[0] = True
+        return
+
+    async with lock:
+        while True:
+            dirty[0] = False
+            await _run_retention_pass(session)
+            if not dirty[0]:
+                break
 
 
 def _get_retention_event() -> asyncio.Event:

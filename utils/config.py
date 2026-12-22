@@ -543,6 +543,7 @@ class StorageConfig(BaseModel):
     max_total_bytes: int = Field(0, ge=0)            # uploads 下 PDF 总大小上限(字节)，0=不限
     max_retention_minutes: int = Field(0, ge=0)      # PDF 最久保存时间(分钟)，0=不限
     cleanup_interval_minutes: int = Field(10, ge=1)  # 后台清理扫描周期(分钟)
+    protect_recent_minutes: int = Field(15, ge=1)    # 近期上传保护窗(分钟)，保护刚上传文件及临时分片
 
 
 class SettingsSecurityConfig(BaseModel):
