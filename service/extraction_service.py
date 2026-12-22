@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from difflib import SequenceMatcher
 from time import perf_counter
 from typing import Any, AsyncIterator, Dict, Iterable, List, Optional, Tuple
+from uuid import uuid4
 
 import numpy as np
 from loguru import logger
@@ -45,8 +46,7 @@ from utils.model_config import (
 )
 from utils.concurrency import (
     get_limiter,
-    register_task_limiter,
-    unregister_task_limiter,
+    task_limiter_scope,
     work_item,
 )
 from utils.errors import format_exception
@@ -3654,6 +3654,8 @@ async def _iter_field_group(
     task_limit: int,
     global_limit: int,
     start_index: int,
+    *,
+    limiter_instance_id: Optional[str] = None,
 ) -> AsyncIterator[FieldComputation]:
     """并发执行一组字段，**按完成顺序**产出结果。
 
@@ -3680,56 +3682,57 @@ async def _iter_field_group(
     if not fields:
         return
 
-    task_semaphore = register_task_limiter(
-        "task_extraction",
-        file_id,
-        task_limit,
-        {"file_id": file_id, "stage": "extracting"},
-    )
+    instance_id = limiter_instance_id if limiter_instance_id is not None else file_id
     global_semaphore = get_limiter("global_extraction", global_limit)
 
-    async def _worker(offset: int, field: Any) -> FieldComputation:
-        index = start_index + offset + 1
-        context = {
-            "file_id": file_id,
-            "stage": "extracting",
-            "field_id": field.field_id,
-        }
-        async with token_usage_scope("field", field_id=field.field_id) as usage:
-            try:
-                with work_item():
-                    async with task_semaphore.context(context):
-                        async with global_semaphore.context(context):
-                            value, reason, source_refs, model_pages = await _extract_field_result(
-                                file_id, field, snapshot, field_values, field_source_pages, field_pages_from
-                            )
-                _ensure_valid_extraction_result(field, value, reason, source_refs)
-                return FieldComputation(
-                    index=index, field=field, success=True, value=value,
-                    reason=reason, source_refs=source_refs, model_pages=model_pages,
-                    token_usage=usage.snapshot(),
-                )
-            except asyncio.CancelledError:
-                # 取消必须外抛：吞掉会让上层以为任务正常结束
-                raise
-            except Exception as e:
-                _log_field_extraction_failure(field.field_id, e)
-                return FieldComputation(
-                    index=index, field=field, success=False, value="",
-                    reason=format_exception(e), source_refs=None, model_pages=[],
-                    token_usage=usage.snapshot(),
-                )
+    async with task_limiter_scope(
+        "task_extraction",
+        instance_id,
+        task_limit,
+        {"file_id": file_id, "stage": "extracting"},
+    ) as task_semaphore:
+        async def _worker(offset: int, field: Any) -> FieldComputation:
+            index = start_index + offset + 1
+            context = {
+                "file_id": file_id,
+                "stage": "extracting",
+                "field_id": field.field_id,
+            }
+            async with token_usage_scope("field", field_id=field.field_id) as usage:
+                try:
+                    with work_item():
+                        async with task_semaphore.context(context):
+                            async with global_semaphore.context(context):
+                                value, reason, source_refs, model_pages = await _extract_field_result(
+                                    file_id, field, snapshot, field_values, field_source_pages, field_pages_from
+                                )
+                    _ensure_valid_extraction_result(field, value, reason, source_refs)
+                    return FieldComputation(
+                        index=index, field=field, success=True, value=value,
+                        reason=reason, source_refs=source_refs, model_pages=model_pages,
+                        token_usage=usage.snapshot(),
+                    )
+                except asyncio.CancelledError:
+                    # 取消必须外抛：吞掉会让上层以为任务正常结束
+                    raise
+                except Exception as e:
+                    _log_field_extraction_failure(field.field_id, e)
+                    return FieldComputation(
+                        index=index, field=field, success=False, value="",
+                        reason=format_exception(e), source_refs=None, model_pages=[],
+                        token_usage=usage.snapshot(),
+                    )
 
-    tasks = [asyncio.create_task(_worker(i, f)) for i, f in enumerate(fields)]
-    try:
-        for completed in asyncio.as_completed(tasks):
-            yield await completed
-    except BaseException:
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        raise
+        tasks = [asyncio.create_task(_worker(i, f)) for i, f in enumerate(fields)]
+        try:
+            for completed in asyncio.as_completed(tasks):
+                yield await completed
+        finally:
+            pending = [task for task in tasks if not task.done()]
+            if pending:
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
 
 
 async def _run_field_group(
@@ -3747,13 +3750,13 @@ async def _run_field_group(
 
     _iter_field_group 的收集封装，供需要整组结果的调用方使用。
     """
-    results = [
-        computation
-        async for computation in _iter_field_group(
+    async with aclosing(
+        _iter_field_group(
             file_id, fields, snapshot, field_values, field_source_pages,
             field_pages_from, task_limit, global_limit, start_index,
         )
-    ]
+    ) as group_iter:
+        results = [computation async for computation in group_iter]
     results.sort(key=lambda c: c.index)
     return results
 
@@ -3798,22 +3801,28 @@ async def _iter_extraction_results(
     basic_fields = list(ordered_fields[:basic_count])
     advanced_fields = list(ordered_fields[basic_count:])
 
-    try:
+    async with task_limiter_scope(
+        "task_extraction",
+        file_id,
+        task_limit,
+        {"file_id": file_id, "stage": "extracting"},
+    ):
         for group, start_index in ((basic_fields, 0), (advanced_fields, basic_count)):
             if not group:
                 continue
             # 组内完成即产出；组间是屏障——进阶组必须等普通组全部落库后才启动
-            async for computation in _iter_field_group(
-                file_id, group, snapshot, field_values, field_source_pages,
-                field_pages_from, task_limit, global_limit, start_index,
-            ):
-                item = await _persist_field_computation(
-                    file_id, session, computation, snapshot, total,
-                    field_values, field_source_pages, field_pages_from,
+            async with aclosing(
+                _iter_field_group(
+                    file_id, group, snapshot, field_values, field_source_pages,
+                    field_pages_from, task_limit, global_limit, start_index,
                 )
-                yield item
-    finally:
-        unregister_task_limiter("task_extraction", file_id)
+            ) as group_iter:
+                async for computation in group_iter:
+                    item = await _persist_field_computation(
+                        file_id, session, computation, snapshot, total,
+                        field_values, field_source_pages, field_pages_from,
+                    )
+                    yield item
 
 
 def _format_field_computation(
@@ -3945,32 +3954,41 @@ async def iter_temporary_extraction_results(
         (plan.ordered_fields[plan.basic_count:], plan.basic_count),
     )
 
-    try:
+    # 调试重抽使用独立 instance_id，避免与正式管线共享并互相干扰局部池
+    debug_instance_id = f"debug:{plan.file_id}:{uuid4().hex[:8]}"
+    async with task_limiter_scope(
+        "task_extraction",
+        debug_instance_id,
+        app_cfg.concurrency.task_extraction,
+        {"file_id": plan.file_id, "stage": "extracting"},
+    ):
         for fields, start_index in groups:
             if not fields:
                 continue
-            async for computation in _iter_field_group(
-                plan.file_id,
-                fields,
-                plan.snapshot,
-                field_values,
-                field_source_pages,
-                field_pages_from,
-                app_cfg.concurrency.task_extraction,
-                app_cfg.concurrency.global_extraction,
-                start_index,
-            ):
-                yield _format_field_computation(
-                    computation,
+            async with aclosing(
+                _iter_field_group(
+                    plan.file_id,
+                    fields,
                     plan.snapshot,
-                    len(plan.ordered_fields),
                     field_values,
                     field_source_pages,
                     field_pages_from,
-                    is_direct_dependency=computation.field.field_id in direct_ids,
+                    app_cfg.concurrency.task_extraction,
+                    app_cfg.concurrency.global_extraction,
+                    start_index,
+                    limiter_instance_id=debug_instance_id,
                 )
-    finally:
-        unregister_task_limiter("task_extraction", plan.file_id)
+            ) as group_iter:
+                async for computation in group_iter:
+                    yield _format_field_computation(
+                        computation,
+                        plan.snapshot,
+                        len(plan.ordered_fields),
+                        field_values,
+                        field_source_pages,
+                        field_pages_from,
+                        is_direct_dependency=computation.field.field_id in direct_ids,
+                    )
 
 
 async def run_extraction(

@@ -7,14 +7,25 @@ import contextvars
 import math
 import time
 from collections import deque
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Iterator, Mapping
+from contextlib import asynccontextmanager, contextmanager
 from typing import Any
 
+from loguru import logger
+
+
+TASK_POOL_NAMES = frozenset({
+    "task_table_validation",
+    "task_extraction",
+    "task_file_analysis",
+    "task_embedding",
+})
 
 _limiters: dict[tuple[int, str], "ObservableLimiter"] = {}
 _task_limiters: dict[tuple[int, str, str], "ObservableLimiter"] = {}
+_task_limiter_refs: dict[tuple[int, str, str], int] = {}
 _events: dict[int, deque[dict[str, Any]]] = {}
+_main_loop: asyncio.AbstractEventLoop | None = None
 
 _SAFE_CONTEXT_KEYS = {
     "file_id",
@@ -328,8 +339,22 @@ class ObservableLimiter:
         }
 
 
+def bind_main_loop(loop: asyncio.AbstractEventLoop) -> None:
+    """记录主事件循环，供工作线程中的 replace_limiters 安全投递热更新。"""
+    global _main_loop
+    _main_loop = loop
+
+
+def _ensure_main_loop(loop: asyncio.AbstractEventLoop) -> None:
+    """若尚未绑定主事件循环或原循环已关闭，则以当前循环兜底记录。"""
+    global _main_loop
+    if _main_loop is None or _main_loop.is_closed():
+        _main_loop = loop
+
+
 def _key(name: str) -> tuple[int, str]:
     loop = asyncio.get_running_loop()
+    _ensure_main_loop(loop)
     return id(loop), name
 
 
@@ -351,10 +376,12 @@ def register_task_limiter(
     limit: int,
     metadata: dict[str, Any] | None = None,
 ) -> ObservableLimiter:
-    """注册当前文件或请求的局部 limiter 实例。"""
+    """注册当前文件或请求的局部 limiter 实例（带引用计数）。"""
     if limit < 1:
         raise ValueError(f"并发上限必须大于 0: {pool_name}={limit}")
-    loop_id = id(asyncio.get_running_loop())
+    loop = asyncio.get_running_loop()
+    _ensure_main_loop(loop)
+    loop_id = id(loop)
     key = (loop_id, pool_name, str(instance_id))
     limiter = _task_limiters.get(key)
     if limiter is None:
@@ -363,18 +390,54 @@ def register_task_limiter(
         _task_limiters[key] = limiter
     else:
         limiter.set_limit(limit)
+    _task_limiter_refs[key] = _task_limiter_refs.get(key, 0) + 1
     if metadata:
         limiter.instance_metadata = _safe_context(metadata)
     return limiter
 
 
 def unregister_task_limiter(pool_name: str, instance_id: str) -> None:
-    """注销已完成的局部 limiter 实例。"""
+    """递减局部 limiter 引用计数；仅当无引用且无活跃/排队任务时移除。"""
     try:
         loop_id = id(asyncio.get_running_loop())
     except RuntimeError:
         return
-    _task_limiters.pop((loop_id, pool_name, str(instance_id)), None)
+    key = (loop_id, pool_name, str(instance_id))
+    limiter = _task_limiters.get(key)
+    if limiter is None:
+        _task_limiter_refs.pop(key, None)
+        return
+    remaining = _task_limiter_refs.get(key, 0) - 1
+    if remaining > 0:
+        _task_limiter_refs[key] = remaining
+        return
+    if limiter._active == 0 and limiter._queued == 0:
+        _task_limiter_refs.pop(key, None)
+        _task_limiters.pop(key, None)
+    else:
+        _task_limiter_refs[key] = 0
+        logger.warning(
+            "局部 limiter 注销时仍有在途或排队任务，暂保留实例: pool={}, instance_id={}, active={}, queued={}",
+            pool_name,
+            instance_id,
+            limiter._active,
+            limiter._queued,
+        )
+
+
+@asynccontextmanager
+async def task_limiter_scope(
+    pool_name: str,
+    instance_id: str,
+    limit: int,
+    metadata: dict[str, Any] | None = None,
+) -> AsyncIterator[ObservableLimiter]:
+    """局部 limiter 异步上下文管理器，确保注册与注销严格成对。"""
+    limiter = register_task_limiter(pool_name, instance_id, limit, metadata)
+    try:
+        yield limiter
+    finally:
+        unregister_task_limiter(pool_name, instance_id)
 
 
 def _task_pool_snapshot(loop_id: int) -> dict[str, dict[str, Any]]:
@@ -420,17 +483,26 @@ def runtime_snapshot() -> dict[str, dict[str, Any]]:
     }
 
 
-def replace_limiters(limits: Mapping[str, int]) -> None:
-    """更新 limiter 容量，保留已有对象以保证运行中 acquire/release 配对。"""
-    for name, limit in limits.items():
-        if limit < 1:
-            raise ValueError(f"并发上限必须大于 0: {name}={limit}")
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
+def _apply_limiters_on_loop(
+    loop: asyncio.AbstractEventLoop,
+    limits: Mapping[str, int],
+) -> None:
+    """在目标事件循环线程内应用限流器容量更新，隔离全局池与局部池。"""
+    if loop.is_closed():
+        logger.warning(
+            "目标事件循环已关闭，忽略限流器热更新: keys={}",
+            list(limits.keys()),
+        )
         return
     loop_id = id(loop)
     for name, limit in limits.items():
+        if name in TASK_POOL_NAMES:
+            for (registered_loop_id, pool_name, _instance_id), limiter in list(
+                _task_limiters.items()
+            ):
+                if registered_loop_id == loop_id and pool_name == name:
+                    limiter.set_limit(limit)
+            continue
         limiter = _limiters.get((loop_id, name))
         if limiter is None:
             _limiters[(loop_id, name)] = ObservableLimiter(name, limit)
@@ -438,17 +510,56 @@ def replace_limiters(limits: Mapping[str, int]) -> None:
             limiter.set_limit(limit)
 
 
+def replace_limiters(limits: Mapping[str, int]) -> None:
+    """更新 limiter 容量，保留已有对象以保证运行中 acquire/release 配对。
+
+    - task_* 局部池键仅更新 _task_limiters 中活跃实例，绝不写入全局 _limiters。
+    - 工作线程无 running loop 时，通过 _main_loop.call_soon_threadsafe 投递。
+    """
+    snapshot = dict(limits)
+    for name, limit in snapshot.items():
+        if limit < 1:
+            raise ValueError(f"并发上限必须大于 0: {name}={limit}")
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        target = _main_loop
+        if target is not None and not target.is_closed():
+            try:
+                target.call_soon_threadsafe(_apply_limiters_on_loop, target, snapshot)
+            except RuntimeError as exc:
+                logger.warning(
+                    "投递限流器热更新到主事件循环失败: keys={}, error={}",
+                    list(snapshot.keys()),
+                    exc,
+                )
+            return
+        logger.warning(
+            "当前无运行中事件循环且主事件循环未绑定或已关闭，限流器热更新未生效: keys={}",
+            list(snapshot.keys()),
+        )
+        return
+    _apply_limiters_on_loop(loop, snapshot)
+
+
 def clear_limiters() -> None:
     """清空当前事件循环 limiter，供测试和生命周期重建使用。"""
+    global _main_loop
     try:
         loop_id = id(asyncio.get_running_loop())
     except RuntimeError:
         _limiters.clear()
         _task_limiters.clear()
+        _task_limiter_refs.clear()
         _events.clear()
+        _main_loop = None
         return
     for key in [key for key in _limiters if key[0] == loop_id]:
         _limiters.pop(key, None)
     for key in [key for key in _task_limiters if key[0] == loop_id]:
         _task_limiters.pop(key, None)
+    for key in [key for key in _task_limiter_refs if key[0] == loop_id]:
+        _task_limiter_refs.pop(key, None)
     _events.pop(loop_id, None)
+    if _main_loop is None or id(_main_loop) == loop_id:
+        _main_loop = None

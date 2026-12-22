@@ -16,8 +16,7 @@ from utils.model_config import resolve_model_config
 from utils.tokenizer import count_tokens, encoding_name_for, truncate_text_to_tokens
 from utils.concurrency import (
     get_limiter,
-    register_task_limiter,
-    unregister_task_limiter,
+    task_limiter_scope,
     work_item,
 )
 from utils.llm_client import chat_completion
@@ -192,55 +191,61 @@ async def parse_tables(content: str, file_id: str, page_mapping: Optional[List] 
         return []
 
     app_cfg = get_config()
-    task_semaphore = register_task_limiter(
-        "task_table_validation",
-        file_id,
-        app_cfg.concurrency.task_table_validation,
-        {"file_id": file_id, "stage": "tableing"},
-    )
     global_semaphore = get_limiter(
         "global_table_validation",
         app_cfg.concurrency.global_table_validation,
     )
 
-    async def _process_single_table(table_index: int, match: re.Match[str]) -> Dict:
-        table_content = match.group(0)
-        start_pos = match.start()
-        preceding_text = content[:start_pos].rstrip()
+    async with task_limiter_scope(
+        "task_table_validation",
+        file_id,
+        app_cfg.concurrency.task_table_validation,
+        {"file_id": file_id, "stage": "tableing"},
+    ) as task_semaphore:
+        async def _process_single_table(table_index: int, match: re.Match[str]) -> Dict:
+            table_content = match.group(0)
+            start_pos = match.start()
+            preceding_text = content[:start_pos].rstrip()
 
-        fallback_name = _extract_table_name(preceding_text)
-        context = {"file_id": file_id, "stage": "tableing", "index": table_index}
-        # 标记本张表的等待起点：单文件闸的排队不在运行台展示，
-        # 只有端到端指标能把它暴露出来
-        with work_item():
-            async with task_semaphore.context(context):
-                async with global_semaphore.context(context):
-                    table_name = await _extract_table_name_with_llm(
-                        preceding_text=preceding_text,
-                        table_index=table_index,
-                        fallback_name=fallback_name,
-                        table_content=table_content,
-                    )
+            fallback_name = _extract_table_name(preceding_text)
+            context = {"file_id": file_id, "stage": "tableing", "index": table_index}
+            # 标记本张表的等待起点：单文件闸的排队不在运行台展示，
+            # 只有端到端指标能把它暴露出来
+            with work_item():
+                async with task_semaphore.context(context):
+                    async with global_semaphore.context(context):
+                        table_name = await _extract_table_name_with_llm(
+                            preceding_text=preceding_text,
+                            table_index=table_index,
+                            fallback_name=fallback_name,
+                            table_content=table_content,
+                        )
 
-        logger.info("表格名称校验完成: file_id={}, {}/{}, name={}", file_id, table_index, total_table, table_name)
+            logger.info("表格名称校验完成: file_id={}, {}/{}, name={}", file_id, table_index, total_table, table_name)
 
-        return {
-            "file_id": file_id,
-            "table_index": table_index,
-            "total_table": total_table,
-            "table_name": table_name,
-            "table_content": table_content,
-            "start_pos": match.start(),
-            "end_pos": match.end(),
-            "page_num": lookup_page_num(page_mapping or [], match.start(), match.end()),
-        }
+            return {
+                "file_id": file_id,
+                "table_index": table_index,
+                "total_table": total_table,
+                "table_name": table_name,
+                "table_content": table_content,
+                "start_pos": match.start(),
+                "end_pos": match.end(),
+                "page_num": lookup_page_num(page_mapping or [], match.start(), match.end()),
+            }
 
-    try:
         tasks = [
             asyncio.create_task(_process_single_table(table_index, match))
             for table_index, match in enumerate(matches, 1)
         ]
-        tables: List[Dict] = await asyncio.gather(*tasks)
+        try:
+            tables: List[Dict] = await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
         tables.sort(key=lambda x: x["table_index"])
 
         # 跨页续表回填：相邻两表之间无标题、且不在同一页时，沿用上一张表的名字
@@ -252,8 +257,6 @@ async def parse_tables(content: str, file_id: str, page_mapping: Optional[List] 
         )
         for table_data, name in zip(tables, resolved):
             table_data["table_name"] = name
-    finally:
-        unregister_task_limiter("task_table_validation", file_id)
 
     logger.info("AI 校验表格名称完成: file_id={}, 共 {} 个表格", file_id, total_table)
     return tables

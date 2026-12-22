@@ -171,7 +171,19 @@ async def test_temporary_extraction_uses_same_run_basic_value_without_db_writes(
         basic_count=1,
         snapshot=SimpleNamespace(page_contents={}),
     )
-    unregister_calls = []
+    scope_events = []
+    real_scope = extraction_service.task_limiter_scope
+
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def spy_scope(pool_name, instance_id, limit, metadata=None):
+        scope_events.append(("enter", pool_name, instance_id))
+        async with real_scope(pool_name, instance_id, limit, metadata) as limiter:
+            try:
+                yield limiter
+            finally:
+                scope_events.append(("exit", pool_name, instance_id))
 
     async def fake_iter_group(
         _file_id,
@@ -183,7 +195,11 @@ async def test_temporary_extraction_uses_same_run_basic_value_without_db_writes(
         _task_limit,
         _global_limit,
         start_index,
+        *,
+        limiter_instance_id=None,
     ):
+        assert limiter_instance_id is not None
+        assert limiter_instance_id.startswith("debug:f1:")
         field = fields[0]
         if field.field_id == "advanced":
             assert field_values == {"base": "本次基础值"}
@@ -201,11 +217,7 @@ async def test_temporary_extraction_uses_same_run_basic_value_without_db_writes(
         )
 
     monkeypatch.setattr(extraction_service, "_iter_field_group", fake_iter_group)
-    monkeypatch.setattr(
-        extraction_service,
-        "unregister_task_limiter",
-        lambda stage, file_id: unregister_calls.append((stage, file_id)),
-    )
+    monkeypatch.setattr(extraction_service, "task_limiter_scope", spy_scope)
 
     items = [
         item
@@ -216,7 +228,14 @@ async def test_temporary_extraction_uses_same_run_basic_value_without_db_writes(
     assert [item["is_direct_dependency"] for item in items] == [False, True]
     assert items[1]["value"] == "本次进阶值"
     assert items[1]["source_pages"] == [2]
-    assert unregister_calls == [("task_extraction", "f1")]
+    assert len(scope_events) == 2
+    assert scope_events[0][0] == "enter" and scope_events[1][0] == "exit"
+    assert scope_events[0][1] == "task_extraction"
+    assert scope_events[0][2].startswith("debug:f1:")
+    assert scope_events[0][1:] == scope_events[1][1:]
+    from utils.concurrency import runtime_snapshot
+
+    assert "task_extraction" not in runtime_snapshot()["task_pools"]
 
 
 def _temporary_item(*, value="7", success=True):

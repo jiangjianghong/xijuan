@@ -12,8 +12,7 @@ from loguru import logger
 
 from utils.concurrency import (
     get_limiter,
-    register_task_limiter,
-    unregister_task_limiter,
+    task_limiter_scope,
     work_item,
 )
 from utils.config import get_config, merge_extra_params
@@ -394,14 +393,6 @@ async def get_embeddings(
 
     url = f"{base_url.rstrip('/')}/embeddings"
     limiter = get_limiter("global_embedding", app_cfg.concurrency.global_embedding)
-    task_limiter = None
-    if task_id:
-        task_limiter = register_task_limiter(
-            "task_embedding",
-            task_id,
-            app_cfg.concurrency.task_embedding,
-            {"file_id": task_id, "stage": "embedding"},
-        )
 
     headers: Dict[str, str] = {"Content-Type": "application/json"}
     if api_key:
@@ -415,7 +406,18 @@ async def get_embeddings(
     if task_id:
         context["file_id"] = task_id
 
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    async with AsyncExitStack() as outer_stack:
+        task_limiter = None
+        if task_id:
+            task_limiter = await outer_stack.enter_async_context(
+                task_limiter_scope(
+                    "task_embedding",
+                    task_id,
+                    app_cfg.concurrency.task_embedding,
+                    {"file_id": task_id, "stage": "embedding"},
+                )
+            )
+        client = await outer_stack.enter_async_context(httpx.AsyncClient(timeout=timeout))
 
         async def _run_batch(batch_index: int, batch: List[str]) -> None:
             payload: Dict[str, Any] = {
@@ -474,12 +476,17 @@ async def get_embeddings(
                     )
                     await asyncio.sleep(wait_time)
 
+        tasks = [
+            asyncio.create_task(_run_batch(index, batch))
+            for index, batch in enumerate(batches)
+        ]
         try:
-            await asyncio.gather(*(
-                _run_batch(index, batch) for index, batch in enumerate(batches)
-            ))
-        finally:
-            if task_id:
-                unregister_task_limiter("task_embedding", task_id)
+            await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
 
     return [vector for slot in slots if slot is not None for vector in slot]

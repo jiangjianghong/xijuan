@@ -20,6 +20,7 @@ from service.retention_service import retention_loop
 from service.runtime_monitor_service import sampler_loop
 from service.settings_auth_service import shutdown_auth_executor
 from utils.config import get_config
+from utils.concurrency import bind_main_loop
 from utils.auth_middleware import AuthMiddleware
 from service.access_control_service import AccessControlService
 from utils.openapi_enrich import enrich, get_version
@@ -46,6 +47,7 @@ def _log_startup_banner() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """应用生命周期：启动时初始化，关闭时清理。"""
+    bind_main_loop(asyncio.get_running_loop())
     await asyncio.to_thread(AccessControlService().migrate_admin_password)
     with log_context(type_id="system", file_id="startup"):
         _log_startup_banner()

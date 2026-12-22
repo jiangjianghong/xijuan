@@ -25,8 +25,7 @@ from utils.config import get_config
 from utils.model_config import resolve_model_config, with_model_config
 from utils.concurrency import (
     get_limiter,
-    register_task_limiter,
-    unregister_task_limiter,
+    task_limiter_scope,
     work_item,
 )
 from utils.llm_client import chat_completion, chat_completion_stream_events
@@ -177,44 +176,57 @@ async def _compute_file_rules(
     params: Optional[Mapping[str, str]] = None,
 ) -> list[FileRuleComputation]:
     limits = get_config().concurrency
-    file_limiter = register_task_limiter(
+    total_limiter = get_limiter("global_analysis", limits.global_analysis)
+
+    cancelling = False
+    async with task_limiter_scope(
         "task_file_analysis",
         file_id,
         limits.task_file_analysis,
         {"file_id": file_id, "stage": "analyzing"},
-    )
-    total_limiter = get_limiter("global_analysis", limits.global_analysis)
+    ) as file_limiter:
+        async def guarded(rule: FileRuleSnapshot) -> FileRuleComputation:
+            nonlocal cancelling
+            context = {
+                "file_id": file_id,
+                "stage": "analyzing",
+                "rule_id": rule.rule_id,
+            }
+            try:
+                with work_item():
+                    async with token_usage_scope("rule", rule_id=rule.rule_id) as usage:
+                        async with file_limiter.context(context):
+                            if cancelling:
+                                raise asyncio.CancelledError
+                            async with total_limiter.context(context):
+                                if cancelling:
+                                    raise asyncio.CancelledError
+                                try:
+                                    computation = await _compute_file_rule(
+                                        rule,
+                                        field_values,
+                                        field_source_refs,
+                                        calc_precision,
+                                        params,
+                                    )
+                                except asyncio.CancelledError:
+                                    cancelling = True
+                                    raise
+                        return replace(computation, token_usage=usage.snapshot())
+            except asyncio.CancelledError:
+                cancelling = True
+                raise
 
-    async def guarded(rule: FileRuleSnapshot) -> FileRuleComputation:
-        context = {
-            "file_id": file_id,
-            "stage": "analyzing",
-            "rule_id": rule.rule_id,
-        }
-        with work_item():
-            async with token_usage_scope("rule", rule_id=rule.rule_id) as usage:
-                async with file_limiter.context(context):
-                    async with total_limiter.context(context):
-                        computation = await _compute_file_rule(
-                            rule,
-                            field_values,
-                            field_source_refs,
-                            calc_precision,
-                            params,
-                        )
-                return replace(computation, token_usage=usage.snapshot())
-
-    tasks = [asyncio.create_task(guarded(rule)) for rule in rules]
-    try:
-        return [await task for task in tasks]
-    except BaseException:
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        raise
-    finally:
-        unregister_task_limiter("task_file_analysis", file_id)
+        tasks = [asyncio.create_task(guarded(rule)) for rule in rules]
+        try:
+            return [await task for task in tasks]
+        except BaseException:
+            cancelling = True
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
 
 
 def resolve_expression(
