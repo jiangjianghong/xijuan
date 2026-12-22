@@ -83,6 +83,9 @@ def merge_extra_params(*values: Mapping[str, Any] | None) -> Dict[str, Any]:
 class ServerConfig(BaseModel):
     host: str = "0.0.0.0"
     port: int = 8080
+    limit_concurrency: int = Field(200, ge=10)
+    timeout_keep_alive: int = Field(15, ge=1)
+    timeout_graceful_shutdown: int = Field(20, ge=1)
 
 
 class MineruConfig(BaseModel):

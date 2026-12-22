@@ -33,8 +33,16 @@ data/
 # Uploads (will be mounted as volume)
 uploads/
 
-# Claude
+# Claude & local worktrees/caches
 .claude/
+.uv-cache*
+.worktrees/
+.auth-checks/
+.superpowers/
+
+# Configs（排除真实/本地配置，仅保留示例模板；运行时通过 volume 挂载）
+configs/config*.yaml
+!configs/config.yaml.example
 
 # Documentation（排除文档目录，但保留运行时 /api-reference 接口读取的手册）
 docs/*

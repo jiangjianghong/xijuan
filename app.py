@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -14,6 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from loguru import logger
 
 from blue_print import register_routers
+from model.database import get_engine
 from service.init_service import run_init
 from service.agent_conversation_retention_service import agent_conversation_retention_loop
 from service.retention_service import retention_loop
@@ -45,6 +47,47 @@ def _log_startup_banner() -> None:
         logger.info(line)
 
 
+def _on_background_task_done(task: asyncio.Task) -> None:
+    """记录常驻后台任务的意外终止异常，避免异常静默丢失。"""
+    if task.cancelled():
+        return
+    try:
+        exc = task.exception()
+    except asyncio.CancelledError:
+        return
+    if exc is not None:
+        logger.warning("后台任务异常退出: task={}, error={}", task.get_name(), exc)
+
+
+async def _close_milvus_safely() -> None:
+    """兼容关闭 Milvus 客户端：优先调用模块级 close_milvus_client，否则安全断开已有单例连接。"""
+    import utils.milvus_client as milvus_mod
+
+    close_fn = getattr(milvus_mod, "close_milvus_client", None)
+    if callable(close_fn):
+        res = close_fn()
+        if inspect.isawaitable(res):
+            await res
+        return
+
+    client = getattr(milvus_mod, "_singleton", None)
+    if client is None:
+        return
+
+    client_close = getattr(client, "close", None)
+    if callable(client_close):
+        res = client_close()
+        if inspect.isawaitable(res):
+            await res
+        milvus_mod._singleton = None
+        return
+
+    from pymilvus import connections
+
+    await asyncio.to_thread(connections.disconnect, "default")
+    milvus_mod._singleton = None
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """应用生命周期：启动时初始化，关闭时清理。"""
@@ -55,23 +98,58 @@ async def lifespan(app: FastAPI):
         _log_startup_banner()
         await run_init()
     # 后台 PDF 保留清理:周期扫描 uploads,按总量/时间清理(配置全关时循环内快速空转)
-    cleanup_task = asyncio.create_task(retention_loop())
-    agent_cleanup_task = asyncio.create_task(agent_conversation_retention_loop())
+    cleanup_task = asyncio.create_task(retention_loop(), name="pdf-retention-loop")
+    agent_cleanup_task = asyncio.create_task(
+        agent_conversation_retention_loop(),
+        name="agent-conversation-retention-loop",
+    )
     # 并发水位按秒采样,供运行台展示历史曲线(纯内存,重启清零)
-    sampler_task = asyncio.create_task(sampler_loop())
+    sampler_task = asyncio.create_task(sampler_loop(), name="runtime-monitor-sampler")
     background_tasks = (cleanup_task, agent_cleanup_task, sampler_task)
+    for task in background_tasks:
+        task.add_done_callback(_on_background_task_done)
     try:
         yield
     finally:
         for task in background_tasks:
             task.cancel()
-        for task in background_tasks:
+        if background_tasks:
+            done, pending = await asyncio.wait(background_tasks, timeout=10.0)
+            for task in done:
+                if task.cancelled():
+                    continue
+                try:
+                    exc = task.exception()
+                except asyncio.CancelledError:
+                    continue
+                if exc is not None:
+                    logger.warning("后台任务关闭异常: task={}, error={}", task.get_name(), exc)
+            if pending:
+                pending_names = ", ".join(task.get_name() for task in pending)
+                logger.warning("后台任务在 10s 关闭超时内未退出: {}", pending_names)
+        try:
+            await close_http_pools()
+        except Exception as exc:
+            logger.warning("关闭 HTTP 连接池异常: {}", exc)
+        finally:
             try:
-                await task
-            except asyncio.CancelledError:
-                pass
-        await close_http_pools()
-        shutdown_auth_executor()
+                await _close_milvus_safely()
+            except Exception as exc:
+                logger.warning("关闭 Milvus 客户端异常: {}", exc)
+            finally:
+                try:
+                    await get_engine().dispose()
+                except Exception as exc:
+                    logger.warning("释放数据库引擎异常: {}", exc)
+                finally:
+                    try:
+                        shutdown_auth_executor()
+                    except Exception as exc:
+                        logger.warning("关闭认证线程池异常: {}", exc)
+                    finally:
+                        complete_res = logger.complete()
+                        if inspect.isawaitable(complete_res):
+                            await complete_res
 
 
 app = FastAPI(title="析卷 AI", version=get_version(), lifespan=lifespan)
@@ -125,5 +203,13 @@ async def _favicon():
 
 if __name__ == "__main__":
     cfg = get_config().server
-    # 原始对端地址由鉴权中间件按 trusted_proxies 自行处理。
-    uvicorn.run("app:app", host=cfg.host, port=cfg.port, proxy_headers=False)
+    # 直接传入 app 对象消除双倍导入；原始对端地址由鉴权中间件按 trusted_proxies 自行处理。
+    uvicorn.run(
+        app,
+        host=cfg.host,
+        port=cfg.port,
+        proxy_headers=False,
+        limit_concurrency=cfg.limit_concurrency,
+        timeout_keep_alive=cfg.timeout_keep_alive,
+        timeout_graceful_shutdown=cfg.timeout_graceful_shutdown,
+    )

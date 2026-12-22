@@ -6,6 +6,10 @@ services:
     container_name: xijuan
     image: wanz-prase2-001:latest
     restart: always
+    init: true
+    stop_grace_period: 45s
+    mem_limit: ${APP_MEM_LIMIT:-8g}
+    pids_limit: 512
     network_mode: host
     volumes:
       # 使用宿主机最新代码；依赖保留在镜像 /opt/venv 中，更新代码后重启即可
@@ -20,9 +24,14 @@ services:
       - ./data:/app/data
     environment:
       - TZ=Asia/Shanghai
+    logging:
+      driver: json-file
+      options:
+        max-size: "100m"
+        max-file: "5"
     healthcheck:
-      test: ["CMD", "/opt/venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5019/health', timeout=5).close()"]
+      test: ["CMD", "/opt/venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:${APP_PORT:-5019}/health', timeout=5).close()"]
       interval: 30s
       timeout: 10s
       retries: 3
-      start_period: 10s
+      start_period: 30s
