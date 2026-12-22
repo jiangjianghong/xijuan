@@ -42,12 +42,8 @@ async def test_chat_completion_stream_yields_sse_deltas_and_sets_stream_flag(mon
         )
 
     transport = httpx.MockTransport(handler)
-    real_client = httpx.AsyncClient
-    monkeypatch.setattr(
-        llm_client.httpx,
-        "AsyncClient",
-        lambda **kwargs: real_client(transport=transport, **kwargs),
-    )
+    client = httpx.AsyncClient(transport=transport)
+    monkeypatch.setattr(llm_client, "get_model_client", lambda: client)
 
     async with token_usage_scope("request") as usage:
         events = [
@@ -61,6 +57,7 @@ async def test_chat_completion_stream_yields_sse_deltas_and_sets_stream_flag(mon
         {"type": "content", "content": '"ok"}'},
     ]
     deltas = [part async for part in llm_client.chat_completion_stream("debug prompt")]
+    await client.aclose()
     assert deltas == ['{"value":', '"ok"}']
     assert len(requests) == 2
     assert requests[0].headers["Authorization"] == "Bearer test-key"
@@ -85,11 +82,12 @@ async def test_chat_completion_stream_collects_usage_only_chunks(monkeypatch):
         return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body + "data: [DONE]\n\n")
 
     transport = httpx.MockTransport(handler)
-    real_client = httpx.AsyncClient
-    monkeypatch.setattr(llm_client.httpx, "AsyncClient", lambda **kwargs: real_client(transport=transport, **kwargs))
+    client = httpx.AsyncClient(transport=transport)
+    monkeypatch.setattr(llm_client, "get_model_client", lambda: client)
 
     async with token_usage_scope("request") as usage:
         events = [event async for event in llm_client.chat_completion_stream_events("prompt")]
+    await client.aclose()
 
     assert events == [{"type": "content", "content": "answer"}]
     assert usage.snapshot()["actual"]["total_tokens"] == 15

@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 import httpx
 
 from utils.config import AppConfig
+from utils.http_pool import build_httpx_timeout
 from utils.model_config import model_config_context
 from utils import rerank_client
 
@@ -13,16 +14,8 @@ async def test_rerank_uses_cohere_endpoint_request_override_and_global_pool(monk
     pools = []
 
     class Client:
-        def __init__(self, **kwargs):
-            calls.append(("timeout", kwargs["timeout"]))
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return None
-
-        async def post(self, url, *, json, headers):
+        async def post(self, url, *, json, headers, timeout):
+            calls.append(("timeout", timeout))
             calls.append((url, json, headers))
             request = httpx.Request("POST", url)
             return httpx.Response(200, request=request, json={"results": [
@@ -37,7 +30,7 @@ async def test_rerank_uses_cohere_endpoint_request_override_and_global_pool(monk
             yield
 
     monkeypatch.setattr(rerank_client, "get_config", lambda: config)
-    monkeypatch.setattr(rerank_client.httpx, "AsyncClient", Client)
+    monkeypatch.setattr(rerank_client, "get_model_client", lambda: Client())
     monkeypatch.setattr(
         rerank_client, "get_limiter",
         lambda name, limit: pools.append((name, limit)) or Limiter(),
@@ -54,7 +47,7 @@ async def test_rerank_uses_cohere_endpoint_request_override_and_global_pool(monk
         )
 
     assert indexes == [2, 0]
-    assert calls[0] == ("timeout", 13)
+    assert calls[0] == ("timeout", build_httpx_timeout(13))
     assert calls[1][0] == "https://rerank.test/v2/rerank"
     assert calls[1][1] == {
         "model": "request-reranker",

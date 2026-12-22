@@ -4,6 +4,7 @@ import httpx
 import pytest
 
 from utils.config import AppConfig
+from utils.http_pool import build_httpx_timeout
 from utils import llm_client
 
 
@@ -21,21 +22,13 @@ async def test_analysis_request_uses_only_analysis_config(monkeypatch):
     calls = []
 
     class Client:
-        def __init__(self, **kwargs):
-            assert kwargs["timeout"] == 17
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            pass
-
         async def post(self, url, **kwargs):
+            assert kwargs["timeout"] == build_httpx_timeout(17)
             calls.append((url, kwargs))
             return httpx.Response(200, request=httpx.Request("POST", url),
                                   json={"choices": [{"message": {"content": "ok"}}]})
 
-    monkeypatch.setattr(llm_client.httpx, "AsyncClient", Client)
+    monkeypatch.setattr(llm_client, "get_model_client", lambda: Client())
     assert await llm_client.chat_completion("test", config_group="analysis") == "ok"
     url, request = calls[0]
     assert url == "http://analysis.test/v1/chat/completions"

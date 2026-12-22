@@ -8,7 +8,9 @@ from typing import Any, Dict, List, Optional, Tuple
 import httpx
 from loguru import logger
 
+from utils.concurrency import get_limiter
 from utils.config import get_config
+from utils.http_pool import build_httpx_timeout, compute_retry_delay, get_model_client
 from utils.tokenizer import encoding_name_for, truncate_text_to_tokens
 
 
@@ -77,6 +79,12 @@ async def bocha_web_search(
 
     runtime_config = get_config()
     cfg = runtime_config.web_search
+    base_url = (cfg.base_url or "").strip()
+    api_key = (cfg.api_key or "").strip()
+    if not base_url or not api_key:
+        raise ValueError(
+            "联网搜索尚未配置服务地址或 API Key，请先配置 web_search.base_url 和 web_search.api_key"
+        )
     payload: Dict[str, Any] = {
         "query": query.strip(),
         "count": count or cfg.count,
@@ -84,47 +92,62 @@ async def bocha_web_search(
         "freshness": freshness or cfg.freshness,
     }
     headers = {
-        "Authorization": f"Bearer {cfg.api_key}",
+        "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }
 
     # retry_count 配置为 0 时至少尝试一次（与 llm_client 保持一致）
     retry_count = cfg.retry_count or 1
     last_exc: Optional[Exception] = None
-    async with httpx.AsyncClient(timeout=cfg.timeout) as client:
-        for attempt in range(retry_count):
-            try:
-                resp = await client.post(cfg.base_url, json=payload, headers=headers)
-                resp.raise_for_status()
-                data = resp.json()
-                pages = ((data.get("data") or data).get("webPages") or {}).get("value") or []
-                results = [
-                    {
-                        "name": p.get("name") or "",
-                        "url": p.get("url") or "",
-                        "siteName": p.get("siteName") or "",
-                        "datePublished": p.get("datePublished") or "",
-                        "summary": p.get("summary") or p.get("snippet") or "",
-                    }
-                    for p in pages
-                ]
-                return format_search_results(
-                    results,
-                    cfg.max_result_length,
-                    max_tokens=cfg.max_result_tokens,
-                    encoding_name=encoding_name_for(runtime_config),
-                ), results
-            except httpx.HTTPStatusError as e:
-                status_code = e.response.status_code if e.response else None
-                # 4xx（除 429）是参数/鉴权错误，重试无意义
-                if status_code is not None and 400 <= status_code < 500 and status_code != 429:
-                    raise
-                last_exc = e
-            except httpx.HTTPError as e:
-                last_exc = e
-            if attempt < retry_count - 1:
-                logger.warning("博查搜索重试 {}/{}: {}", attempt + 1, retry_count, last_exc)
-                await asyncio.sleep(2 ** attempt)
+    client = get_model_client()
+    req_timeout = build_httpx_timeout(cfg.timeout)
+    limiter = get_limiter("global_web_search", runtime_config.concurrency.global_web_search)
+
+    for attempt in range(retry_count):
+        retry_after: Optional[str] = None
+        try:
+            async with limiter.context({"stage": "web_search"}):
+                resp = await client.post(
+                    base_url, json=payload, headers=headers, timeout=req_timeout
+                )
+            resp.raise_for_status()
+            data = resp.json()
+            pages = ((data.get("data") or data).get("webPages") or {}).get("value") or []
+            results = [
+                {
+                    "name": p.get("name") or "",
+                    "url": p.get("url") or "",
+                    "siteName": p.get("siteName") or "",
+                    "datePublished": p.get("datePublished") or "",
+                    "summary": p.get("summary") or p.get("snippet") or "",
+                }
+                for p in pages
+            ]
+            return format_search_results(
+                results,
+                cfg.max_result_length,
+                max_tokens=cfg.max_result_tokens,
+                encoding_name=encoding_name_for(runtime_config),
+            ), results
+        except httpx.HTTPStatusError as e:
+            status_code = e.response.status_code if e.response else None
+            # 4xx（除 429）是参数/鉴权错误，重试无意义
+            if status_code is not None and 400 <= status_code < 500 and status_code != 429:
+                raise
+            retry_after = e.response.headers.get("retry-after") if e.response is not None else None
+            last_exc = e
+        except httpx.HTTPError as e:
+            last_exc = e
+        if attempt < retry_count - 1:
+            wait_time = compute_retry_delay(attempt, retry_after)
+            logger.warning(
+                "博查搜索重试 {}/{}，等待 {:.2f}s: {}",
+                attempt + 1,
+                retry_count,
+                wait_time,
+                last_exc,
+            )
+            await asyncio.sleep(wait_time)
 
     assert last_exc is not None
     raise last_exc

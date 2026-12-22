@@ -105,14 +105,8 @@ async def test_actual_model_requests_use_overrides_and_original_limiters(monkeyp
     calls = []
     limits = []
     class Client:
-        def __init__(self, **kwargs):
-            self.timeout = kwargs["timeout"]
-        async def __aenter__(self):
-            return self
-        async def __aexit__(self, *args):
-            pass
         async def post(self, url, **kwargs):
-            calls.append((url, kwargs, self.timeout))
+            calls.append((url, kwargs, kwargs["timeout"]))
             return httpx.Response(200, request=httpx.Request("POST", url),
                 json={"choices": [{"message": {"content": "ok"}}], "data": [{"embedding": [1.0]}]})
     class Limiter:
@@ -124,7 +118,8 @@ async def test_actual_model_requests_use_overrides_and_original_limiters(monkeyp
         return Limiter()
     monkeypatch.setattr(llm_client, "get_config", lambda: base)
     monkeypatch.setattr(vl_client, "get_config", lambda: base)
-    monkeypatch.setattr(llm_client.httpx, "AsyncClient", Client)
+    monkeypatch.setattr(llm_client, "get_model_client", lambda: Client())
+    monkeypatch.setattr(vl_client, "get_model_client", lambda: Client())
     monkeypatch.setattr(llm_client, "get_limiter", limiter)
     monkeypatch.setattr(vl_client, "get_limiter", limiter)
     fields = {"base_url": "http://request.test/v1", "model": "request-model", "api_key": ""}
@@ -149,7 +144,8 @@ async def test_actual_model_requests_use_overrides_and_original_limiters(monkeyp
     assert "Authorization" not in kwargs["headers"]
     assert "request-secret" not in str(kwargs)
     if group != "embedding":
-        assert timeout == 19
+        from utils.http_pool import build_httpx_timeout
+        assert timeout == build_httpx_timeout(19)
         assert kwargs["json"]["temperature"] == 0.9
         assert kwargs["json"]["top_p"] == 0.4
         assert kwargs["json"]["extra_body"] == {"request": True}

@@ -447,6 +447,7 @@ class ConcurrencyConfig(BaseModel):
     global_embedding: int = Field(8, ge=1)
     global_vl: int = Field(8, ge=1)
     global_rerank: int = Field(8, ge=1)
+    global_web_search: int = Field(8, ge=1)
     global_table_validation: int = Field(10, ge=1)
     global_extraction: int = Field(8, ge=1)
     global_analysis: int = Field(8, ge=1)

@@ -212,20 +212,11 @@ async def test_actual_model_payloads(monkeypatch, kind, base, extra_params, expe
     payloads = []
 
     class Client:
-        def __init__(self, **kwargs):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            pass
-
         async def post(self, url, json, **kwargs):
             payloads.append(copy.deepcopy(json))
             return httpx.Response(200, request=httpx.Request("POST", url), json={"choices": [{"message": {"content": ""}}]})
 
-    monkeypatch.setattr(client_module.httpx, "AsyncClient", Client)
+    monkeypatch.setattr(client_module, "get_model_client", lambda: Client())
 
     @retry_empty
     async def extract(file_id, config):

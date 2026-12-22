@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional
 
-import httpx
 from loguru import logger
 
 from utils.config import get_config
+from utils.http_pool import build_httpx_timeout, get_callback_client
 
 
 CALLBACK_MODE_FULL = "full"
@@ -43,15 +43,16 @@ async def _post_callback_payload(
         return
 
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.post(callback_url, json=payload)
-            logger.debug(
-                "回调通知已发送: url={}, status={}, event={}, status_code={}",
-                callback_url,
-                payload.get("status"),
-                payload.get("event", "-"),
-                resp.status_code,
-            )
+        client = get_callback_client()
+        req_timeout = build_httpx_timeout(timeout, connect_timeout=min(timeout, 2.0))
+        resp = await client.post(callback_url, json=payload, timeout=req_timeout)
+        logger.debug(
+            "回调通知已发送: url={}, status={}, event={}, status_code={}",
+            callback_url,
+            payload.get("status"),
+            payload.get("event", "-"),
+            resp.status_code,
+        )
     except Exception as e:
         logger.warning(
             "回调通知失败: url={}, status={}, event={}, type={}, error={}",

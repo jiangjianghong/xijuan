@@ -70,19 +70,13 @@ async def test_file_callback_payload_remains_compatible(monkeypatch):
 @pytest.mark.anyio
 async def test_callback_network_error_is_swallowed(monkeypatch):
     class FailingClient:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, exc_type, exc, tb):
-            return False
-
-        async def post(self, url, json):
+        async def post(self, url, json, timeout):
             raise RuntimeError("network down")
 
     monkeypatch.setattr(
-        callback.httpx,
-        "AsyncClient",
-        lambda timeout: FailingClient(),
+        callback,
+        "get_callback_client",
+        lambda: FailingClient(),
     )
     await callback.notify_analysis_task_callback(
         "http://callback.local/result",

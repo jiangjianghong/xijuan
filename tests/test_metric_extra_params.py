@@ -148,7 +148,7 @@ async def test_field_context_overrides_global_params_and_replaces_extra_body(mon
                 json={"choices": [{"message": {"content": "ok"}}]},
             )
 
-    monkeypatch.setattr(llm_client.httpx, "AsyncClient", Client)
+    monkeypatch.setattr(llm_client, "get_model_client", lambda: Client())
 
     @with_field_extra_params("extraction")
     async def invoke(file_id, field):
@@ -217,7 +217,7 @@ async def test_vl_field_extra_params_override_global_and_replace_extra_body(monk
                 json={"choices": [{"message": {"content": "ok"}}]},
             )
 
-    monkeypatch.setattr(vl_client.httpx, "AsyncClient", Client)
+    monkeypatch.setattr(vl_client, "get_model_client", lambda: Client())
     @with_field_extra_params("extraction")
     async def invoke(file_id, field):
         await vl_client.vl_chat([{"role": "user", "content": "prompt"}])

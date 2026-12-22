@@ -109,24 +109,24 @@ class _FakeAsyncClient:
 
     last_json = None
 
-    def __init__(self, *args, **kwargs):
-        pass
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *args):
-        return False
-
-    async def post(self, url, json=None, headers=None):
+    async def post(self, url, json=None, headers=None, **kwargs):
         _FakeAsyncClient.last_json = json
         return _FakeResponse(_BOCHA_RESPONSE)
+
+
+def _configured_web_search(monkeypatch):
+    from utils import web_search
+
+    cfg = AppConfig(web_search={"base_url": "https://api.bochaai.com/v1/web-search", "api_key": "test-key"})
+    monkeypatch.setattr(web_search, "get_config", lambda: cfg)
+    return cfg
 
 
 async def test_bocha_web_search_parses_response(monkeypatch):
     from utils import web_search
 
-    monkeypatch.setattr(web_search.httpx, "AsyncClient", _FakeAsyncClient)
+    _configured_web_search(monkeypatch)
+    monkeypatch.setattr(web_search, "get_model_client", lambda: _FakeAsyncClient())
     formatted, results = await web_search.bocha_web_search("万科 处罚", count=3, freshness="oneYear")
 
     assert "[1] 标题一" in formatted
@@ -167,16 +167,7 @@ def _make_flaky_client(errors, payload=None):
     class _FlakyClient:
         call_count = 0
 
-        def __init__(self, *args, **kwargs):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return False
-
-        async def post(self, url, json=None, headers=None):
+        async def post(self, url, json=None, headers=None, **kwargs):
             idx = _FlakyClient.call_count
             _FlakyClient.call_count += 1
             if idx < len(errors):
@@ -194,8 +185,9 @@ async def test_bocha_web_search_retries_on_5xx(monkeypatch):
     """首次 5xx，重试后成功。"""
     from utils import web_search
 
+    _configured_web_search(monkeypatch)
     client_cls = _make_flaky_client([_http_status_error(500)])
-    monkeypatch.setattr(web_search.httpx, "AsyncClient", client_cls)
+    monkeypatch.setattr(web_search, "get_model_client", lambda: client_cls())
     monkeypatch.setattr(web_search.asyncio, "sleep", _noop_sleep)
 
     formatted, results = await web_search.bocha_web_search("万科 处罚")
@@ -209,8 +201,9 @@ async def test_bocha_web_search_4xx_no_retry(monkeypatch):
     """403 鉴权错误立即抛出，不重试。"""
     from utils import web_search
 
+    _configured_web_search(monkeypatch)
     client_cls = _make_flaky_client([_http_status_error(403), _http_status_error(403)])
-    monkeypatch.setattr(web_search.httpx, "AsyncClient", client_cls)
+    monkeypatch.setattr(web_search, "get_model_client", lambda: client_cls())
     monkeypatch.setattr(web_search.asyncio, "sleep", _noop_sleep)
 
     with pytest.raises(httpx.HTTPStatusError):
@@ -221,11 +214,11 @@ async def test_bocha_web_search_4xx_no_retry(monkeypatch):
 async def test_bocha_web_search_retry_exhausted(monkeypatch):
     """持续 5xx 重试耗尽后抛出最后一次异常。"""
     from utils import web_search
-    from utils.config import get_config
 
-    retry_count = get_config().web_search.retry_count or 1
+    cfg = _configured_web_search(monkeypatch)
+    retry_count = cfg.web_search.retry_count or 1
     client_cls = _make_flaky_client([_http_status_error(500)] * (retry_count + 1))
-    monkeypatch.setattr(web_search.httpx, "AsyncClient", client_cls)
+    monkeypatch.setattr(web_search, "get_model_client", lambda: client_cls())
     monkeypatch.setattr(web_search.asyncio, "sleep", _noop_sleep)
 
     with pytest.raises(httpx.HTTPStatusError):
@@ -237,8 +230,9 @@ async def test_bocha_web_search_webpages_null(monkeypatch):
     """响应 webPages 为 null 时返回空结果而非崩溃。"""
     from utils import web_search
 
+    _configured_web_search(monkeypatch)
     client_cls = _make_flaky_client([], payload={"code": 200, "data": {"webPages": None}})
-    monkeypatch.setattr(web_search.httpx, "AsyncClient", client_cls)
+    monkeypatch.setattr(web_search, "get_model_client", lambda: client_cls())
 
     formatted, results = await web_search.bocha_web_search("万科 处罚")
 

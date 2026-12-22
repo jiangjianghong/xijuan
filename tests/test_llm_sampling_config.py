@@ -42,7 +42,7 @@ async def test_chat_completion_sends_sampling_config_on_top_level(
                 json={"choices": [{"message": {"content": "ok"}}]},
             )
 
-    monkeypatch.setattr(llm_client.httpx, "AsyncClient", Client)
+    monkeypatch.setattr(llm_client, "get_model_client", lambda: Client())
     await llm_client.chat_completion("prompt", config_group=group)
 
     assert payloads[0]["temperature"] == expected_temperature
@@ -86,7 +86,7 @@ async def test_table_validation_sampling_overrides_or_inherits_extraction(monkey
                 json={"choices": [{"message": {"content": "ok"}}]},
             )
 
-    monkeypatch.setattr(llm_client.httpx, "AsyncClient", Client)
+    monkeypatch.setattr(llm_client, "get_model_client", lambda: Client())
     await llm_client.chat_completion("prompt", config_group="table_name_validation")
     assert payloads[0]["temperature"] == 0.4
     assert payloads[0]["top_p"] == 0.7
@@ -166,7 +166,7 @@ async def test_extra_params_merge_at_request_root_and_override_sampling(monkeypa
                 json={"choices": [{"message": {"content": "ok"}}]},
             )
 
-    monkeypatch.setattr(llm_client.httpx, "AsyncClient", Client)
+    monkeypatch.setattr(llm_client, "get_model_client", lambda: Client())
     await llm_client.chat_completion(
         "prompt",
         extra_params={

@@ -15,6 +15,7 @@ from PIL import Image
 
 from utils.concurrency import get_limiter
 from utils.config import get_config, merge_extra_params
+from utils.http_pool import build_httpx_timeout, compute_retry_delay, get_model_client
 from utils.model_config import metric_extra_params, model_override, resolve_model_config
 from utils.empty_retry import is_empty_retry_active, retry_temperature
 from utils.token_usage import estimate_multimodal_messages_tokens, has_token_usage_scope, record_token_usage
@@ -77,30 +78,34 @@ async def vl_chat(
     url = f"{cfg.base_url.rstrip('/')}/chat/completions"
 
     sem = _get_global_sem()
+    client = get_model_client()
+    req_timeout = build_httpx_timeout(cfg.timeout)
     last_exc: Exception | None = None
 
     for attempt in range(max_retries):
         try:
             async with sem.context({"stage": "vl_request", "model": cfg.model}):
-                async with httpx.AsyncClient(timeout=cfg.timeout) as client:
-                    resp = await client.post(url, json=payload, headers=headers)
-                    resp.raise_for_status()
-                    data = resp.json()
-                    message = ((data.get("choices") or [{}])[0].get("message") or {})
-                    content = message.get("content") or ""
-                    if isinstance(content, list):
-                        content = "".join(
-                            str(part.get("text") or "") for part in content
-                            if isinstance(part, dict)
-                        )
-                    if has_token_usage_scope():
-                        encoding_name = encoding_name_for(base_config)
-                        record_token_usage(
-                            "vl", data.get("usage"),
-                            estimated_prompt_tokens=estimate_multimodal_messages_tokens(messages, encoding_name),
-                            estimated_completion_tokens=count_tokens(str(content), encoding_name),
-                        )
-                    return data
+                resp = await client.post(
+                    url, json=payload, headers=headers, timeout=req_timeout
+                )
+            # 释放视觉并发槽位后再做响应校验、JSON 解析与 token 估算。
+            resp.raise_for_status()
+            data = resp.json()
+            message = ((data.get("choices") or [{}])[0].get("message") or {})
+            content = message.get("content") or ""
+            if isinstance(content, list):
+                content = "".join(
+                    str(part.get("text") or "") for part in content
+                    if isinstance(part, dict)
+                )
+            if has_token_usage_scope():
+                encoding_name = encoding_name_for(base_config)
+                record_token_usage(
+                    "vl", data.get("usage"),
+                    estimated_prompt_tokens=estimate_multimodal_messages_tokens(messages, encoding_name),
+                    estimated_completion_tokens=count_tokens(str(content), encoding_name),
+                )
+            return data
         except httpx.HTTPStatusError as e:
             status = e.response.status_code if e.response else None
             if status is not None and 400 <= status < 500 and status != 429:
@@ -108,9 +113,10 @@ async def vl_chat(
             last_exc = e
             if attempt + 1 == max_retries:
                 raise VLAPIError(f"VL API 重试 {max_retries} 次仍失败: {e}") from e
-            wait = 2 ** attempt
+            retry_after = e.response.headers.get("retry-after") if e.response is not None else None
+            wait = compute_retry_delay(attempt, retry_after)
             logger.warning(
-                "vl_chat HTTP {} 第 {}/{} 次重试，{}s 后",
+                "vl_chat HTTP {} 第 {}/{} 次重试，{:.2f}s 后",
                 status,
                 attempt + 1,
                 max_retries,
@@ -121,9 +127,9 @@ async def vl_chat(
             last_exc = e
             if attempt + 1 == max_retries:
                 raise VLAPIError(f"VL API 网络错误重试 {max_retries} 次: {e}") from e
-            wait = 2 ** attempt
+            wait = compute_retry_delay(attempt)
             logger.warning(
-                "vl_chat RequestError 第 {}/{} 次重试，{}s 后: {}",
+                "vl_chat RequestError 第 {}/{} 次重试，{:.2f}s 后: {}",
                 attempt + 1,
                 max_retries,
                 wait,

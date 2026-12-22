@@ -10,6 +10,7 @@ from loguru import logger
 
 from utils.concurrency import get_limiter
 from utils.config import get_config
+from utils.http_pool import build_httpx_timeout, compute_retry_delay, get_model_client
 from utils.model_config import model_override, resolve_model_config
 
 
@@ -43,51 +44,55 @@ async def rerank_indices(query: str, documents: list[str], top_n: int) -> list[i
         "top_n": min(top_n, len(documents)),
     }
     limiter = get_limiter("global_rerank", app_cfg.concurrency.global_rerank)
+    client = get_model_client()
+    req_timeout = build_httpx_timeout(timeout)
 
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        for attempt in range(retry_count):
-            try:
-                async with limiter.context({
-                    "stage": "rerank",
-                    "model": model,
-                    "candidate_count": len(documents),
-                }):
-                    response = await client.post(url, json=payload, headers=headers)
-                response.raise_for_status()
-                results = response.json().get("results")
-                if not isinstance(results, list):
-                    raise RuntimeError("Rerank 响应缺少 results 列表")
-                indexes: list[int] = []
-                seen: set[int] = set()
-                for item in results:
-                    index = item.get("index") if isinstance(item, dict) else None
-                    if isinstance(index, int) and not isinstance(index, bool) and 0 <= index < len(documents) and index not in seen:
-                        indexes.append(index)
-                        seen.add(index)
-                if not indexes:
-                    raise RuntimeError("Rerank 响应没有有效候选序号")
-                return indexes[:payload["top_n"]]
-            except httpx.HTTPStatusError as exc:
-                status = exc.response.status_code if exc.response else None
-                if status is not None and 400 <= status < 500 and status != 429:
-                    detail = (exc.response.text or "")[:500] if exc.response else ""
-                    raise RuntimeError(f"Rerank 请求失败: HTTP {status}\n{detail}") from exc
-                if attempt + 1 == retry_count:
-                    raise
-                wait_time = 2 ** attempt
-                logger.warning(
-                    "Rerank 请求失败(HTTP)，尝试 {}/{}，status={}，等待 {}s 后重试",
-                    attempt + 1, retry_count, status, wait_time,
+    for attempt in range(retry_count):
+        try:
+            async with limiter.context({
+                "stage": "rerank",
+                "model": model,
+                "candidate_count": len(documents),
+            }):
+                response = await client.post(
+                    url, json=payload, headers=headers, timeout=req_timeout
                 )
-                await asyncio.sleep(wait_time)
-            except httpx.RequestError as exc:
-                if attempt + 1 == retry_count:
-                    raise
-                wait_time = 2 ** attempt
-                logger.warning(
-                    "Rerank 请求失败(Request)，尝试 {}/{}，type={}，等待 {}s 后重试",
-                    attempt + 1, retry_count, type(exc).__name__, wait_time,
-                )
-                await asyncio.sleep(wait_time)
+            response.raise_for_status()
+            results = response.json().get("results")
+            if not isinstance(results, list):
+                raise RuntimeError("Rerank 响应缺少 results 列表")
+            indexes: list[int] = []
+            seen: set[int] = set()
+            for item in results:
+                index = item.get("index") if isinstance(item, dict) else None
+                if isinstance(index, int) and not isinstance(index, bool) and 0 <= index < len(documents) and index not in seen:
+                    indexes.append(index)
+                    seen.add(index)
+            if not indexes:
+                raise RuntimeError("Rerank 响应没有有效候选序号")
+            return indexes[:payload["top_n"]]
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code if exc.response else None
+            if status is not None and 400 <= status < 500 and status != 429:
+                detail = (exc.response.text or "")[:500] if exc.response else ""
+                raise RuntimeError(f"Rerank 请求失败: HTTP {status}\n{detail}") from exc
+            if attempt + 1 == retry_count:
+                raise
+            retry_after = exc.response.headers.get("retry-after") if exc.response is not None else None
+            wait_time = compute_retry_delay(attempt, retry_after)
+            logger.warning(
+                "Rerank 请求失败(HTTP)，尝试 {}/{}，status={}，等待 {:.2f}s 后重试",
+                attempt + 1, retry_count, status, wait_time,
+            )
+            await asyncio.sleep(wait_time)
+        except httpx.RequestError as exc:
+            if attempt + 1 == retry_count:
+                raise
+            wait_time = compute_retry_delay(attempt)
+            logger.warning(
+                "Rerank 请求失败(Request)，尝试 {}/{}，type={}，等待 {:.2f}s 后重试",
+                attempt + 1, retry_count, type(exc).__name__, wait_time,
+            )
+            await asyncio.sleep(wait_time)
 
     return []

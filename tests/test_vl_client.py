@@ -140,7 +140,7 @@ def reset_vl_semaphore(monkeypatch):
 async def test_vl_chat_success(monkeypatch, reset_vl_semaphore):
     captured = {}
 
-    async def fake_post(self, url, json, headers):
+    async def fake_post(self, url, json, headers, **kwargs):
         captured["url"] = url
         captured["json"] = json
         captured["headers"] = headers
@@ -167,7 +167,7 @@ async def test_vl_chat_success(monkeypatch, reset_vl_semaphore):
 async def test_vl_chat_4xx_raises_immediately(monkeypatch, reset_vl_semaphore):
     call_count = 0
 
-    async def fake_post(self, url, json, headers):
+    async def fake_post(self, url, json, headers, **kwargs):
         nonlocal call_count
         call_count += 1
         return _MockResponse(403)
@@ -186,7 +186,7 @@ async def test_vl_chat_5xx_retries_then_fails(monkeypatch, reset_vl_semaphore):
 
     call_count = 0
 
-    async def fake_post(self, url, json, headers):
+    async def fake_post(self, url, json, headers, **kwargs):
         nonlocal call_count
         call_count += 1
         return _MockResponse(500)
@@ -211,7 +211,7 @@ async def test_vl_chat_obeys_global_vl_limit(monkeypatch):
     active = 0
     peak = 0
 
-    async def fake_post(self, url, json, headers):
+    async def fake_post(self, url, json, headers, **kwargs):
         nonlocal active, peak
         active += 1
         peak = max(peak, active)
