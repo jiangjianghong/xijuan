@@ -138,7 +138,7 @@ class ObservableLimiter:
         self.event_pool_id = name
         self._loop_id = id(asyncio.get_running_loop())
         self._limit = limit
-        self._condition = asyncio.Condition()
+        self._waiters: deque[asyncio.Future[None]] = deque()
         self._active = 0
         self._queued = 0
         self._completed = 0
@@ -159,65 +159,118 @@ class ObservableLimiter:
         """兼容旧测试/调用方的 semaphore 可用槽位属性。"""
         return max(0, self._limit - self._active)
 
+    def _prune_done_waiters(self) -> None:
+        """移除队首已取消或已完成的等待 Future，避免残留项误阻塞快速路径。"""
+        while self._waiters and self._waiters[0].done():
+            self._waiters.popleft()
+
+    def _pop_next_waiter(self) -> asyncio.Future[None] | None:
+        """从队首弹出第一个未完成（未取消）的等待 Future。"""
+        while self._waiters:
+            fut = self._waiters.popleft()
+            if not fut.done():
+                return fut
+        return None
+
+    def _handoff_or_decrement(self) -> None:
+        """将当前已占用的 _active 槽位直转交给队首等待者，或无等待者/缩容时归还。"""
+        while self._waiters:
+            nxt = self._waiters.popleft()
+            if not nxt.done():
+                if self._active <= self._limit:
+                    nxt.set_result(None)
+                    return
+                # 缩容场景：当前活跃数仍高于新上限，不再继续转交
+                self._waiters.appendleft(nxt)
+                break
+        self._active -= 1
+
+    def _grant_token(
+        self,
+        safe_metadata: dict[str, Any],
+        started: float,
+        *,
+        was_queued: bool,
+        increment_active: bool = True,
+    ) -> int:
+        if increment_active:
+            self._active += 1
+        self._next_token += 1
+        token = self._next_token
+        self._holders[token] = safe_metadata
+        now = time.monotonic()
+        wait_seconds = now - started
+        self._wait_samples.append(wait_seconds)
+        # 端到端等待：从工作项起点算起，涵盖本闸之前的所有闸门排队。
+        # 未标记起点时退化为本闸等待；取 max 保证「端到端不小于本闸」恒成立。
+        chain_start = _chain_start.get()
+        self._total_wait_samples.append(
+            max(wait_seconds, now - chain_start) if chain_start is not None else wait_seconds
+        )
+        if was_queued:
+            _record_event(
+                self._loop_id,
+                self.event_pool_id,
+                "acquired",
+                safe_metadata,
+                wait_seconds * 1000,
+            )
+        stack = self._token_stack.get()
+        self._token_stack.set(stack + (token,))
+        return token
+
     def set_limit(self, limit: int) -> None:
         if limit < 1:
             raise ValueError(f"并发上限必须大于 0: {self.name}={limit}")
         self._limit = limit
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            return
-        loop.create_task(self._wake_waiters())
-
-    async def _wake_waiters(self) -> None:
-        async with self._condition:
-            self._condition.notify_all()
+        # 扩容时按 FIFO 精确唤醒可容纳的等待者；缩容时不唤醒任何人，等待存量归还。
+        while self._active < self._limit:
+            nxt = self._pop_next_waiter()
+            if nxt is None:
+                break
+            self._active += 1
+            nxt.set_result(None)
 
     async def acquire(self, metadata: dict[str, Any] | None = None) -> int:
         started = time.monotonic()
         safe_metadata = _safe_context(metadata)
-        async with self._condition:
-            self._queued += 1
-            was_queued = self._active >= self._limit
-            if was_queued:
-                _record_event(
-                    self._loop_id,
-                    self.event_pool_id,
-                    "queued",
-                    safe_metadata,
-                )
-            try:
-                while self._active >= self._limit:
-                    await self._condition.wait()
-            except BaseException:
-                self._queued -= 1
-                raise
-
-            self._queued -= 1
-            self._active += 1
-            self._next_token += 1
-            token = self._next_token
-            self._holders[token] = safe_metadata
-            now = time.monotonic()
-            wait_seconds = now - started
-            self._wait_samples.append(wait_seconds)
-            # 端到端等待：从工作项起点算起，涵盖本闸之前的所有闸门排队。
-            # 未标记起点时退化为本闸等待；取 max 保证「端到端不小于本闸」恒成立。
-            chain_start = _chain_start.get()
-            self._total_wait_samples.append(
-                max(wait_seconds, now - chain_start) if chain_start is not None else wait_seconds
+        self._prune_done_waiters()
+        # 严格 FIFO：只有存在空位且前面无人排队时才能直接通过
+        if self._active < self._limit and not self._waiters:
+            return self._grant_token(
+                safe_metadata,
+                started,
+                was_queued=False,
+                increment_active=True,
             )
-            if was_queued:
-                _record_event(
-                    self._loop_id,
-                    self.event_pool_id,
-                    "acquired",
-                    safe_metadata,
-                    wait_seconds * 1000,
-                )
-            stack = self._token_stack.get()
-            self._token_stack.set(stack + (token,))
-            return token
+
+        fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._waiters.append(fut)
+        self._queued += 1
+        _record_event(
+            self._loop_id,
+            self.event_pool_id,
+            "queued",
+            safe_metadata,
+        )
+        try:
+            await fut
+        except BaseException:
+            self._queued -= 1
+            if fut.done() and not fut.cancelled():
+                # 已收到 release()/set_limit() 直转交的槽位，但自身恰在此时被取消；
+                # 必须立刻把该槽位转交给下一个等待者或归还 _active，防止许可泄漏。
+                self._handoff_or_decrement()
+            raise
+
+        # 注意：fut 被 set_result(None) 时，release()/set_limit() 已为本协程预留 _active 槽位
+        self._queued -= 1
+        return self._grant_token(
+            safe_metadata,
+            started,
+            was_queued=True,
+            increment_active=False,
+        )
 
     def release(self, token: int | None = None) -> None:
         if token is None:
@@ -232,7 +285,6 @@ class ObservableLimiter:
         if token not in self._holders:
             raise RuntimeError(f"limiter release without acquire: {self.name}")
         context = self._holders.pop(token, None) or {}
-        self._active -= 1
         self._completed += 1
         _record_event(
             self._loop_id,
@@ -240,11 +292,7 @@ class ObservableLimiter:
             "complete",
             context,
         )
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            return
-        loop.create_task(self._wake_waiters())
+        self._handoff_or_decrement()
 
     def available(self) -> int:
         """当前剩余可用名额（<=0 表示新请求会排队）。"""
