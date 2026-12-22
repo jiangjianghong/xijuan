@@ -11,6 +11,7 @@ from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from model.tables import FileTable
+from service.stage_status import assert_run_active
 from utils.config import get_config
 from utils.model_config import resolve_model_config
 from utils.tokenizer import count_tokens, encoding_name_for, truncate_text_to_tokens
@@ -262,10 +263,19 @@ async def parse_tables(content: str, file_id: str, page_mapping: Optional[List] 
     return tables
 
 
-async def save_tables(tables: List[Dict], session: AsyncSession) -> None:
-    """将表格信息批量存入 file_table 表。"""
+async def save_tables(
+    tables: List[Dict],
+    session: AsyncSession,
+    *,
+    run_version: int | None = None,
+) -> None:
+    """将表格信息批量存入 file_table 表（带可选执行版本栅栏，防删除后回写孤儿）。"""
     if not tables:
         return
+
+    if run_version is not None:
+        for fid in sorted({str(t["file_id"]) for t in tables}):
+            await assert_run_active(session, fid, run_version, for_update=True)
 
     for table_data in tables:
         file_table = FileTable(

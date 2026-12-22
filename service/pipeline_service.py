@@ -26,7 +26,12 @@ from service.chunk_service import chunk_content, save_chunks
 from service.embedding_service import embed_chunks, submit_to_milvus
 from service.extraction_service import run_extraction, run_extraction_stream
 from service.parse_service import parse_file, save_file_content
-from service.stage_status import mark_file_failed, mark_file_failed_with_retry
+from service.stage_status import (
+    StaleRunError,
+    assert_run_active,
+    mark_file_failed,
+    mark_file_failed_with_retry,
+)
 from service.table_service import parse_tables, save_tables
 from service.type_config_service import get_file_type_runtime_config
 from utils.callback import notify_callback
@@ -71,6 +76,7 @@ async def _parse_file_with_stream_progress(
     file_id: str,
     session: AsyncSession,
     parser: str | None = None,
+    run_version: int | None = None,
 ) -> AsyncGenerator[tuple[str, Any], None]:
     """执行 parse_file 并在异步轮询期间转发 parsing_progress SSE 事件。"""
     progress_queue: asyncio.Queue[tuple[str, str] | None] = asyncio.Queue()
@@ -81,25 +87,22 @@ async def _parse_file_with_stream_progress(
     async def _runner() -> tuple[str, str]:
         try:
             sig = inspect.signature(parse_file)
-            accepts_on_progress = "on_progress" in sig.parameters or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD
-                for p in sig.parameters.values()
+            has_varkw = any(
+                param.kind == inspect.Parameter.VAR_KEYWORD
+                for param in sig.parameters.values()
             )
-            if accepts_on_progress:
-                return await parse_file(
-                    file_path,
-                    file_content_bytes,
-                    file_id,
-                    session,
-                    parser=parser,
-                    on_progress=_on_progress,
-                )
+            extra_kwargs: Dict[str, Any] = {}
+            if "on_progress" in sig.parameters or has_varkw:
+                extra_kwargs["on_progress"] = _on_progress
+            if run_version is not None and ("run_version" in sig.parameters or has_varkw):
+                extra_kwargs["run_version"] = run_version
             return await parse_file(
                 file_path,
                 file_content_bytes,
                 file_id,
                 session,
                 parser=parser,
+                **extra_kwargs,
             )
         finally:
             await progress_queue.put(None)
@@ -136,6 +139,20 @@ async def _parse_file_with_stream_progress(
 _RETRY_STAGES = ("parsing", "tableing", "chunking", "embedding", "extracting", "analyzing")
 
 
+_MILVUS_CLEANUP_STAGES: frozenset[str] = frozenset(
+    {"parsing", "tableing", "chunking", "embedding"}
+)
+
+_STAGE_DELETE_MODELS: Dict[str, tuple[Any, ...]] = {
+    "parsing": (AnalysisResult, ExtractionResult, FileChunk, FileTable, FileContent),
+    "tableing": (AnalysisResult, ExtractionResult, FileChunk, FileTable),
+    "chunking": (AnalysisResult, ExtractionResult, FileChunk),
+    "embedding": (AnalysisResult, ExtractionResult),
+    "extracting": (AnalysisResult, ExtractionResult),
+    "analyzing": (AnalysisResult,),
+}
+
+
 def _stage_time_reset_values(stage: str) -> Dict[str, None]:
     """retry 清理用：该阶段及下游所有阶段的 start/end 时间戳置空，避免旧时间残留导致耗时统计错乱。"""
     idx = _RETRY_STAGES.index(stage)
@@ -146,6 +163,229 @@ def _stage_time_reset_values(stage: str) -> Dict[str, None]:
     }
 
 
+def _stage_run_kwargs(
+    config_snapshot: dict | None,
+    run_version: int | None,
+) -> Dict[str, Any]:
+    kwargs: Dict[str, Any] = {}
+    if config_snapshot is not None:
+        kwargs["config_snapshot"] = config_snapshot
+    if run_version is not None:
+        kwargs["run_version"] = int(run_version)
+    return kwargs
+
+
+def _version_kwarg(run_version: int | None) -> Dict[str, Any]:
+    return {"run_version": int(run_version)} if run_version is not None else {}
+
+
+async def _resolve_initial_run_state(
+    session: AsyncSession,
+    file_id: str,
+    run_version: int | None,
+    frozen_config_snapshot: dict | None,
+) -> tuple[int | None, dict | None]:
+    """解析执行版本与冻结配置快照（未传时兼容回退读 DB）。"""
+    file_row = (
+        await session.execute(select(File).where(File.file_id == file_id))
+    ).scalar_one_or_none()
+    if run_version is not None:
+        if file_row is None:
+            raise StaleRunError(file_id, int(run_version), None)
+        actual_ver = getattr(file_row, "run_version", None)
+        if actual_ver is not None and int(actual_ver) != int(run_version):
+            raise StaleRunError(file_id, int(run_version), int(actual_ver))
+        effective_version: int | None = int(run_version)
+    else:
+        raw_ver = getattr(file_row, "run_version", None) if file_row is not None else None
+        effective_version = int(raw_ver) if isinstance(raw_ver, int) else None
+
+    effective_snapshot = (
+        frozen_config_snapshot
+        if frozen_config_snapshot is not None
+        else (getattr(file_row, "config_snapshot", None) if file_row is not None else None)
+    )
+    return effective_version, effective_snapshot
+
+
+async def _update_file_for_run(
+    session: AsyncSession,
+    file_id: str,
+    run_version: int | None,
+    **values: Any,
+) -> None:
+    """带执行版本守卫的 files 表更新；版本不匹配或文件被删立即回滚并抛 StaleRunError。"""
+    conditions = [File.file_id == file_id]
+    if run_version is not None:
+        conditions.append(File.run_version == int(run_version))
+    result = await session.execute(update(File).where(*conditions).values(**values))
+    if run_version is not None and (getattr(result, "rowcount", None) == 0):
+        actual = (
+            await session.execute(
+                select(File.run_version).where(File.file_id == file_id)
+            )
+        ).scalar_one_or_none()
+        if actual is None or int(actual) != int(run_version):
+            await session.rollback()
+            raise StaleRunError(
+                file_id,
+                int(run_version),
+                None if actual is None else int(actual),
+            )
+    await session.commit()
+
+
+async def _prepare_retry_transaction(
+    session: AsyncSession,
+    file_id: str,
+    stage: str,
+    run_version: int | None,
+    frozen_config_snapshot: dict | None,
+) -> tuple[int | None, dict | None, FileContent | None, List[Dict[str, Any]], str]:
+    """单事务原子执行：校验 run_version + 前置数据校验 + 按序删下游表 + 重置时间戳 + 切换 progress。
+
+    若前置校验失败或版本过期，直接抛出异常且不删除任何既有数据。
+    """
+    if stage not in _STAGE_DELETE_MODELS:
+        raise ValueError(f"无效的阶段: {stage}")
+
+    # 1) 锁定 files 行并校验 run_version
+    file_row = (
+        await session.execute(
+            select(File).where(File.file_id == file_id).with_for_update()
+        )
+    ).scalar_one_or_none()
+
+    if run_version is not None:
+        if file_row is None:
+            await session.rollback()
+            raise StaleRunError(file_id, int(run_version), None)
+        actual_ver = getattr(file_row, "run_version", None)
+        if actual_ver is None or int(actual_ver) != int(run_version):
+            await session.rollback()
+            raise StaleRunError(
+                file_id,
+                int(run_version),
+                None if actual_ver is None else int(actual_ver),
+            )
+        effective_version: int | None = int(run_version)
+    else:
+        raw_ver = getattr(file_row, "run_version", None) if file_row is not None else None
+        effective_version = int(raw_ver) if isinstance(raw_ver, int) else None
+
+    effective_snapshot = (
+        frozen_config_snapshot
+        if frozen_config_snapshot is not None
+        else (getattr(file_row, "config_snapshot", None) if file_row is not None else None)
+    )
+    orig_name = (
+        (getattr(file_row, "file_name", None) if file_row is not None else None)
+        or f"{file_id}.pdf"
+    )
+    mineru_task_id = (
+        getattr(file_row, "mineru_task_id", None) if file_row is not None else None
+    )
+    has_mineru_task = isinstance(mineru_task_id, str) and bool(mineru_task_id.strip())
+
+    # 2) 前置数据校验（必须在任何 DELETE 之前完成）
+    file_content: FileContent | None = None
+    if stage == "parsing":
+        from utils import vl_client as _vl_client_for_retry
+
+        pdf_file = _vl_client_for_retry.pdf_path(file_id)
+        if not pdf_file.exists() and not has_mineru_task:
+            await session.rollback()
+            raise FileNotFoundError("原始 PDF 文件不存在或已被清理，请重新上传")
+    elif stage in ("tableing", "chunking"):
+        file_content = (
+            await session.execute(
+                select(FileContent).where(FileContent.file_id == file_id)
+            )
+        ).scalar_one_or_none()
+        if not file_content:
+            await session.rollback()
+            raise ValueError(f"缺少文件内容，无法从 {stage} 阶段开始")
+    elif stage == "embedding":
+        has_chunk = (
+            await session.execute(
+                select(FileChunk.chunk_id).where(FileChunk.file_id == file_id).limit(1)
+            )
+        ).scalar_one_or_none()
+        if not has_chunk:
+            await session.rollback()
+            raise ValueError("缺少分块数据，无法从 embedding 阶段开始")
+
+    # 提前读取后续阶段所需上游数据
+    tables: List[Dict[str, Any]] = []
+    if stage == "chunking":
+        tables_orm = (
+            await session.execute(select(FileTable).where(FileTable.file_id == file_id))
+        ).scalars().all()
+        tables = [
+            {
+                "file_id": t.file_id,
+                "table_index": t.table_index,
+                "total_table": t.total_table,
+                "table_name": t.table_name,
+                "table_content": t.table_content,
+                "page_num": t.page_num or "",
+            }
+            for t in tables_orm
+        ]
+
+    # 3) 按固定顺序删除目标阶段及下游 DB 表
+    for model_cls in _STAGE_DELETE_MODELS[stage]:
+        await session.execute(delete(model_cls).where(model_cls.file_id == file_id))
+
+    # 4) 同一事务重置对应 start/end 时间戳并切换 progress = target_stage, error = None
+    reset_values: Dict[str, Any] = _stage_time_reset_values(stage)
+    reset_values["progress"] = stage
+    reset_values["error"] = None
+    update_conds = [File.file_id == file_id]
+    if effective_version is not None:
+        update_conds.append(File.run_version == int(effective_version))
+    update_res = await session.execute(
+        update(File).where(*update_conds).values(**reset_values)
+    )
+    if effective_version is not None and (getattr(update_res, "rowcount", None) == 0):
+        actual = (
+            await session.execute(
+                select(File.run_version).where(File.file_id == file_id)
+            )
+        ).scalar_one_or_none()
+        if actual is None or int(actual) != int(effective_version):
+            await session.rollback()
+            raise StaleRunError(
+                file_id,
+                int(effective_version),
+                None if actual is None else int(actual),
+            )
+
+    await session.commit()
+    return effective_version, effective_snapshot, file_content, tables, orig_name
+
+
+def _cleanup_milvus_sync(file_id: str) -> None:
+    milvus_client = MilvusClient()
+    milvus_client.connect()
+    milvus_client.delete_by_file_id(file_id)
+
+
+async def _cleanup_milvus_after_prepare(file_id: str, stage: str) -> None:
+    """事务提交后异步清理 Milvus（仅在需要清理的阶段触发）。"""
+    if stage not in _MILVUS_CLEANUP_STAGES:
+        return
+    try:
+        await asyncio.to_thread(_cleanup_milvus_sync, file_id)
+    except Exception as exc:
+        logger.warning(
+            "Milvus 清理失败（重试 DB 事务已提交，继续执行）: file_id={}, stage={}, error={}",
+            file_id,
+            stage,
+            exc,
+        )
+
+
 @with_model_config
 async def run_pipeline_stream(
     file_id: str,
@@ -153,6 +393,8 @@ async def run_pipeline_stream(
     file_content_bytes: bytes,
     session: AsyncSession,
     parser: str | None = None,
+    run_version: int | None = None,
+    frozen_config_snapshot: dict | None = None,
 ) -> AsyncGenerator[str, None]:
     """流式文件处理管线，每个阶段完成后 yield SSE 事件。
 
@@ -176,8 +418,13 @@ async def run_pipeline_stream(
     """
     logger.info("开始流式处理管线: {}", file_id)
     current_stage = "parsing"
+    effective_run_version = run_version
+    effective_snapshot = frozen_config_snapshot
 
     try:
+        effective_run_version, effective_snapshot = await _resolve_initial_run_state(
+            session, file_id, run_version, frozen_config_snapshot
+        )
         # ── 阶段 1: MinerU 解析 ──────────────────────────────────────
         yield _sse_event("parsing_start", {
             "file_id": file_id,
@@ -187,7 +434,8 @@ async def run_pipeline_stream(
 
         content, middle_json_str = "", ""
         async for kind, payload in _parse_file_with_stream_progress(
-            file_path, file_content_bytes, file_id, session, parser=parser
+            file_path, file_content_bytes, file_id, session, parser=parser,
+            run_version=effective_run_version,
         ):
             if kind == "event":
                 yield payload
@@ -204,7 +452,10 @@ async def run_pipeline_stream(
         })
 
         # 存储 MD 到数据库
-        await save_file_content(file_id, content, session, middle_json=middle_json_str, page_mapping=page_mapping)
+        await save_file_content(
+            file_id, content, session, middle_json=middle_json_str,
+            page_mapping=page_mapping, **_version_kwarg(effective_run_version),
+        )
         yield _sse_event("content_saved", {
             "file_id": file_id,
             "stage": "content_saved",
@@ -227,25 +478,19 @@ async def run_pipeline_stream(
             "message": "开始 AI 校验表格名称",
         })
 
-        stmt = (
-            update(File)
-            .where(File.file_id == file_id)
-            .values(progress="tableing", start_tableing_time=datetime.now(), error=None)
+        await _update_file_for_run(
+            session, file_id, effective_run_version,
+            progress="tableing", start_tableing_time=datetime.now(), error=None,
         )
-        await session.execute(stmt)
-        await session.commit()
 
         try:
             tables = await parse_tables(content, file_id, page_mapping=page_mapping)
-            await save_tables(tables, session)
+            await save_tables(tables, session, **_version_kwarg(effective_run_version))
 
-            stmt = (
-                update(File)
-                .where(File.file_id == file_id)
-                .values(end_tableing_time=datetime.now())
+            await _update_file_for_run(
+                session, file_id, effective_run_version,
+                end_tableing_time=datetime.now(),
             )
-            await session.execute(stmt)
-            await session.commit()
 
             yield _sse_event("tableing", {
                 "file_id": file_id,
@@ -253,8 +498,13 @@ async def run_pipeline_stream(
                 "message": "AI 校验表格名称完成",
                 "table_count": len(tables),
             })
+        except StaleRunError:
+            raise
         except Exception as e:
-            await mark_file_failed(session, file_id, "tableing_failed", e)
+            await mark_file_failed(
+                session, file_id, "tableing_failed", e,
+                run_version=effective_run_version,
+            )
             raise
 
         # ── 阶段 3: 分块 ──────────────────────────────────────────
@@ -265,13 +515,10 @@ async def run_pipeline_stream(
             "message": "开始分块",
         })
 
-        stmt = (
-            update(File)
-            .where(File.file_id == file_id)
-            .values(progress="chunking", start_chunking_time=datetime.now())
+        await _update_file_for_run(
+            session, file_id, effective_run_version,
+            progress="chunking", start_chunking_time=datetime.now(),
         )
-        await session.execute(stmt)
-        await session.commit()
 
         try:
             chunks = await chunk_content(file_id, content, tables, session, page_mapping=page_mapping)
@@ -288,22 +535,24 @@ async def run_pipeline_stream(
                 "message": "开始存储分块到数据库",
             })
 
-            await save_chunks(chunks, session)
+            await save_chunks(chunks, session, **_version_kwarg(effective_run_version))
             yield _sse_event("chunks_saved", {
                 "file_id": file_id,
                 "stage": "chunks_saved",
                 "message": "分块已存储到数据库",
             })
 
-            stmt = (
-                update(File)
-                .where(File.file_id == file_id)
-                .values(end_chunking_time=datetime.now())
+            await _update_file_for_run(
+                session, file_id, effective_run_version,
+                end_chunking_time=datetime.now(),
             )
-            await session.execute(stmt)
-            await session.commit()
+        except StaleRunError:
+            raise
         except Exception as e:
-            await mark_file_failed(session, file_id, "chunking_failed", e)
+            await mark_file_failed(
+                session, file_id, "chunking_failed", e,
+                run_version=effective_run_version,
+            )
             raise
 
         # ── 阶段 4: 向量化 ────────────────────────────────────────
@@ -316,17 +565,12 @@ async def run_pipeline_stream(
 
         type_cfg = await get_file_type_runtime_config(file_id, session)
         embedding_started_at = datetime.now()
-        stmt = (
-            update(File)
-            .where(File.file_id == file_id)
-            .values(
-                progress="embedding",
-                start_embedding_time=embedding_started_at,
-                error=None,
-            )
+        await _update_file_for_run(
+            session, file_id, effective_run_version,
+            progress="embedding",
+            start_embedding_time=embedding_started_at,
+            error=None,
         )
-        await session.execute(stmt)
-        await session.commit()
 
         if not type_cfg.enable_embedding:
             logger.info(
@@ -335,13 +579,10 @@ async def run_pipeline_stream(
                 file_id,
                 type_cfg.type_id,
             )
-            stmt = (
-                update(File)
-                .where(File.file_id == file_id)
-                .values(end_embedding_time=datetime.now())
+            await _update_file_for_run(
+                session, file_id, effective_run_version,
+                end_embedding_time=datetime.now(),
             )
-            await session.execute(stmt)
-            await session.commit()
             yield _sse_event("embedding_skipped", {
                 "file_id": file_id,
                 "stage": "embedding_skipped",
@@ -363,6 +604,7 @@ async def run_pipeline_stream(
                     "message": "开始提交向量到 Milvus",
                 })
 
+                await assert_run_active(session, file_id, effective_run_version)
                 await submit_to_milvus(sub_chunks, embeddings)
                 yield _sse_event("milvus_submitted", {
                     "file_id": file_id,
@@ -370,15 +612,17 @@ async def run_pipeline_stream(
                     "message": "向量已提交到 Milvus",
                 })
 
-                stmt = (
-                    update(File)
-                    .where(File.file_id == file_id)
-                    .values(end_embedding_time=datetime.now())
+                await _update_file_for_run(
+                    session, file_id, effective_run_version,
+                    end_embedding_time=datetime.now(),
                 )
-                await session.execute(stmt)
-                await session.commit()
+            except StaleRunError:
+                raise
             except Exception as e:
-                await mark_file_failed(session, file_id, "embedding_failed", e)
+                await mark_file_failed(
+                    session, file_id, "embedding_failed", e,
+                    run_version=effective_run_version,
+                )
                 raise
 
         # ── 阶段 5: 字段提取 ──────────────────────────────────────
@@ -389,13 +633,10 @@ async def run_pipeline_stream(
             "message": "开始获取关键词提取及逻辑分析任务",
         })
 
-        stmt = (
-            update(File)
-            .where(File.file_id == file_id)
-            .values(progress="extracting", start_extracting_time=datetime.now())
+        await _update_file_for_run(
+            session, file_id, effective_run_version,
+            progress="extracting", start_extracting_time=datetime.now(),
         )
-        await session.execute(stmt)
-        await session.commit()
 
         # 获取提取/分析任务信息
         yield _sse_event("tasks_loaded", {
@@ -412,7 +653,9 @@ async def run_pipeline_stream(
 
         try:
             # 使用流式版本，每提取完一个字段发送一个事件
-            async for field_result in run_extraction_stream(file_id, session):
+            async for field_result in run_extraction_stream(
+                file_id, session, **_stage_run_kwargs(effective_snapshot, effective_run_version)
+            ):
                 yield _sse_event("field_extracted", {
                     "file_id": file_id,
                     "stage": "field_extracted",
@@ -432,15 +675,17 @@ async def run_pipeline_stream(
                 "message": "关键词提取完成",
             })
 
-            stmt = (
-                update(File)
-                .where(File.file_id == file_id)
-                .values(end_extracting_time=datetime.now())
+            await _update_file_for_run(
+                session, file_id, effective_run_version,
+                end_extracting_time=datetime.now(),
             )
-            await session.execute(stmt)
-            await session.commit()
+        except StaleRunError:
+            raise
         except Exception as e:
-            await mark_file_failed(session, file_id, "extracting_failed", e)
+            await mark_file_failed(
+                session, file_id, "extracting_failed", e,
+                run_version=effective_run_version,
+            )
             raise
 
         # ── 阶段 6: 逻辑分析 ──────────────────────────────────────
@@ -451,17 +696,16 @@ async def run_pipeline_stream(
             "message": "开始逻辑分析",
         })
 
-        stmt = (
-            update(File)
-            .where(File.file_id == file_id)
-            .values(progress="analyzing", start_analyzing_time=datetime.now())
+        await _update_file_for_run(
+            session, file_id, effective_run_version,
+            progress="analyzing", start_analyzing_time=datetime.now(),
         )
-        await session.execute(stmt)
-        await session.commit()
 
         try:
             # 使用流式版本，每分析完一条规则发送一个事件
-            async for rule_result in run_analysis_stream(file_id, session):
+            async for rule_result in run_analysis_stream(
+                file_id, session, **_stage_run_kwargs(effective_snapshot, effective_run_version)
+            ):
                 yield _sse_event("rule_analyzed", {
                     "file_id": file_id,
                     "stage": "rule_analyzed",
@@ -483,15 +727,17 @@ async def run_pipeline_stream(
                 "message": "逻辑分析完成",
             })
 
-            stmt = (
-                update(File)
-                .where(File.file_id == file_id)
-                .values(progress="complete", end_analyzing_time=datetime.now())
+            await _update_file_for_run(
+                session, file_id, effective_run_version,
+                progress="complete", end_analyzing_time=datetime.now(),
             )
-            await session.execute(stmt)
-            await session.commit()
+        except StaleRunError:
+            raise
         except Exception as e:
-            await mark_file_failed(session, file_id, "analyzing_failed", e)
+            await mark_file_failed(
+                session, file_id, "analyzing_failed", e,
+                run_version=effective_run_version,
+            )
             raise
 
         # 完成
@@ -503,15 +749,23 @@ async def run_pipeline_stream(
 
         logger.info("流式处理管线完成: {}", file_id)
 
+    except StaleRunError as e:
+        logger.warning(
+            "执行版本已失效，静默退出流式管线: file_id={}, stage={}, error={}",
+            file_id, current_stage, e,
+        )
+        return
     except asyncio.CancelledError as e:
         await mark_file_failed_with_retry(
-            session, file_id, f"{current_stage}_failed", e
+            session, file_id, f"{current_stage}_failed", e,
+            run_version=effective_run_version,
         )
         raise
     except Exception as e:
         logger.error("流式处理管线失败: {}, error={}", file_id, _format_exception(e))
         await mark_file_failed_with_retry(
-            session, file_id, f"{current_stage}_failed", e
+            session, file_id, f"{current_stage}_failed", e,
+            run_version=effective_run_version,
         )
         yield _sse_event("error", {
             "file_id": file_id,
@@ -529,6 +783,8 @@ async def run_pipeline(
     callback_url: str | None = None,
     callback_mode: str | None = None,
     parser: str | None = None,
+    run_version: int | None = None,
+    frozen_config_snapshot: dict | None = None,
 ) -> None:
     """完整文件处理管线。
 
@@ -552,17 +808,26 @@ async def run_pipeline(
 
     # 失败回调归因用的阶段跟踪,新增阶段时同步更新
     current_stage = "parsing"
+    effective_run_version = run_version
+    effective_snapshot = frozen_config_snapshot
 
     try:
+        effective_run_version, effective_snapshot = await _resolve_initial_run_state(
+            session, file_id, run_version, frozen_config_snapshot
+        )
         # ── 阶段 1: 解析 ──────────────────────────────────────────
         await notify_callback(callback_url, file_id, "parsing")
         content, middle_json_str = await parse_file(
-            file_path, file_content_bytes, file_id, session, parser=parser
+            file_path, file_content_bytes, file_id, session, parser=parser,
+            **_version_kwarg(effective_run_version),
         )
         page_mapping = _build_page_mapping_with_metrics(
             file_id, content, middle_json_str
         )
-        await save_file_content(file_id, content, session, middle_json=middle_json_str, page_mapping=page_mapping)
+        await save_file_content(
+            file_id, content, session, middle_json=middle_json_str,
+            page_mapping=page_mapping, **_version_kwarg(effective_run_version),
+        )
 
         await notify_callback(
             callback_url,
@@ -578,28 +843,27 @@ async def run_pipeline(
 
         # ── 阶段 2: AI 校验表格名称 ───────────────────────────────
         current_stage = "tableing"
-        stmt = (
-            update(File)
-            .where(File.file_id == file_id)
-            .values(progress="tableing", start_tableing_time=datetime.now(), error=None)
+        await _update_file_for_run(
+            session, file_id, effective_run_version,
+            progress="tableing", start_tableing_time=datetime.now(), error=None,
         )
-        await session.execute(stmt)
-        await session.commit()
 
         await notify_callback(callback_url, file_id, "tableing")
         try:
             tables = await parse_tables(content, file_id, page_mapping=page_mapping)
-            await save_tables(tables, session)
+            await save_tables(tables, session, **_version_kwarg(effective_run_version))
 
-            stmt = (
-                update(File)
-                .where(File.file_id == file_id)
-                .values(end_tableing_time=datetime.now())
+            await _update_file_for_run(
+                session, file_id, effective_run_version,
+                end_tableing_time=datetime.now(),
             )
-            await session.execute(stmt)
-            await session.commit()
+        except StaleRunError:
+            raise
         except Exception as e:
-            await mark_file_failed(session, file_id, "tableing_failed", e)
+            await mark_file_failed(
+                session, file_id, "tableing_failed", e,
+                run_version=effective_run_version,
+            )
             raise
 
         await notify_callback(
@@ -612,28 +876,27 @@ async def run_pipeline(
 
         # ── 阶段 3: 分块 ──────────────────────────────────────────
         current_stage = "chunking"
-        stmt = (
-            update(File)
-            .where(File.file_id == file_id)
-            .values(progress="chunking", start_chunking_time=datetime.now())
+        await _update_file_for_run(
+            session, file_id, effective_run_version,
+            progress="chunking", start_chunking_time=datetime.now(),
         )
-        await session.execute(stmt)
-        await session.commit()
 
         await notify_callback(callback_url, file_id, "chunking")
         try:
             chunks = await chunk_content(file_id, content, tables, session, page_mapping=page_mapping)
-            await save_chunks(chunks, session)
+            await save_chunks(chunks, session, **_version_kwarg(effective_run_version))
 
-            stmt = (
-                update(File)
-                .where(File.file_id == file_id)
-                .values(end_chunking_time=datetime.now())
+            await _update_file_for_run(
+                session, file_id, effective_run_version,
+                end_chunking_time=datetime.now(),
             )
-            await session.execute(stmt)
-            await session.commit()
+        except StaleRunError:
+            raise
         except Exception as e:
-            await mark_file_failed(session, file_id, "chunking_failed", e)
+            await mark_file_failed(
+                session, file_id, "chunking_failed", e,
+                run_version=effective_run_version,
+            )
             raise
 
         await notify_callback(
@@ -647,13 +910,10 @@ async def run_pipeline(
         # ── 阶段 4: 向量化 ────────────────────────────────────────
         current_stage = "embedding"
         type_cfg = await get_file_type_runtime_config(file_id, session)
-        stmt = (
-            update(File)
-            .where(File.file_id == file_id)
-            .values(progress="embedding", start_embedding_time=datetime.now(), error=None)
+        await _update_file_for_run(
+            session, file_id, effective_run_version,
+            progress="embedding", start_embedding_time=datetime.now(), error=None,
         )
-        await session.execute(stmt)
-        await session.commit()
 
         await notify_callback(callback_url, file_id, "embedding")
         if not type_cfg.enable_embedding:
@@ -663,27 +923,27 @@ async def run_pipeline(
                 file_id,
                 type_cfg.type_id,
             )
-            stmt = (
-                update(File)
-                .where(File.file_id == file_id)
-                .values(end_embedding_time=datetime.now())
+            await _update_file_for_run(
+                session, file_id, effective_run_version,
+                end_embedding_time=datetime.now(),
             )
-            await session.execute(stmt)
-            await session.commit()
         else:
             try:
                 sub_chunks, embeddings = await embed_chunks(chunks)
+                await assert_run_active(session, file_id, effective_run_version)
                 await submit_to_milvus(sub_chunks, embeddings)
 
-                stmt = (
-                    update(File)
-                    .where(File.file_id == file_id)
-                    .values(end_embedding_time=datetime.now())
+                await _update_file_for_run(
+                    session, file_id, effective_run_version,
+                    end_embedding_time=datetime.now(),
                 )
-                await session.execute(stmt)
-                await session.commit()
+            except StaleRunError:
+                raise
             except Exception as e:
-                await mark_file_failed(session, file_id, "embedding_failed", e)
+                await mark_file_failed(
+                    session, file_id, "embedding_failed", e,
+                    run_version=effective_run_version,
+                )
                 raise
 
         # embedding stage_done 不携带数据，仅作完成信号
@@ -691,70 +951,78 @@ async def run_pipeline(
 
         # ── 阶段 5: 字段提取 ──────────────────────────────────────
         current_stage = "extracting"
-        stmt = (
-            update(File)
-            .where(File.file_id == file_id)
-            .values(progress="extracting", start_extracting_time=datetime.now())
+        await _update_file_for_run(
+            session, file_id, effective_run_version,
+            progress="extracting", start_extracting_time=datetime.now(),
         )
-        await session.execute(stmt)
-        await session.commit()
 
         await notify_callback(callback_url, file_id, "extracting")
         try:
             await run_extraction(
-                file_id, session, callback_url=callback_url, callback_mode=callback_mode
+                file_id, session, callback_url=callback_url, callback_mode=callback_mode,
+                **_stage_run_kwargs(effective_snapshot, effective_run_version),
             )
 
-            stmt = (
-                update(File)
-                .where(File.file_id == file_id)
-                .values(end_extracting_time=datetime.now())
+            await _update_file_for_run(
+                session, file_id, effective_run_version,
+                end_extracting_time=datetime.now(),
             )
-            await session.execute(stmt)
-            await session.commit()
+        except StaleRunError:
+            raise
         except Exception as e:
-            await mark_file_failed(session, file_id, "extracting_failed", e)
+            await mark_file_failed(
+                session, file_id, "extracting_failed", e,
+                run_version=effective_run_version,
+            )
             raise
 
         # ── 阶段 6: 逻辑分析 ──────────────────────────────────────
         current_stage = "analyzing"
-        stmt = (
-            update(File)
-            .where(File.file_id == file_id)
-            .values(progress="analyzing", start_analyzing_time=datetime.now())
+        await _update_file_for_run(
+            session, file_id, effective_run_version,
+            progress="analyzing", start_analyzing_time=datetime.now(),
         )
-        await session.execute(stmt)
-        await session.commit()
 
         await notify_callback(callback_url, file_id, "analyzing")
         try:
             await run_analysis(
-                file_id, session, callback_url=callback_url, callback_mode=callback_mode
+                file_id, session, callback_url=callback_url, callback_mode=callback_mode,
+                **_stage_run_kwargs(effective_snapshot, effective_run_version),
             )
 
-            stmt = (
-                update(File)
-                .where(File.file_id == file_id)
-                .values(progress="complete", end_analyzing_time=datetime.now())
+            await _update_file_for_run(
+                session, file_id, effective_run_version,
+                progress="complete", end_analyzing_time=datetime.now(),
             )
-            await session.execute(stmt)
-            await session.commit()
+        except StaleRunError:
+            raise
         except Exception as e:
-            await mark_file_failed(session, file_id, "analyzing_failed", e)
+            await mark_file_failed(
+                session, file_id, "analyzing_failed", e,
+                run_version=effective_run_version,
+            )
             raise
 
         await notify_callback(callback_url, file_id, "complete")
         logger.info("处理管线完成: {}", file_id)
 
+    except StaleRunError as e:
+        logger.warning(
+            "执行版本已失效，静默退出管线: file_id={}, stage={}, error={}",
+            file_id, current_stage, e,
+        )
+        return
     except asyncio.CancelledError as e:
         await mark_file_failed_with_retry(
-            session, file_id, f"{current_stage}_failed", e
+            session, file_id, f"{current_stage}_failed", e,
+            run_version=effective_run_version,
         )
         raise
     except Exception as e:
         logger.error("处理管线失败: {}, error={}", file_id, _format_exception(e))
         await mark_file_failed_with_retry(
-            session, file_id, f"{current_stage}_failed", e
+            session, file_id, f"{current_stage}_failed", e,
+            run_version=effective_run_version,
         )
         await notify_callback(
             callback_url,
@@ -772,6 +1040,8 @@ async def run_from_stage_stream(
     stage: str,
     session: AsyncSession,
     parser: str | None = None,
+    run_version: int | None = None,
+    frozen_config_snapshot: dict | None = None,
 ) -> AsyncGenerator[str, None]:
     """从指定阶段重新开始处理（流式版本）。
 
@@ -825,98 +1095,24 @@ async def run_from_stage_stream(
         })
 
     current_stage = stage
+    effective_run_version = run_version
+    effective_snapshot = frozen_config_snapshot
 
     try:
-        # Milvus 初始化也属于本次重试的执行阶段。必须放进统一异常保护，
-        # 否则连接失败会在 try 之前直接冒泡，既不写 *_failed 状态，也不输出
-        # 流式 error 事件，文件会继续停留在旧的失败/进行中状态。
-        milvus_client = MilvusClient()
-        milvus_client.connect()
-
-        # 根据阶段清理数据
-        if stage == "parsing":
-            await session.execute(delete(FileContent).where(FileContent.file_id == file_id))
-            await session.execute(delete(FileTable).where(FileTable.file_id == file_id))
-            await session.execute(delete(FileChunk).where(FileChunk.file_id == file_id))
-            await session.execute(delete(ExtractionResult).where(ExtractionResult.file_id == file_id))
-            await session.execute(delete(AnalysisResult).where(AnalysisResult.file_id == file_id))
-            try:
-                milvus_client.delete_by_file_id(file_id)
-            except Exception as e:
-                logger.warning("Milvus 删除失败: {}", e)
-            await session.commit()
-
-        elif stage == "tableing":
-            await session.execute(delete(FileTable).where(FileTable.file_id == file_id))
-            await session.execute(delete(FileChunk).where(FileChunk.file_id == file_id))
-            await session.execute(delete(ExtractionResult).where(ExtractionResult.file_id == file_id))
-            await session.execute(delete(AnalysisResult).where(AnalysisResult.file_id == file_id))
-            try:
-                milvus_client.delete_by_file_id(file_id)
-            except Exception as e:
-                logger.warning("Milvus 删除失败: {}", e)
-            await session.commit()
-
-        elif stage == "chunking":
-            await session.execute(delete(FileChunk).where(FileChunk.file_id == file_id))
-            await session.execute(delete(ExtractionResult).where(ExtractionResult.file_id == file_id))
-            await session.execute(delete(AnalysisResult).where(AnalysisResult.file_id == file_id))
-            try:
-                milvus_client.delete_by_file_id(file_id)
-            except Exception as e:
-                logger.warning("Milvus 删除失败: {}", e)
-            await session.commit()
-
-        elif stage == "embedding":
-            await session.execute(delete(ExtractionResult).where(ExtractionResult.file_id == file_id))
-            await session.execute(delete(AnalysisResult).where(AnalysisResult.file_id == file_id))
-            try:
-                milvus_client.delete_by_file_id(file_id)
-            except Exception as e:
-                logger.warning("Milvus 删除失败: {}", e)
-            await session.commit()
-
-        elif stage == "extracting":
-            await session.execute(delete(ExtractionResult).where(ExtractionResult.file_id == file_id))
-            await session.execute(delete(AnalysisResult).where(AnalysisResult.file_id == file_id))
-            await session.commit()
-
-        elif stage == "analyzing":
-            await session.execute(delete(AnalysisResult).where(AnalysisResult.file_id == file_id))
-            await session.commit()
-
-        else:
-            raise ValueError(f"无效的阶段: {stage}")
-
-        # 时间戳同属下游数据：清空该阶段及之后所有阶段的起止时间，由重跑各阶段重新写入
-        await session.execute(
-            update(File)
-            .where(File.file_id == file_id)
-            .values(**_stage_time_reset_values(stage))
+        # 单事务原子完成：校验 run_version + 前置数据校验 + 删除下游 + 重置时间戳 + 切换 progress
+        (
+            effective_run_version,
+            effective_snapshot,
+            file_content,
+            tables,
+            orig_name,
+        ) = await _prepare_retry_transaction(
+            session, file_id, stage, run_version, frozen_config_snapshot
         )
-        await session.commit()
-
-        # 获取文件内容
-        stmt = select(FileContent).where(FileContent.file_id == file_id)
-        result = await session.execute(stmt)
-        file_content = result.scalar_one_or_none()
         page_mapping = file_content.page_mapping if file_content else []
 
-        # 获取表格信息
-        stmt = select(FileTable).where(FileTable.file_id == file_id)
-        result = await session.execute(stmt)
-        tables_orm = result.scalars().all()
-        tables = [
-            {
-                "file_id": t.file_id,
-                "table_index": t.table_index,
-                "total_table": t.total_table,
-                "table_name": t.table_name,
-                "table_content": t.table_content,
-                "page_num": t.page_num or "",
-            }
-            for t in tables_orm
-        ]
+        # 提交后再异步清理 Milvus（仅在需要清理的阶段）
+        await _cleanup_milvus_after_prepare(file_id, stage)
 
         current_stage = stage
 
@@ -925,11 +1121,11 @@ async def run_from_stage_stream(
             from utils import vl_client as _vl_client_for_retry
 
             pdf_file = _vl_client_for_retry.pdf_path(file_id)
-            if not pdf_file.exists():
-                raise FileNotFoundError("原始 PDF 文件不存在或已被清理，请重新上传")
-            pdf_bytes = await asyncio.to_thread(pdf_file.read_bytes)
-            file_row = (await session.execute(select(File.file_name).where(File.file_id == file_id))).first()
-            orig_name = (file_row[0] if file_row else None) or f"{file_id}.pdf"
+            pdf_bytes = (
+                await asyncio.to_thread(pdf_file.read_bytes)
+                if pdf_file.exists()
+                else b""
+            )
 
             yield _sse_event("parsing_start", {
                 "file_id": file_id,
@@ -939,7 +1135,8 @@ async def run_from_stage_stream(
 
             content, middle_json_str = "", ""
             async for kind, payload in _parse_file_with_stream_progress(
-                orig_name, pdf_bytes, file_id, session, parser=parser
+                orig_name, pdf_bytes, file_id, session, parser=parser,
+                run_version=effective_run_version,
             ):
                 if kind == "event":
                     yield payload
@@ -954,7 +1151,8 @@ async def run_from_stage_stream(
             })
 
             await save_file_content(
-                file_id, content, session, middle_json=middle_json_str, page_mapping=page_mapping
+                file_id, content, session, middle_json=middle_json_str,
+                page_mapping=page_mapping, **_version_kwarg(effective_run_version),
             )
             file_content = (
                 await session.execute(select(FileContent).where(FileContent.file_id == file_id))
@@ -985,25 +1183,19 @@ async def run_from_stage_stream(
                 "message": "开始 AI 校验表格名称",
             })
 
-            stmt = (
-                update(File)
-                .where(File.file_id == file_id)
-                .values(progress="tableing", start_tableing_time=datetime.now(), error=None)
+            await _update_file_for_run(
+                session, file_id, effective_run_version,
+                progress="tableing", start_tableing_time=datetime.now(), error=None,
             )
-            await session.execute(stmt)
-            await session.commit()
 
             try:
                 tables = await parse_tables(content, file_id, page_mapping=page_mapping)
-                await save_tables(tables, session)
+                await save_tables(tables, session, **_version_kwarg(effective_run_version))
 
-                stmt = (
-                    update(File)
-                    .where(File.file_id == file_id)
-                    .values(end_tableing_time=datetime.now())
+                await _update_file_for_run(
+                    session, file_id, effective_run_version,
+                    end_tableing_time=datetime.now(),
                 )
-                await session.execute(stmt)
-                await session.commit()
 
                 yield _sse_event("tableing", {
                     "file_id": file_id,
@@ -1011,8 +1203,13 @@ async def run_from_stage_stream(
                     "message": "AI 校验表格名称完成",
                     "table_count": len(tables),
                 })
+            except StaleRunError:
+                raise
             except Exception as e:
-                await mark_file_failed(session, file_id, "tableing_failed", e)
+                await mark_file_failed(
+                    session, file_id, "tableing_failed", e,
+                    run_version=effective_run_version,
+                )
                 raise
 
             current_stage = "chunking"
@@ -1030,13 +1227,10 @@ async def run_from_stage_stream(
                 "message": "开始分块",
             })
 
-            stmt = (
-                update(File)
-                .where(File.file_id == file_id)
-                .values(progress="chunking", start_chunking_time=datetime.now(), error=None)
+            await _update_file_for_run(
+                session, file_id, effective_run_version,
+                progress="chunking", start_chunking_time=datetime.now(), error=None,
             )
-            await session.execute(stmt)
-            await session.commit()
 
             try:
                 chunks = await chunk_content(file_id, content, tables, session, page_mapping=page_mapping)
@@ -1053,22 +1247,24 @@ async def run_from_stage_stream(
                     "message": "开始存储分块到数据库",
                 })
 
-                await save_chunks(chunks, session)
+                await save_chunks(chunks, session, **_version_kwarg(effective_run_version))
                 yield _sse_event("chunks_saved", {
                     "file_id": file_id,
                     "stage": "chunks_saved",
                     "message": "分块已存储到数据库",
                 })
 
-                stmt = (
-                    update(File)
-                    .where(File.file_id == file_id)
-                    .values(end_chunking_time=datetime.now())
+                await _update_file_for_run(
+                    session, file_id, effective_run_version,
+                    end_chunking_time=datetime.now(),
                 )
-                await session.execute(stmt)
-                await session.commit()
+            except StaleRunError:
+                raise
             except Exception as e:
-                await mark_file_failed(session, file_id, "chunking_failed", e)
+                await mark_file_failed(
+                    session, file_id, "chunking_failed", e,
+                    run_version=effective_run_version,
+                )
                 raise
 
             current_stage = "embedding"
@@ -1100,13 +1296,10 @@ async def run_from_stage_stream(
             })
 
             type_cfg = await get_file_type_runtime_config(file_id, session)
-            stmt = (
-                update(File)
-                .where(File.file_id == file_id)
-                .values(progress="embedding", start_embedding_time=datetime.now(), error=None)
+            await _update_file_for_run(
+                session, file_id, effective_run_version,
+                progress="embedding", start_embedding_time=datetime.now(), error=None,
             )
-            await session.execute(stmt)
-            await session.commit()
 
             if not type_cfg.enable_embedding:
                 logger.info(
@@ -1115,13 +1308,10 @@ async def run_from_stage_stream(
                     file_id,
                     type_cfg.type_id,
                 )
-                stmt = (
-                    update(File)
-                    .where(File.file_id == file_id)
-                    .values(end_embedding_time=datetime.now())
+                await _update_file_for_run(
+                    session, file_id, effective_run_version,
+                    end_embedding_time=datetime.now(),
                 )
-                await session.execute(stmt)
-                await session.commit()
                 yield _sse_event("embedding_skipped", {
                     "file_id": file_id,
                     "stage": "embedding_skipped",
@@ -1143,6 +1333,7 @@ async def run_from_stage_stream(
                         "message": "开始提交向量到 Milvus",
                     })
 
+                    await assert_run_active(session, file_id, effective_run_version)
                     await submit_to_milvus(sub_chunks, embeddings)
                     yield _sse_event("milvus_submitted", {
                         "file_id": file_id,
@@ -1150,15 +1341,17 @@ async def run_from_stage_stream(
                         "message": "向量已提交到 Milvus",
                     })
 
-                    stmt = (
-                        update(File)
-                        .where(File.file_id == file_id)
-                        .values(end_embedding_time=datetime.now())
+                    await _update_file_for_run(
+                        session, file_id, effective_run_version,
+                        end_embedding_time=datetime.now(),
                     )
-                    await session.execute(stmt)
-                    await session.commit()
+                except StaleRunError:
+                    raise
                 except Exception as e:
-                    await mark_file_failed(session, file_id, "embedding_failed", e)
+                    await mark_file_failed(
+                        session, file_id, "embedding_failed", e,
+                        run_version=effective_run_version,
+                    )
                     raise
 
             current_stage = "extracting"
@@ -1171,13 +1364,10 @@ async def run_from_stage_stream(
                 "message": "开始获取关键词提取及逻辑分析任务",
             })
 
-            stmt = (
-                update(File)
-                .where(File.file_id == file_id)
-                .values(progress="extracting", start_extracting_time=datetime.now(), error=None)
+            await _update_file_for_run(
+                session, file_id, effective_run_version,
+                progress="extracting", start_extracting_time=datetime.now(), error=None,
             )
-            await session.execute(stmt)
-            await session.commit()
 
             yield _sse_event("tasks_loaded", {
                 "file_id": file_id,
@@ -1192,7 +1382,9 @@ async def run_from_stage_stream(
             })
 
             try:
-                async for field_result in run_extraction_stream(file_id, session):
+                async for field_result in run_extraction_stream(
+                    file_id, session, **_stage_run_kwargs(effective_snapshot, effective_run_version)
+                ):
                     yield _sse_event("field_extracted", {
                         "file_id": file_id,
                         "stage": "field_extracted",
@@ -1212,15 +1404,17 @@ async def run_from_stage_stream(
                     "message": "关键词提取完成",
                 })
 
-                stmt = (
-                    update(File)
-                    .where(File.file_id == file_id)
-                    .values(end_extracting_time=datetime.now())
+                await _update_file_for_run(
+                    session, file_id, effective_run_version,
+                    end_extracting_time=datetime.now(),
                 )
-                await session.execute(stmt)
-                await session.commit()
+            except StaleRunError:
+                raise
             except Exception as e:
-                await mark_file_failed(session, file_id, "extracting_failed", e)
+                await mark_file_failed(
+                    session, file_id, "extracting_failed", e,
+                    run_version=effective_run_version,
+                )
                 raise
 
             current_stage = "analyzing"
@@ -1233,16 +1427,15 @@ async def run_from_stage_stream(
                 "message": "开始逻辑分析",
             })
 
-            stmt = (
-                update(File)
-                .where(File.file_id == file_id)
-                .values(progress="analyzing", start_analyzing_time=datetime.now(), error=None)
+            await _update_file_for_run(
+                session, file_id, effective_run_version,
+                progress="analyzing", start_analyzing_time=datetime.now(), error=None,
             )
-            await session.execute(stmt)
-            await session.commit()
 
             try:
-                async for rule_result in run_analysis_stream(file_id, session):
+                async for rule_result in run_analysis_stream(
+                    file_id, session, **_stage_run_kwargs(effective_snapshot, effective_run_version)
+                ):
                     yield _sse_event("rule_analyzed", {
                         "file_id": file_id,
                         "stage": "rule_analyzed",
@@ -1264,15 +1457,17 @@ async def run_from_stage_stream(
                     "message": "逻辑分析完成",
                 })
 
-                stmt = (
-                    update(File)
-                    .where(File.file_id == file_id)
-                    .values(progress="complete", end_analyzing_time=datetime.now())
+                await _update_file_for_run(
+                    session, file_id, effective_run_version,
+                    progress="complete", end_analyzing_time=datetime.now(),
                 )
-                await session.execute(stmt)
-                await session.commit()
+            except StaleRunError:
+                raise
             except Exception as e:
-                await mark_file_failed(session, file_id, "analyzing_failed", e)
+                await mark_file_failed(
+                    session, file_id, "analyzing_failed", e,
+                    run_version=effective_run_version,
+                )
                 raise
 
         # 完成
@@ -1284,15 +1479,23 @@ async def run_from_stage_stream(
 
         logger.info("从 {} 阶段流式重新开始完成: {}", stage, file_id)
 
+    except StaleRunError as e:
+        logger.warning(
+            "执行版本已失效，静默退出流式重试管线: file_id={}, stage={}, error={}",
+            file_id, current_stage, e,
+        )
+        return
     except asyncio.CancelledError as e:
         await mark_file_failed_with_retry(
-            session, file_id, f"{current_stage}_failed", e
+            session, file_id, f"{current_stage}_failed", e,
+            run_version=effective_run_version,
         )
         raise
     except Exception as e:
         logger.error("从 {} 阶段流式重新开始失败: {}, error={}", stage, file_id, _format_exception(e))
         await mark_file_failed_with_retry(
-            session, file_id, f"{current_stage}_failed", e
+            session, file_id, f"{current_stage}_failed", e,
+            run_version=effective_run_version,
         )
         yield _sse_event("error", {
             "file_id": file_id,
@@ -1306,6 +1509,8 @@ async def run_from_stage(
     file_id: str, stage: str, session: AsyncSession, callback_url: str | None = None,
     callback_mode: str | None = None,
     parser: str | None = None,
+    run_version: int | None = None,
+    frozen_config_snapshot: dict | None = None,
 ) -> None:
     """从指定阶段重新开始处理。
 
@@ -1327,98 +1532,23 @@ async def run_from_stage(
 
     # 失败回调归因用的阶段跟踪,新增阶段时同步更新
     current_stage = stage
+    effective_run_version = run_version
+    effective_snapshot = frozen_config_snapshot
     try:
-        # 连接 Milvus 也要纳入阶段异常处理；否则初始化失败时不会执行
-        # mark_file_failed_with_retry，也不会发送 stage_failed 回调。
-        milvus_client = MilvusClient()
-        milvus_client.connect()
-
-        # 根据阶段清理数据
-        if stage == "parsing":
-            await session.execute(delete(FileContent).where(FileContent.file_id == file_id))
-            await session.execute(delete(FileTable).where(FileTable.file_id == file_id))
-            await session.execute(delete(FileChunk).where(FileChunk.file_id == file_id))
-            await session.execute(delete(ExtractionResult).where(ExtractionResult.file_id == file_id))
-            await session.execute(delete(AnalysisResult).where(AnalysisResult.file_id == file_id))
-            try:
-                milvus_client.delete_by_file_id(file_id)
-            except Exception as e:
-                logger.warning("Milvus 删除失败: {}", e)
-            await session.commit()
-
-        elif stage == "tableing":
-            # 清理表格及后续数据
-            await session.execute(delete(FileTable).where(FileTable.file_id == file_id))
-            await session.execute(delete(FileChunk).where(FileChunk.file_id == file_id))
-            await session.execute(delete(ExtractionResult).where(ExtractionResult.file_id == file_id))
-            await session.execute(delete(AnalysisResult).where(AnalysisResult.file_id == file_id))
-            try:
-                milvus_client.delete_by_file_id(file_id)
-            except Exception as e:
-                logger.warning("Milvus 删除失败: {}", e)
-            await session.commit()
-
-        elif stage == "chunking":
-            # 清理分块及后续数据
-            await session.execute(delete(FileChunk).where(FileChunk.file_id == file_id))
-            await session.execute(delete(ExtractionResult).where(ExtractionResult.file_id == file_id))
-            await session.execute(delete(AnalysisResult).where(AnalysisResult.file_id == file_id))
-            try:
-                milvus_client.delete_by_file_id(file_id)
-            except Exception as e:
-                logger.warning("Milvus 删除失败: {}", e)
-            await session.commit()
-
-        elif stage == "embedding":
-            # 清理 Milvus 及后续数据
-            await session.execute(delete(ExtractionResult).where(ExtractionResult.file_id == file_id))
-            await session.execute(delete(AnalysisResult).where(AnalysisResult.file_id == file_id))
-            try:
-                milvus_client.delete_by_file_id(file_id)
-            except Exception as e:
-                logger.warning("Milvus 删除失败: {}", e)
-            await session.commit()
-
-        elif stage == "extracting":
-            # 清理提取及分析结果
-            await session.execute(delete(ExtractionResult).where(ExtractionResult.file_id == file_id))
-            await session.execute(delete(AnalysisResult).where(AnalysisResult.file_id == file_id))
-            await session.commit()
-
-        elif stage == "analyzing":
-            # 仅清理分析结果
-            await session.execute(delete(AnalysisResult).where(AnalysisResult.file_id == file_id))
-            await session.commit()
-
-        # 时间戳同属下游数据：清空该阶段及之后所有阶段的起止时间，由重跑各阶段重新写入
-        await session.execute(
-            update(File)
-            .where(File.file_id == file_id)
-            .values(**_stage_time_reset_values(stage))
+        # 单事务原子完成：校验 run_version + 前置数据校验 + 删除下游 + 重置时间戳 + 切换 progress
+        (
+            effective_run_version,
+            effective_snapshot,
+            file_content,
+            tables,
+            orig_name,
+        ) = await _prepare_retry_transaction(
+            session, file_id, stage, run_version, frozen_config_snapshot
         )
-        await session.commit()
-
-        # 获取文件内容（用于后续阶段）
-        stmt = select(FileContent).where(FileContent.file_id == file_id)
-        result = await session.execute(stmt)
-        file_content = result.scalar_one_or_none()
         page_mapping = file_content.page_mapping if file_content else []
 
-        # 获取表格信息
-        stmt = select(FileTable).where(FileTable.file_id == file_id)
-        result = await session.execute(stmt)
-        tables_orm = result.scalars().all()
-        tables = [
-            {
-                "file_id": t.file_id,
-                "table_index": t.table_index,
-                "total_table": t.total_table,
-                "table_name": t.table_name,
-                "table_content": t.table_content,
-                "page_num": t.page_num or "",
-            }
-            for t in tables_orm
-        ]
+        # 提交后再异步清理 Milvus（仅在需要清理的阶段）
+        await _cleanup_milvus_after_prepare(file_id, stage)
 
         # 从指定阶段开始执行
         if stage in ("parsing",):
@@ -1426,19 +1556,21 @@ async def run_from_stage(
             from utils import vl_client as _vl_client_for_retry
 
             pdf_file = _vl_client_for_retry.pdf_path(file_id)
-            if not pdf_file.exists():
-                raise FileNotFoundError("原始 PDF 文件不存在或已被清理，请重新上传")
-            pdf_bytes = await asyncio.to_thread(pdf_file.read_bytes)
-            file_row = (await session.execute(select(File.file_name).where(File.file_id == file_id))).first()
-            orig_name = (file_row[0] if file_row else None) or f"{file_id}.pdf"
+            pdf_bytes = (
+                await asyncio.to_thread(pdf_file.read_bytes)
+                if pdf_file.exists()
+                else b""
+            )
 
             await notify_callback(callback_url, file_id, "parsing")
             content, middle_json_str = await parse_file(
-                orig_name, pdf_bytes, file_id, session, parser=parser
+                orig_name, pdf_bytes, file_id, session, parser=parser,
+                **_version_kwarg(effective_run_version),
             )
             page_mapping = _build_page_mapping_with_metrics(file_id, content, middle_json_str)
             await save_file_content(
-                file_id, content, session, middle_json=middle_json_str, page_mapping=page_mapping
+                file_id, content, session, middle_json=middle_json_str,
+                page_mapping=page_mapping, **_version_kwarg(effective_run_version),
             )
             file_content = (
                 await session.execute(select(FileContent).where(FileContent.file_id == file_id))
@@ -1463,28 +1595,27 @@ async def run_from_stage(
 
             content = file_content.file_content
 
-            stmt = (
-                update(File)
-                .where(File.file_id == file_id)
-                .values(progress="tableing", start_tableing_time=datetime.now(), error=None)
+            await _update_file_for_run(
+                session, file_id, effective_run_version,
+                progress="tableing", start_tableing_time=datetime.now(), error=None,
             )
-            await session.execute(stmt)
-            await session.commit()
 
             await notify_callback(callback_url, file_id, "tableing")
             try:
                 tables = await parse_tables(content, file_id, page_mapping=page_mapping)
-                await save_tables(tables, session)
+                await save_tables(tables, session, **_version_kwarg(effective_run_version))
 
-                stmt = (
-                    update(File)
-                    .where(File.file_id == file_id)
-                    .values(end_tableing_time=datetime.now())
+                await _update_file_for_run(
+                    session, file_id, effective_run_version,
+                    end_tableing_time=datetime.now(),
                 )
-                await session.execute(stmt)
-                await session.commit()
+            except StaleRunError:
+                raise
             except Exception as e:
-                await mark_file_failed(session, file_id, "tableing_failed", e)
+                await mark_file_failed(
+                    session, file_id, "tableing_failed", e,
+                    run_version=effective_run_version,
+                )
                 raise
 
             await notify_callback(
@@ -1505,28 +1636,27 @@ async def run_from_stage(
             content = file_content.file_content
 
             # 分块
-            stmt = (
-                update(File)
-                .where(File.file_id == file_id)
-                .values(progress="chunking", start_chunking_time=datetime.now(), error=None)
+            await _update_file_for_run(
+                session, file_id, effective_run_version,
+                progress="chunking", start_chunking_time=datetime.now(), error=None,
             )
-            await session.execute(stmt)
-            await session.commit()
 
             await notify_callback(callback_url, file_id, "chunking")
             try:
                 chunks = await chunk_content(file_id, content, tables, session, page_mapping=page_mapping)
-                await save_chunks(chunks, session)
+                await save_chunks(chunks, session, **_version_kwarg(effective_run_version))
 
-                stmt = (
-                    update(File)
-                    .where(File.file_id == file_id)
-                    .values(end_chunking_time=datetime.now())
+                await _update_file_for_run(
+                    session, file_id, effective_run_version,
+                    end_chunking_time=datetime.now(),
                 )
-                await session.execute(stmt)
-                await session.commit()
+            except StaleRunError:
+                raise
             except Exception as e:
-                await mark_file_failed(session, file_id, "chunking_failed", e)
+                await mark_file_failed(
+                    session, file_id, "chunking_failed", e,
+                    run_version=effective_run_version,
+                )
                 raise
 
             await notify_callback(
@@ -1560,13 +1690,10 @@ async def run_from_stage(
                 raise ValueError("缺少分块数据，无法从 embedding 阶段开始")
 
             type_cfg = await get_file_type_runtime_config(file_id, session)
-            stmt = (
-                update(File)
-                .where(File.file_id == file_id)
-                .values(progress="embedding", start_embedding_time=datetime.now(), error=None)
+            await _update_file_for_run(
+                session, file_id, effective_run_version,
+                progress="embedding", start_embedding_time=datetime.now(), error=None,
             )
-            await session.execute(stmt)
-            await session.commit()
 
             await notify_callback(callback_url, file_id, "embedding")
             if not type_cfg.enable_embedding:
@@ -1576,27 +1703,27 @@ async def run_from_stage(
                     file_id,
                     type_cfg.type_id,
                 )
-                stmt = (
-                    update(File)
-                    .where(File.file_id == file_id)
-                    .values(end_embedding_time=datetime.now())
+                await _update_file_for_run(
+                    session, file_id, effective_run_version,
+                    end_embedding_time=datetime.now(),
                 )
-                await session.execute(stmt)
-                await session.commit()
             else:
                 try:
                     sub_chunks, embeddings = await embed_chunks(chunks)
+                    await assert_run_active(session, file_id, effective_run_version)
                     await submit_to_milvus(sub_chunks, embeddings)
 
-                    stmt = (
-                        update(File)
-                        .where(File.file_id == file_id)
-                        .values(end_embedding_time=datetime.now())
+                    await _update_file_for_run(
+                        session, file_id, effective_run_version,
+                        end_embedding_time=datetime.now(),
                     )
-                    await session.execute(stmt)
-                    await session.commit()
+                except StaleRunError:
+                    raise
                 except Exception as e:
-                    await mark_file_failed(session, file_id, "embedding_failed", e)
+                    await mark_file_failed(
+                        session, file_id, "embedding_failed", e,
+                        run_version=effective_run_version,
+                    )
                     raise
 
             # embedding stage_done 不携带数据，仅作完成信号
@@ -1606,65 +1733,72 @@ async def run_from_stage(
 
         if stage in ("extracting",):
             current_stage = "extracting"
-            stmt = (
-                update(File)
-                .where(File.file_id == file_id)
-                .values(progress="extracting", start_extracting_time=datetime.now(), error=None)
+            await _update_file_for_run(
+                session, file_id, effective_run_version,
+                progress="extracting", start_extracting_time=datetime.now(), error=None,
             )
-            await session.execute(stmt)
-            await session.commit()
 
             await notify_callback(callback_url, file_id, "extracting")
             try:
                 await run_extraction(
-                    file_id, session, callback_url=callback_url, callback_mode=callback_mode
+                    file_id, session, callback_url=callback_url, callback_mode=callback_mode,
+                    **_stage_run_kwargs(effective_snapshot, effective_run_version),
                 )
 
-                stmt = (
-                    update(File)
-                    .where(File.file_id == file_id)
-                    .values(end_extracting_time=datetime.now())
+                await _update_file_for_run(
+                    session, file_id, effective_run_version,
+                    end_extracting_time=datetime.now(),
                 )
-                await session.execute(stmt)
-                await session.commit()
+            except StaleRunError:
+                raise
             except Exception as e:
-                await mark_file_failed(session, file_id, "extracting_failed", e)
+                await mark_file_failed(
+                    session, file_id, "extracting_failed", e,
+                    run_version=effective_run_version,
+                )
                 raise
 
             stage = "analyzing"
 
         if stage in ("analyzing",):
             current_stage = "analyzing"
-            stmt = (
-                update(File)
-                .where(File.file_id == file_id)
-                .values(progress="analyzing", start_analyzing_time=datetime.now(), error=None)
+            await _update_file_for_run(
+                session, file_id, effective_run_version,
+                progress="analyzing", start_analyzing_time=datetime.now(), error=None,
             )
-            await session.execute(stmt)
-            await session.commit()
 
             await notify_callback(callback_url, file_id, "analyzing")
             try:
                 await run_analysis(
-                    file_id, session, callback_url=callback_url, callback_mode=callback_mode
+                    file_id, session, callback_url=callback_url, callback_mode=callback_mode,
+                    **_stage_run_kwargs(effective_snapshot, effective_run_version),
                 )
 
-                stmt = (
-                    update(File)
-                    .where(File.file_id == file_id)
-                    .values(progress="complete", end_analyzing_time=datetime.now())
+                await _update_file_for_run(
+                    session, file_id, effective_run_version,
+                    progress="complete", end_analyzing_time=datetime.now(),
                 )
-                await session.execute(stmt)
-                await session.commit()
+            except StaleRunError:
+                raise
             except Exception as e:
-                await mark_file_failed(session, file_id, "analyzing_failed", e)
+                await mark_file_failed(
+                    session, file_id, "analyzing_failed", e,
+                    run_version=effective_run_version,
+                )
                 raise
 
         await notify_callback(callback_url, file_id, "complete")
         logger.info("从 {} 阶段重新开始完成: {}", stage, file_id)
+    except StaleRunError as e:
+        logger.warning(
+            "执行版本已失效，静默退出重试管线: file_id={}, stage={}, error={}",
+            file_id, current_stage, e,
+        )
+        return
     except asyncio.CancelledError as e:
         await mark_file_failed_with_retry(
-            session, file_id, f"{current_stage}_failed", e
+            session, file_id, f"{current_stage}_failed", e,
+            run_version=effective_run_version,
         )
         raise
     except Exception as e:
@@ -1673,7 +1807,8 @@ async def run_from_stage(
             file_id, current_stage, _format_exception(e),
         )
         await mark_file_failed_with_retry(
-            session, file_id, f"{current_stage}_failed", e
+            session, file_id, f"{current_stage}_failed", e,
+            run_version=effective_run_version,
         )
         await notify_callback(
             callback_url,

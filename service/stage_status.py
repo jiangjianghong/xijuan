@@ -12,7 +12,7 @@ import asyncio
 from typing import Any
 
 from loguru import logger
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from model.database import get_session_factory, rollback_if_broken
@@ -23,11 +23,58 @@ from utils.errors import format_exception
 _FAILURE_STATUS_RETRY_DELAYS = (1, 2, 4)
 
 
+class StaleRunError(RuntimeError):
+    """当前执行版本已失效或文件已被删除，旧执行器必须立即静默退出。"""
+
+    def __init__(
+        self,
+        file_id: str,
+        expected_version: int,
+        actual_version: int | None = None,
+        message: str | None = None,
+    ) -> None:
+        self.file_id = file_id
+        self.expected_version = expected_version
+        self.actual_version = actual_version
+        detail = message or (
+            f"执行版本已失效: file_id={file_id}, expected_run_version={expected_version}, "
+            f"actual_run_version={actual_version}"
+        )
+        super().__init__(detail)
+
+
+async def assert_run_active(
+    session: AsyncSession,
+    file_id: str,
+    run_version: int | None,
+    *,
+    for_update: bool = False,
+) -> int | None:
+    """核对 `files.run_version == run_version`；不存在或不匹配立即抛 `StaleRunError`。
+
+    当 `run_version is None` 时保持向后兼容，直接返回 None。
+    """
+    if run_version is None:
+        return None
+    stmt = select(File.run_version).where(File.file_id == file_id)
+    if for_update:
+        stmt = stmt.with_for_update()
+    actual = (await session.execute(stmt)).scalar_one_or_none()
+    if actual is None or int(actual) != int(run_version):
+        raise StaleRunError(
+            file_id,
+            int(run_version),
+            None if actual is None else int(actual),
+        )
+    return int(actual)
+
+
 async def mark_file_failed(
     session: AsyncSession,
     file_id: str,
     progress: str,
     exc: BaseException,
+    run_version: int | None = None,
     **extra: Any,
 ) -> None:
     """把文件标记为失败态。
@@ -44,16 +91,27 @@ async def mark_file_failed(
         file_id: 文件 ID。
         progress: 目标失败态，如 "extracting_failed"。
         exc: 触发失败的原始异常，其文案写入 files.error。
+        run_version: 可选执行版本栅栏；传入后仅在版本仍匹配时才写失败态。
         **extra: 需要一并写入 files 的其他列。
     """
     try:
         await rollback_if_broken(session)
-        await session.execute(
+        conditions = [File.file_id == file_id]
+        if run_version is not None:
+            conditions.append(File.run_version == int(run_version))
+        result = await session.execute(
             update(File)
-            .where(File.file_id == file_id)
+            .where(*conditions)
             .values(progress=progress, error=format_exception(exc), **extra)
         )
         await session.commit()
+        if run_version is not None and (getattr(result, "rowcount", None) == 0):
+            logger.warning(
+                "忽略过期执行版本的失败状态写入: file_id={}, progress={}, run_version={}",
+                file_id,
+                progress,
+                run_version,
+            )
     except Exception as mark_exc:
         logger.error(
             "标记失败态失败（不影响原始异常上抛）: file_id={}, progress={}, error={}",
@@ -68,6 +126,7 @@ async def mark_file_failed_with_retry(
     file_id: str,
     progress: str,
     exc: BaseException,
+    run_version: int | None = None,
     **extra: Any,
 ) -> bool:
     """使用独立会话写失败状态；首次失败后按 1/2/4 秒间隔最多重试三次。"""
@@ -82,15 +141,26 @@ async def mark_file_failed_with_retry(
             )
 
     failure_message = format_exception(exc)
+    conditions = [File.file_id == file_id]
+    if run_version is not None:
+        conditions.append(File.run_version == int(run_version))
     for attempt in range(len(_FAILURE_STATUS_RETRY_DELAYS) + 1):
         try:
             async with get_session_factory()() as retry_session:
-                await retry_session.execute(
+                result = await retry_session.execute(
                     update(File)
-                    .where(File.file_id == file_id)
+                    .where(*conditions)
                     .values(progress=progress, error=failure_message, **extra)
                 )
                 await retry_session.commit()
+            if run_version is not None and (getattr(result, "rowcount", None) == 0):
+                logger.warning(
+                    "忽略过期执行版本的失败状态重试写入: file_id={}, progress={}, run_version={}",
+                    file_id,
+                    progress,
+                    run_version,
+                )
+                return False
             if attempt:
                 logger.info(
                     "失败状态重试写入成功: file_id={}, progress={}, attempt={}",

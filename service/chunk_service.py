@@ -9,6 +9,7 @@ from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from model.tables import FileChunk
+from service.stage_status import assert_run_active
 from utils.config import get_config
 from utils.file_utils import generate_chunk_id
 from utils.page_mapping import lookup_page_num
@@ -405,15 +406,25 @@ async def chunk_content(
     return result
 
 
-async def save_chunks(chunks: List[Dict], session: AsyncSession) -> None:
-    """将分块信息批量存入 file_chunk 表。
+async def save_chunks(
+    chunks: List[Dict],
+    session: AsyncSession,
+    *,
+    run_version: int | None = None,
+) -> None:
+    """将分块信息批量存入 file_chunk 表（带可选执行版本栅栏，防删除后回写孤儿）。
 
     Args:
         chunks: 分块列表。
         session: 数据库会话。
+        run_version: 可选执行版本栅栏。
     """
     if not chunks:
         return
+
+    if run_version is not None:
+        for fid in sorted({str(c["file_id"]) for c in chunks}):
+            await assert_run_active(session, fid, run_version, for_update=True)
 
     for chunk_data in chunks:
         file_chunk = FileChunk(

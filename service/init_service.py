@@ -24,7 +24,7 @@ from utils.milvus_client import MilvusClient
 
 
 # 数据库 schema 版本与初始化锁配置
-CURRENT_SCHEMA_VERSION = 4
+CURRENT_SCHEMA_VERSION = 5
 SCHEMA_VERSION_META_KEY = "schema_version"
 SCHEMA_INIT_LOCK_NAME = "xijuan_schema_init"
 SCHEMA_INIT_LOCK_TIMEOUT = 30
@@ -115,6 +115,9 @@ _COLUMN_MIGRATIONS: list[tuple[str, str, str]] = [
     ("files", "lease_expires_at", "DATETIME NULL"),
     ("files", "run_version", "BIGINT NOT NULL DEFAULT 0"),
     ("files", "parsing_substage", "VARCHAR(32) NULL"),
+    # Bug 14：结果表执行版本隔离列
+    ("extraction_result", "run_version", "BIGINT NOT NULL DEFAULT 0"),
+    ("analysis_result", "run_version", "BIGINT NOT NULL DEFAULT 0"),
 ]
 
 # ENUM 扩展迁移清单：(表名, 列名, 必须包含的枚举字面量, 目标列定义, 日志说明)

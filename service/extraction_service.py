@@ -32,6 +32,7 @@ from service.extraction_snapshot import (
 from service.bm25_search import search_bm25
 from service.file_vector_index import FileVectorIndex, select_parent_hits
 from service.match_prompts import build_section_match_prompt, build_table_match_prompt
+from service.stage_status import StaleRunError, assert_run_active
 from service.vl_service._common import append_reason_first_output_instruction
 from service.search_ranking import compute_keyword_weights, rank_and_truncate
 from service.search_merge import merge_keyword_spans
@@ -3769,6 +3770,8 @@ async def _iter_extraction_results(
     basic_count: int,
     task_limit: int,
     global_limit: int,
+    *,
+    run_version: Optional[int] = None,
 ) -> AsyncIterator[Dict[str, Any]]:
     """两阶段并发执行字段提取，按完成顺序产出统一的结果 item。
 
@@ -3821,6 +3824,7 @@ async def _iter_extraction_results(
                     item = await _persist_field_computation(
                         file_id, session, computation, snapshot, total,
                         field_values, field_source_pages, field_pages_from,
+                        run_version=run_version,
                     )
                     yield item
 
@@ -3886,6 +3890,8 @@ async def _persist_field_computation(
     field_values: Dict[str, str],
     field_source_pages: Dict[str, Optional[List[int]]],
     field_pages_from: Dict[str, str],
+    *,
+    run_version: Optional[int] = None,
 ) -> Dict[str, Any]:
     """把一个字段的计算结果落库，并组装对外 item。仅在主协程调用。"""
     if not computation.success:
@@ -3893,6 +3899,9 @@ async def _persist_field_computation(
         # PendingRollbackError，把单字段失败放大成整个文件卡死（2026-07-28 线上事故）。
         # 只在真坏掉时回滚：无谓 rollback 会 expire field 等 ORM 对象。
         await rollback_if_broken(session)
+
+    # 在同一写事务内锁定并校验执行版本，防止删除或新任务接管后回写孤儿/旧结果
+    await assert_run_active(session, file_id, run_version, for_update=True)
 
     item = _format_field_computation(
         computation,
@@ -3916,6 +3925,8 @@ async def _persist_field_computation(
         existing.source_refs = computation.source_refs
         existing.model_pages = computation.model_pages or None
         existing.token_usage = computation.token_usage
+        if run_version is not None:
+            existing.run_version = int(run_version)
     else:
         session.add(
             ExtractionResult(
@@ -3927,6 +3938,7 @@ async def _persist_field_computation(
                 source_refs=computation.source_refs,
                 model_pages=computation.model_pages or None,
                 token_usage=computation.token_usage,
+                run_version=int(run_version) if run_version is not None else 0,
             )
         )
 
@@ -3996,6 +4008,9 @@ async def run_extraction(
     session: AsyncSession,
     callback_url: Optional[str] = None,
     callback_mode: Optional[str] = None,
+    *,
+    config_snapshot: Optional[Dict[str, Any]] = None,
+    run_version: Optional[int] = None,
 ) -> None:
     """执行文件的完整字段提取流程。
 
@@ -4017,14 +4032,24 @@ async def run_extraction(
 
     # 读取文件归属类型
     file_row = (await session.execute(select(File).where(File.file_id == file_id))).scalar_one_or_none()
+    if run_version is not None:
+        if file_row is None:
+            raise StaleRunError(file_id, int(run_version), None)
+        actual_ver = getattr(file_row, "run_version", None)
+        if actual_ver is not None and int(actual_ver) != int(run_version):
+            raise StaleRunError(file_id, int(run_version), int(actual_ver))
     type_id = (file_row.type_id if file_row else None) or "default"
     input_params = (file_row.input_params if file_row else None) or {}
 
-    config_snapshot = getattr(file_row, "config_snapshot", None) if file_row else None
-    if config_snapshot is not None and "fields" in config_snapshot:
+    effective_snapshot = (
+        config_snapshot
+        if config_snapshot is not None
+        else (getattr(file_row, "config_snapshot", None) if file_row else None)
+    )
+    if effective_snapshot is not None and "fields" in effective_snapshot:
         all_fields = [
             SimpleNamespace(**item)
-            for item in config_snapshot.get("fields", [])
+            for item in effective_snapshot.get("fields", [])
             if item.get("enabled", 1) == 1
         ]
         all_fields.sort(key=lambda item: (item.priority or 0, item.field_id))
@@ -4063,6 +4088,7 @@ async def run_extraction(
         len(basic_fields),
         app_cfg.concurrency.task_extraction,
         app_cfg.concurrency.global_extraction,
+        run_version=run_version,
     ):
         if item["success"]:
             succeeded += 1
@@ -4091,7 +4117,13 @@ async def run_extraction(
     logger.info("字段提取完成: {}", file_id)
 
 
-async def run_extraction_stream(file_id: str, session: AsyncSession):
+async def run_extraction_stream(
+    file_id: str,
+    session: AsyncSession,
+    *,
+    config_snapshot: Optional[Dict[str, Any]] = None,
+    run_version: Optional[int] = None,
+):
     """流式执行文件的完整字段提取流程，每提取完一个字段 yield 一次结果。
 
     1. 获取所有 enabled=1 的 extraction_field，按 priority 排序
@@ -4110,14 +4142,24 @@ async def run_extraction_stream(file_id: str, session: AsyncSession):
 
     # 读取文件归属类型
     file_row = (await session.execute(select(File).where(File.file_id == file_id))).scalar_one_or_none()
+    if run_version is not None:
+        if file_row is None:
+            raise StaleRunError(file_id, int(run_version), None)
+        actual_ver = getattr(file_row, "run_version", None)
+        if actual_ver is not None and int(actual_ver) != int(run_version):
+            raise StaleRunError(file_id, int(run_version), int(actual_ver))
     type_id = (file_row.type_id if file_row else None) or "default"
     input_params = (file_row.input_params if file_row else None) or {}
 
-    config_snapshot = getattr(file_row, "config_snapshot", None) if file_row else None
-    if config_snapshot is not None and "fields" in config_snapshot:
+    effective_snapshot = (
+        config_snapshot
+        if config_snapshot is not None
+        else (getattr(file_row, "config_snapshot", None) if file_row else None)
+    )
+    if effective_snapshot is not None and "fields" in effective_snapshot:
         all_fields = [
             SimpleNamespace(**item)
-            for item in config_snapshot.get("fields", [])
+            for item in effective_snapshot.get("fields", [])
             if item.get("enabled", 1) == 1
         ]
         all_fields.sort(key=lambda item: (item.priority or 0, item.field_id))
@@ -4150,6 +4192,7 @@ async def run_extraction_stream(file_id: str, session: AsyncSession):
         len(basic_fields),
         app_cfg.concurrency.task_extraction,
         app_cfg.concurrency.global_extraction,
+        run_version=run_version,
     ):
         # 流式对外契约用 extracted_value / current，与 run_extraction 的
         # value / index 不同，此处做键名映射，不改变语义

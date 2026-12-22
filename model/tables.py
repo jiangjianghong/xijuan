@@ -484,6 +484,10 @@ class ExtractionResult(Base):
     # 读取一律走 read_model_pages() 兼容，不要直读本列。
     model_pages: Mapped[list | None] = mapped_column(JSON, nullable=True)
     token_usage: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # Bug 14：执行版本隔离列（与 files.run_version 对齐，避免旧执行器覆盖新结果）
+    run_version: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
 
 
 # ── 9. analysis_result 表 ───────────────────────────────────
@@ -501,6 +505,10 @@ class AnalysisResult(Base):
     reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     source_refs: Mapped[dict | None] = mapped_column(JSON, nullable=True)  # 依赖字段的参考块
     token_usage: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # Bug 14：执行版本隔离列（与 files.run_version 对齐，避免旧执行器覆盖新结果）
+    run_version: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
 
 
 # ── 10. pending_cleanup 表 ──────────────────────────────────

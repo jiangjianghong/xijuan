@@ -20,6 +20,7 @@ from service.extraction_service import (
     build_temporary_extraction_plan,
     iter_temporary_extraction_results,
 )
+from service.stage_status import StaleRunError, assert_run_active
 from utils.callback import is_simple_callback, notify_callback
 from utils.config import get_config
 from utils.model_config import resolve_model_config, with_model_config
@@ -670,21 +671,34 @@ async def execute_custom(
 async def _load_file_analysis_context(
     file_id: str,
     session: AsyncSession,
+    *,
+    config_snapshot: Optional[Dict[str, Any]] = None,
+    run_version: Optional[int] = None,
 ) -> tuple[list[FileRuleSnapshot], dict[str, str], dict[str, dict], dict[str, str]]:
     file_row = (
         await session.execute(select(File).where(File.file_id == file_id))
     ).scalar_one_or_none()
+    if run_version is not None:
+        if file_row is None:
+            raise StaleRunError(file_id, int(run_version), None)
+        actual_ver = getattr(file_row, "run_version", None)
+        if actual_ver is not None and int(actual_ver) != int(run_version):
+            raise StaleRunError(file_id, int(run_version), int(actual_ver))
     type_id = (file_row.type_id if file_row else None) or "default"
     # 提交时传入的入参快照，用于渲染规则里的 <param> 占位符
     input_params = dict(getattr(file_row, "input_params", None) or {})
 
-    config_snapshot = getattr(file_row, "config_snapshot", None) if file_row else None
-    if config_snapshot is not None and "rules" in config_snapshot:
+    effective_snapshot = (
+        config_snapshot
+        if config_snapshot is not None
+        else (getattr(file_row, "config_snapshot", None) if file_row else None)
+    )
+    if effective_snapshot is not None and "rules" in effective_snapshot:
         from types import SimpleNamespace
 
         selected_rules = [
             SimpleNamespace(**item)
-            for item in config_snapshot.get("rules", [])
+            for item in effective_snapshot.get("rules", [])
             if item.get("enabled", 1) == 1
         ]
         selected_rules.sort(key=lambda rule: (rule.priority or 0, rule.rule_id))
@@ -717,7 +731,11 @@ async def _persist_file_computation(
     file_id: str,
     item: FileRuleComputation,
     session: AsyncSession,
+    *,
+    run_version: Optional[int] = None,
 ) -> None:
+    # 同一写事务内锁定并校验执行版本，防止删除或新任务接管后回写孤儿/旧结果
+    await assert_run_active(session, file_id, run_version, for_update=True)
     existing = (
         await session.execute(
             select(AnalysisResult).where(
@@ -734,10 +752,14 @@ async def _persist_file_computation(
         "source_refs": item.source_refs,
         "token_usage": item.token_usage,
     }
+    if run_version is not None:
+        values["run_version"] = int(run_version)
     if existing:
         for key, value in values.items():
             setattr(existing, key, value)
     else:
+        if run_version is None:
+            values["run_version"] = 0
         session.add(
             AnalysisResult(
                 file_id=file_id,
@@ -752,10 +774,17 @@ async def _persist_file_computation_safely(
     file_id: str,
     item: FileRuleComputation,
     session: AsyncSession,
+    *,
+    run_version: Optional[int] = None,
 ) -> FileRuleComputation:
     try:
-        await _persist_file_computation(file_id, item, session)
+        await _persist_file_computation(
+            file_id, item, session, run_version=run_version
+        )
         return item
+    except StaleRunError:
+        await rollback_if_broken(session)
+        raise
     except Exception as exc:
         logger.error("分析结果落库失败: rule_id={}, error={}", item.rule_id, exc)
         await rollback_if_broken(session)
@@ -767,7 +796,12 @@ async def _persist_file_computation_safely(
             success=False,
         )
         try:
-            await _persist_file_computation(file_id, failed, session)
+            await _persist_file_computation(
+                file_id, failed, session, run_version=run_version
+            )
+        except StaleRunError:
+            await rollback_if_broken(session)
+            raise
         except Exception as retry_exc:
             logger.error(
                 "失败结果落库失败: rule_id={}, error={}",
@@ -825,6 +859,9 @@ async def run_analysis(
     session: AsyncSession,
     callback_url: Optional[str] = None,
     callback_mode: Optional[str] = None,
+    *,
+    config_snapshot: Optional[Dict[str, Any]] = None,
+    run_version: Optional[int] = None,
 ) -> None:
     """并发计算文件规则，并按配置顺序落库和发送回调。
 
@@ -834,6 +871,8 @@ async def run_analysis(
     rules, field_values, field_source_refs, input_params = await _load_file_analysis_context(
         file_id,
         session,
+        config_snapshot=config_snapshot,
+        run_version=run_version,
     )
     computed = await _compute_file_rules(
         file_id,
@@ -851,6 +890,7 @@ async def run_analysis(
             file_id,
             computation,
             session,
+            run_version=run_version,
         )
         outward = _callback_item(settled, index, total)
         aggregated.append(outward)
@@ -863,9 +903,14 @@ async def run_analysis(
                 data=outward,
             )
 
-    await session.execute(
-        update(File).where(File.file_id == file_id).values(progress="complete")
+    complete_conds = [File.file_id == file_id]
+    if run_version is not None:
+        complete_conds.append(File.run_version == int(run_version))
+    complete_res = await session.execute(
+        update(File).where(*complete_conds).values(progress="complete")
     )
+    if run_version is not None and (getattr(complete_res, "rowcount", None) == 0):
+        await assert_run_active(session, file_id, run_version)
     await session.commit()
     succeeded = sum(bool(item["success"]) for item in aggregated)
     await notify_callback(
@@ -883,12 +928,20 @@ async def run_analysis(
     logger.info("逻辑分析完成: {}", file_id)
 
 
-async def run_analysis_stream(file_id: str, session: AsyncSession):
+async def run_analysis_stream(
+    file_id: str,
+    session: AsyncSession,
+    *,
+    config_snapshot: Optional[Dict[str, Any]] = None,
+    run_version: Optional[int] = None,
+):
     """并发计算文件规则，并按配置顺序落库和流式输出。"""
     logger.info("开始流式逻辑分析: {}", file_id)
     rules, field_values, field_source_refs, input_params = await _load_file_analysis_context(
         file_id,
         session,
+        config_snapshot=config_snapshot,
+        run_version=run_version,
     )
     computed = await _compute_file_rules(
         file_id,
@@ -904,12 +957,18 @@ async def run_analysis_stream(file_id: str, session: AsyncSession):
             file_id,
             computation,
             session,
+            run_version=run_version,
         )
         yield _stream_item(settled, index, total)
 
-    await session.execute(
-        update(File).where(File.file_id == file_id).values(progress="complete")
+    complete_conds = [File.file_id == file_id]
+    if run_version is not None:
+        complete_conds.append(File.run_version == int(run_version))
+    complete_res = await session.execute(
+        update(File).where(*complete_conds).values(progress="complete")
     )
+    if run_version is not None and (getattr(complete_res, "rowcount", None) == 0):
+        await assert_run_active(session, file_id, run_version)
     await session.commit()
     logger.info("流式逻辑分析完成: {}", file_id)
 

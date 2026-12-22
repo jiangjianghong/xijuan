@@ -37,6 +37,8 @@ _ING_TO_FAILED: dict[str, str] = {
     "analyzing": "analyzing_failed",
 }
 _VALID_RETRY_STAGES: frozenset[str] = frozenset(_ING_TO_FAILED.keys())
+# 处于排队或任意执行中阶段（用于同文件并发互斥与删除保护）
+ACTIVE_LEASE_STAGES: frozenset[str] = _VALID_RETRY_STAGES | {"queued"}
 
 # 历史旧状态名归一化（仅针对确实需回收的过期/无租约行处理）
 _LEGACY_STATUS_MAPPING: dict[str, str] = {
@@ -152,16 +154,50 @@ async def renew_file_lease(
     return bool((result.rowcount or 0) > 0)
 
 
+async def is_file_lease_active(
+    session: AsyncSession,
+    file_id: str,
+    *,
+    progress: str | None = None,
+    lease_expires_at: datetime | None = None,
+) -> bool:
+    """判定文件是否处于活跃未过期执行租约中。
+
+    MySQL 环境下统一使用数据库端 `NOW()` 比较，避免宿主机时钟漂移。
+    """
+    if progress is not None and progress not in ACTIVE_LEASE_STAGES:
+        return False
+    if lease_expires_at is None:
+        return False
+    if _is_sqlite_session(session):
+        return lease_expires_at >= datetime.now()
+    row = (
+        await session.execute(
+            select(File.file_id).where(
+                File.file_id == file_id,
+                File.progress.in_(tuple(ACTIVE_LEASE_STAGES)),
+                File.lease_expires_at.is_not(None),
+                File.lease_expires_at >= text("NOW()"),
+            )
+        )
+    ).scalar_one_or_none()
+    return row is not None
+
+
 async def release_file_lease(
     session: AsyncSession,
     file_id: str,
     *,
     owner: str = INSTANCE_ID,
+    run_version: int | None = None,
 ) -> bool:
-    """释放当前持有者的文件租约。"""
+    """释放当前持有者（及匹配运行版本）的文件租约。"""
+    conditions = [File.file_id == file_id, File.lease_owner == owner]
+    if run_version is not None:
+        conditions.append(File.run_version == int(run_version))
     stmt = (
         update(File)
-        .where(File.file_id == file_id, File.lease_owner == owner)
+        .where(*conditions)
         .values(lease_owner=None, lease_expires_at=None)
     )
     result = await session.execute(stmt)

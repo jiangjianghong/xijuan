@@ -17,7 +17,7 @@ from model.database import get_session_factory
 from model.tables import File, FileContent
 from service.mineru_client import MineruTaskTerminalError, parse_pdf
 from service.fast_parse_service import parse_pdf_fast_for_pipeline
-from service.stage_status import mark_file_failed
+from service.stage_status import StaleRunError, assert_run_active, mark_file_failed
 from service.type_config_service import get_file_type_runtime_config, resolve_effective_parser
 from utils.config import get_config
 from utils.concurrency import get_limiter
@@ -86,8 +86,11 @@ async def _save_file_content_once(
     session: AsyncSession,
     middle_json: Optional[str],
     page_mapping: Optional[List],
+    *,
+    run_version: int | None = None,
 ) -> None:
-    """在一个会话中完成 file_content 的幂等更新/插入。"""
+    """在一个会话中完成 file_content 的幂等更新/插入（带可选执行版本栅栏）。"""
+    await assert_run_active(session, file_id, run_version, for_update=True)
     result = await session.execute(
         select(FileContent).where(FileContent.file_id == file_id)
     )
@@ -117,6 +120,7 @@ async def parse_file(
     session: AsyncSession,
     parser: Optional[str] = None,
     on_progress: Optional[Callable[[str, str], Any]] = None,
+    run_version: int | None = None,
 ) -> Tuple[str, str]:
     """调用 MinerU 或 PyMuPDF 解析文件，返回 Markdown 内容和 middle_json。"""
     logger.info("开始解析文件: {}", file_id)
@@ -170,12 +174,17 @@ async def parse_file(
         if not is_mineru_async:
             parsing_values["mineru_task_id"] = None
 
+        conditions = [File.file_id == file_id]
+        if run_version is not None:
+            conditions.append(File.run_version == int(run_version))
         stmt = (
             update(File)
-            .where(File.file_id == file_id)
+            .where(*conditions)
             .values(**parsing_values)
         )
-        await session.execute(stmt)
+        res = await session.execute(stmt)
+        if run_version is not None and (getattr(res, "rowcount", None) == 0):
+            await assert_run_active(session, file_id, run_version)
         await session.commit()
 
         if type_cfg.max_parse_pages:
@@ -203,11 +212,16 @@ async def parse_file(
                 )
         elif is_mineru_async:
             async def _save_mineru_task_id(task_id: str) -> None:
-                await session.execute(
+                task_conditions = [File.file_id == file_id]
+                if run_version is not None:
+                    task_conditions.append(File.run_version == int(run_version))
+                res = await session.execute(
                     update(File)
-                    .where(File.file_id == file_id)
+                    .where(*task_conditions)
                     .values(mineru_task_id=task_id)
                 )
+                if run_version is not None and (getattr(res, "rowcount", None) == 0):
+                    await assert_run_active(session, file_id, run_version)
                 await session.commit()
 
             # 解析请求独立限流；排队、提交与轮询期间均不占用数据库连接，取回结果后释放令牌。
@@ -242,12 +256,17 @@ async def parse_file(
             content = result["md_content"]
             middle_json_str = result["middle_json"]
 
+        end_conditions = [File.file_id == file_id]
+        if run_version is not None:
+            end_conditions.append(File.run_version == int(run_version))
         stmt = (
             update(File)
-            .where(File.file_id == file_id)
+            .where(*end_conditions)
             .values(end_parsing_time=datetime.now(), mineru_task_id=None)
         )
-        await session.execute(stmt)
+        res = await session.execute(stmt)
+        if run_version is not None and (getattr(res, "rowcount", None) == 0):
+            await assert_run_active(session, file_id, run_version)
         await session.commit()
 
         logger.info(
@@ -258,12 +277,17 @@ async def parse_file(
         )
         return content, middle_json_str
 
+    except StaleRunError:
+        raise
     except Exception as e:
         if isinstance(e, MineruTaskTerminalError):
             try:
+                clear_conditions = [File.file_id == file_id]
+                if run_version is not None:
+                    clear_conditions.append(File.run_version == int(run_version))
                 await session.execute(
                     update(File)
-                    .where(File.file_id == file_id)
+                    .where(*clear_conditions)
                     .values(mineru_task_id=None)
                 )
                 await session.commit()
@@ -273,7 +297,9 @@ async def parse_file(
                     file_id,
                     clear_exc,
                 )
-        await mark_file_failed(session, file_id, "parsing_failed", e)
+        await mark_file_failed(
+            session, file_id, "parsing_failed", e, run_version=run_version
+        )
         logger.error("文件解析失败: {}, 错误: {}", file_id, e)
         raise
 
@@ -284,6 +310,8 @@ async def save_file_content(
     session: AsyncSession,
     middle_json: Optional[str] = None,
     page_mapping: Optional[List] = None,
+    *,
+    run_version: int | None = None,
 ) -> None:
     """将解析结果存入 ``file_content`` 表。
 
@@ -313,7 +341,8 @@ async def save_file_content(
 
     try:
         await _save_file_content_once(
-            file_id, content, session, middle_json, page_mapping
+            file_id, content, session, middle_json, page_mapping,
+            run_version=run_version,
         )
     except Exception as first_exc:
         if not _is_mysql_connection_loss(first_exc):
@@ -357,6 +386,7 @@ async def save_file_content(
                         retry_session,
                         middle_json,
                         page_mapping,
+                        run_version=run_version,
                     )
                 logger.warning(
                     "file_content 写入因 MySQL 连接断开后重试成功: file_id={}, "

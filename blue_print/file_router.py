@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, BackgroundTasks, Body, Depends, Form, HTTPException, Query, Request, UploadFile, File
 from fastapi.responses import FileResponse, StreamingResponse
 from loguru import logger
-from sqlalchemy import case, delete, func, select, text, tuple_
+from sqlalchemy import case, delete, func, select, text, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from logs import log_context
@@ -59,6 +59,14 @@ from service.cleanup_service import (
     record_pending_cleanups,
 )
 from service.invocation_log_service import new_log_id, track_file_call
+from service.lease_service import (
+    ACTIVE_LEASE_STAGES,
+    INSTANCE_ID,
+    build_lease_expiry_expr,
+    is_file_lease_active,
+    release_file_lease,
+    resolve_lease_ttl,
+)
 from service.file_context_service import query_file_context
 from service.pipeline_service import run_from_stage, run_from_stage_stream, run_pipeline, run_pipeline_stream
 from service.config_version_service import (
@@ -88,6 +96,45 @@ from utils.model_config import (
 )
 
 router = APIRouter(prefix="/file", tags=["file"])
+
+# 进程内活跃管线任务登记表（仅用于本机 force=true 删除时快速取消；跨实例一致性由 DB run_version 与 lease 保障）
+active_pipeline_tasks: Dict[str, asyncio.Task[Any]] = {}
+
+
+def _register_active_task(file_id: str) -> asyncio.Task[Any] | None:
+    task = asyncio.current_task()
+    if task is not None:
+        active_pipeline_tasks[file_id] = task
+    return task
+
+
+def _unregister_active_task(file_id: str, task: asyncio.Task[Any] | None) -> None:
+    if task is not None and active_pipeline_tasks.get(file_id) is task:
+        active_pipeline_tasks.pop(file_id, None)
+
+
+def _cancel_active_task(file_id: str) -> bool:
+    task = active_pipeline_tasks.get(file_id)
+    if task is not None and not task.done():
+        task.cancel()
+        return True
+    return False
+
+
+async def _release_lease_safely(file_id: str, run_version: int) -> None:
+    """在执行器退出时安全释放本轮租约（仅匹配 owner 与 run_version）。"""
+    try:
+        async with get_session_factory()() as s:
+            await release_file_lease(
+                s, file_id, owner=INSTANCE_ID, run_version=run_version
+            )
+    except Exception as exc:
+        logger.debug(
+            "释放文件租约失败（可忽略，等待 TTL 回收）: file_id={}, run_version={}, error={}",
+            file_id,
+            run_version,
+            exc,
+        )
 
 
 # ─────────────────────────────────────────────────────────────
@@ -591,14 +638,29 @@ async def batch_delete_files(
         try:
             async with session_factory() as s:
                 try:
-                    exists = (
+                    file_row = (
                         await s.execute(
-                            select(FileModel.file_id)
+                            select(FileModel)
                             .where(FileModel.file_id == file_id)
                             .with_for_update()
                         )
                     ).scalar_one_or_none()
-                    if not exists:
+                    if not file_row:
+                        await s.rollback()
+                        failed_ids.append(file_id)
+                        continue
+                    if await is_file_lease_active(
+                        s,
+                        file_id,
+                        progress=getattr(file_row, "progress", None),
+                        lease_expires_at=getattr(file_row, "lease_expires_at", None),
+                    ):
+                        with log_context(file_id=file_id):
+                            logger.warning(
+                                "批量删除拒绝在途活跃文件: file_id={}, progress={}",
+                                file_id,
+                                getattr(file_row, "progress", None),
+                            )
                         await s.rollback()
                         failed_ids.append(file_id)
                         continue
@@ -1033,21 +1095,59 @@ async def delete_file(
     file_id: str,
     background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
+    force: bool = Query(
+        False,
+        description="为 true 时强制递增/作废 run_version、取消本进程活跃任务并删除文件",
+    ),
 ):
     """删除文件及所有关联数据。
 
-    MySQL 关联表立刻删完并提交;Milvus 向量与持久化 PDF 走后台
-    清理,接口立即返回——前端列表轮询不会被 Milvus 调用阻塞。
+    若文件处于未过期活跃租约中：默认返回 HTTP 409 Conflict；
+    传入 `force=true` 时递增/作废 `run_version`、删除 DB 数据并取消本进程活跃任务。
+    MySQL 关联表立刻删完并提交；Milvus 向量与持久化 PDF 走后台清理。
     """
-    stmt = select(FileModel.file_id).where(FileModel.file_id == file_id)
+    stmt = (
+        select(FileModel)
+        .where(FileModel.file_id == file_id)
+        .with_for_update()
+    )
     result = await db.execute(stmt)
-    exists = result.scalar_one_or_none()
+    file_row = result.scalar_one_or_none()
 
-    if not exists:
+    if not file_row:
         raise HTTPException(status_code=404, detail="文件不存在")
+
+    current_progress = getattr(file_row, "progress", None)
+    current_run_version = int(getattr(file_row, "run_version", 0) or 0)
+    is_active = await is_file_lease_active(
+        db,
+        file_id,
+        progress=current_progress,
+        lease_expires_at=getattr(file_row, "lease_expires_at", None),
+    )
+    if is_active and not force:
+        await db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"文件当前正在执行 {current_progress or ''} 阶段，"
+                "默认拒绝删除；如需强制删除请传入 force=true"
+            ),
+        )
+
+    if is_active and force:
+        new_ver = current_run_version + 1
+        await db.execute(
+            update(FileModel)
+            .where(FileModel.file_id == file_id)
+            .values(run_version=new_ver)
+        )
 
     await _delete_file_rows(db, file_id)
     await db.commit()
+
+    if force:
+        _cancel_active_task(file_id)
 
     background_tasks.add_task(cleanup_deleted_files_batch, [file_id])
 
@@ -1090,18 +1190,40 @@ async def retry_file(
         request_model_config = validate_model_config(model_config_body)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    # 短事务完成校验与配置快照更新，返回 StreamingResponse 前即释放连接
+    # 短事务内 FOR UPDATE 抢占执行权：冲突 409 → 先验前置条件 → 递增 run_version / 写入租约与快照
     from model.database import get_session_factory
 
     session_factory = get_session_factory()
     async with session_factory() as db:
-        # 检查文件是否存在
-        stmt = select(FileModel).where(FileModel.file_id == file_id)
+        # 锁定文件行并检查是否存在
+        stmt = (
+            select(FileModel)
+            .where(FileModel.file_id == file_id)
+            .with_for_update()
+        )
         result = await db.execute(stmt)
         file_record = result.scalar_one_or_none()
 
         if not file_record:
             raise HTTPException(status_code=404, detail="文件不存在")
+
+        old_progress = getattr(file_record, "progress", None)
+        current_run_version = int(getattr(file_record, "run_version", 0) or 0)
+        if await is_file_lease_active(
+            db,
+            file_id,
+            progress=old_progress,
+            lease_expires_at=getattr(file_record, "lease_expires_at", None),
+        ):
+            await db.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"文件当前正在执行 {old_progress} 阶段"
+                    f"（run_version={current_run_version}），请等待完成或稍后重试"
+                ),
+            )
+
         type_id = file_record.type_id or "default"
         # 提前取成普通字符串：后台任务里请求会话已关闭，再读 ORM 属性会 detached
         file_name = file_record.file_name or ""
@@ -1115,6 +1237,7 @@ async def retry_file(
 
         valid_stages = ("parsing", "tableing", "chunking", "embedding", "extracting", "analyzing")
         if stage not in valid_stages:
+            await db.rollback()
             raise HTTPException(
                 status_code=400,
                 detail=f"无效的阶段: {stage}，有效值: {valid_stages}",
@@ -1123,18 +1246,26 @@ async def retry_file(
         try:
             requested_parser = normalize_parser(parser)
         except ValueError as exc:
+            await db.rollback()
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         if stage != "parsing" and requested_parser is not None:
+            await db.rollback()
             raise HTTPException(
                 status_code=400,
                 detail="仅重试 parsing 阶段时支持指定或切换 parser",
             )
 
+        # 前置校验必须在任何状态变更/数据修改之前完成
         effective_parser = None
         if stage == "parsing":
             from utils import vl_client as _vl_client_for_retry
-            if not _vl_client_for_retry.pdf_path(file_id).exists():
+
+            pdf_exists = _vl_client_for_retry.pdf_path(file_id).exists()
+            raw_task_id = getattr(file_record, "mineru_task_id", None)
+            has_mineru_task = isinstance(raw_task_id, str) and bool(raw_task_id.strip())
+            if not pdf_exists and not has_mineru_task:
+                await db.rollback()
                 raise HTTPException(
                     status_code=400,
                     detail="原始 PDF 文件不存在或已过期清理，无法重新解析，请重新上传",
@@ -1146,7 +1277,30 @@ async def retry_file(
                 requested_parser or getattr(file_record, "parser", None),
                 type_default_parser,
             )
-            file_record.parser = effective_parser
+        elif stage in ("tableing", "chunking"):
+            has_content = (
+                await db.execute(
+                    select(FileContent.file_id).where(FileContent.file_id == file_id).limit(1)
+                )
+            ).scalar_one_or_none()
+            if not has_content:
+                await db.rollback()
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"缺少文件内容，无法从 {stage} 阶段开始重试",
+                )
+        elif stage == "embedding":
+            has_chunk = (
+                await db.execute(
+                    select(FileChunk.chunk_id).where(FileChunk.file_id == file_id).limit(1)
+                )
+            ).scalar_one_or_none()
+            if not has_chunk:
+                await db.rollback()
+                raise HTTPException(
+                    status_code=400,
+                    detail="缺少分块数据，无法从 embedding 阶段开始重试",
+                )
 
         try:
             if stage == "analyzing":
@@ -1162,7 +1316,22 @@ async def retry_file(
                     db, type_id, field_versions_body, rule_versions_body
                 )
         except ConfigVersionError as exc:
+            await db.rollback()
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        # 全部校验通过后，同一事务递增 run_version、记录 retry_from_stage、保护 last_stable_progress 并认领租约
+        new_run_version = current_run_version + 1
+        file_record.run_version = new_run_version
+        file_record.retry_from_stage = stage
+        if old_progress and old_progress not in ACTIVE_LEASE_STAGES:
+            file_record.last_stable_progress = old_progress
+        file_record.progress = "queued"
+        file_record.error = None
+        file_record.lease_owner = INSTANCE_ID
+        file_record.lease_expires_at = build_lease_expiry_expr(db, resolve_lease_ttl())
+        if stage == "parsing" and effective_parser is not None:
+            file_record.parser = effective_parser
+        # 保留 files.config_snapshot 兼容详情查询接口；执行器直接使用本轮冻结快照 config_snapshot
         file_record.config_snapshot = config_snapshot
         await db.commit()
 
@@ -1184,16 +1353,23 @@ async def retry_file(
         async def _retry_stream_generator():
             from model.database import get_session_factory
 
-            with log_context(file_id=file_id, type_id=type_id):
-                async with pipeline_slot(file_id, file_name=file_name):
-                    session_factory = get_session_factory()
-                    async with session_factory() as session:
-                        async with track_file_call(log_id, file_id, session):
-                            async for event in run_from_stage_stream(
-                                file_id, stage, session, parser=effective_parser,
-                                **({"model_config": request_model_config} if request_model_config is not None else {}),
-                            ):
-                                yield event
+            task = _register_active_task(file_id)
+            try:
+                with log_context(file_id=file_id, type_id=type_id):
+                    async with pipeline_slot(file_id, file_name=file_name):
+                        session_factory = get_session_factory()
+                        async with session_factory() as session:
+                            async with track_file_call(log_id, file_id, session):
+                                async for event in run_from_stage_stream(
+                                    file_id, stage, session, parser=effective_parser,
+                                    run_version=new_run_version,
+                                    frozen_config_snapshot=config_snapshot,
+                                    **({"model_config": request_model_config} if request_model_config is not None else {}),
+                                ):
+                                    yield event
+            finally:
+                _unregister_active_task(file_id, task)
+                await _release_lease_safely(file_id, new_run_version)
 
         return StreamingResponse(
             _retry_stream_generator(),
@@ -1205,17 +1381,27 @@ async def retry_file(
             },
         )
     elif mode == "sync":
-        with log_context(file_id=file_id, type_id=type_id):
-            async with pipeline_slot(file_id, file_name=file_name):
-                async with get_session_factory()() as db:
-                    async with track_file_call(log_id, file_id, db):
-                        await run_from_stage(
-                            file_id, stage, db, callback_url=callback_url,
-                            callback_mode=callback_mode.value,
-                            parser=effective_parser,
-                            **({"model_config": request_model_config} if request_model_config is not None else {}),
-                        )
-        retry_resp_data = {"config_versions": version_map_from_snapshot(config_snapshot)}
+        task = _register_active_task(file_id)
+        try:
+            with log_context(file_id=file_id, type_id=type_id):
+                async with pipeline_slot(file_id, file_name=file_name):
+                    async with get_session_factory()() as db:
+                        async with track_file_call(log_id, file_id, db):
+                            await run_from_stage(
+                                file_id, stage, db, callback_url=callback_url,
+                                callback_mode=callback_mode.value,
+                                parser=effective_parser,
+                                run_version=new_run_version,
+                                frozen_config_snapshot=config_snapshot,
+                                **({"model_config": request_model_config} if request_model_config is not None else {}),
+                            )
+        finally:
+            _unregister_active_task(file_id, task)
+            await _release_lease_safely(file_id, new_run_version)
+        retry_resp_data = {
+            "config_versions": version_map_from_snapshot(config_snapshot),
+            "run_version": new_run_version,
+        }
         if effective_parser is not None:
             retry_resp_data["parser"] = effective_parser
         return ResponseWrapper(
@@ -1227,6 +1413,7 @@ async def retry_file(
         async def _run_from_stage_background():
             from model.database import get_session_factory
 
+            task = _register_active_task(file_id)
             pipeline_started = False
             try:
                 with log_context(file_id=file_id, type_id=type_id):
@@ -1239,12 +1426,15 @@ async def retry_file(
                                     file_id, stage, session, callback_url=callback_url,
                                     callback_mode=callback_mode.value,
                                     parser=effective_parser,
+                                    run_version=new_run_version,
+                                    frozen_config_snapshot=config_snapshot,
                                     **({"model_config": request_model_config} if request_model_config is not None else {}),
                                 )
             except asyncio.CancelledError as e:
                 if not pipeline_started:
                     await mark_file_failed_with_retry(
-                        None, file_id, f"{stage}_failed", e
+                        None, file_id, f"{stage}_failed", e,
+                        run_version=new_run_version,
                     )
                 raise
             except Exception as e:
@@ -1256,11 +1446,18 @@ async def retry_file(
                 )
                 if not pipeline_started:
                     await mark_file_failed_with_retry(
-                        None, file_id, f"{stage}_failed", e
+                        None, file_id, f"{stage}_failed", e,
+                        run_version=new_run_version,
                     )
+            finally:
+                _unregister_active_task(file_id, task)
+                await _release_lease_safely(file_id, new_run_version)
 
         background_tasks.add_task(_run_from_stage_background)
-        retry_resp_data = {"config_versions": version_map_from_snapshot(config_snapshot)}
+        retry_resp_data = {
+            "config_versions": version_map_from_snapshot(config_snapshot),
+            "run_version": new_run_version,
+        }
         if effective_parser is not None:
             retry_resp_data["parser"] = effective_parser
         return ResponseWrapper(
