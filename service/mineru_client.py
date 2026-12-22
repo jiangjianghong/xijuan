@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import io
 import json
@@ -16,11 +17,22 @@ import httpx
 from loguru import logger
 
 from utils.config import get_config
-from utils.http_pool import build_httpx_timeout, compute_retry_delay
+from utils.http_pool import build_httpx_timeout, compute_retry_delay, get_model_client
 
 
 class MineruTaskTerminalError(RuntimeError):
     """远端 MinerU 任务已进入不可续接的终态（如 404 不存在、failed、cancelled 或 4xx）。"""
+
+    def __init__(self, message: str, *, status_code: Optional[int] = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class MineruAuthError(RuntimeError):
+    """MinerU 认证/鉴权失败（HTTP 401/403）。
+
+    刻意不继承 ``MineruTaskTerminalError``，避免网关短暂鉴权抖动误清有效 ``mineru_task_id``。
+    """
 
 
 class MineruUnknownStateError(RuntimeError):
@@ -28,6 +40,67 @@ class MineruUnknownStateError(RuntimeError):
 
     刻意不继承 ``MineruTaskTerminalError``，确保上层保留 ``mineru_task_id`` 供人工或重试核对。
     """
+
+
+def compute_mineru_task_fingerprint(
+    base_url: Optional[str],
+    backend: Optional[str],
+    max_parse_pages: Optional[int],
+) -> str:
+    """计算 MinerU 异步任务参数指纹，用于防跨参数/跨服务误续接。"""
+    normalized_url = (base_url or "").rstrip("/")
+    normalized_backend = (backend or "").strip()
+    pages_token = str(max_parse_pages) if max_parse_pages else "all"
+    raw = f"{normalized_url}|{normalized_backend}|{pages_token}".encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _is_not_found_terminal_error(exc: MineruTaskTerminalError) -> bool:
+    """判断终态错误是否属于 404 / 任务不存在或已过期（可触发 1 次回落重提交）。"""
+    if getattr(exc, "status_code", None) == 404:
+        return True
+    msg = str(exc).lower()
+    return "404" in msg or "不存在" in msg or "未找到" in msg or "not found" in msg
+
+
+async def cancel_remote_task(base_url: str, task_id: str) -> bool:
+    """尽力向远端 MinerU 发送取消任务请求（DELETE /tasks/{task_id}，超时 2s）。
+
+    任何 404/405/非 2xx/网络异常均仅记录日志，绝不向上抛错干扰本地取消或删除流程。
+    """
+    clean_url = (base_url or "").rstrip("/")
+    clean_task_id = (task_id or "").strip()
+    if not clean_url or not clean_task_id:
+        return False
+    cancel_url = f"{clean_url}/tasks/{quote(clean_task_id, safe='')}"
+    try:
+        client = get_model_client()
+        resp = await client.delete(cancel_url, timeout=build_httpx_timeout(2.0))
+    except Exception as exc:
+        logger.debug(
+            "尽力取消远端 MinerU 任务异常（已忽略）: task_id={}, error={}",
+            clean_task_id,
+            exc,
+        )
+        return False
+
+    status_code = getattr(resp, "status_code", None)
+    if status_code in (404, 405):
+        logger.debug(
+            "远端 MinerU 不支持取消或任务已不存在 (HTTP {}): task_id={}",
+            status_code,
+            clean_task_id,
+        )
+        return False
+    if status_code is not None and not (200 <= status_code < 300):
+        logger.warning(
+            "尽力取消远端 MinerU 任务返回非 2xx (HTTP {}，已忽略): task_id={}",
+            status_code,
+            clean_task_id,
+        )
+        return False
+    logger.info("已向远端 MinerU 发送任务取消请求: task_id={}", clean_task_id)
+    return True
 
 
 class _TransientResponseError(RuntimeError):
@@ -351,10 +424,17 @@ async def _submit_async_task(
             await _sleep_with_deadline(delay, deadline, timeout_msg)
             continue
 
+        if resp.status_code in (401, 403):
+            body_preview = getattr(resp, "text", "") or ""
+            raise MineruAuthError(
+                f"提交 MinerU 异步任务鉴权失败 (HTTP {resp.status_code}): {body_preview[:300]}"
+            )
+
         if 400 <= resp.status_code < 500:
             body_preview = getattr(resp, "text", "") or ""
             raise MineruTaskTerminalError(
-                f"提交 MinerU 异步任务被拒绝 (HTTP {resp.status_code}): {body_preview[:300]}"
+                f"提交 MinerU 异步任务被拒绝 (HTTP {resp.status_code}): {body_preview[:300]}",
+                status_code=resp.status_code,
             )
 
         resp.raise_for_status()
@@ -401,9 +481,16 @@ async def _fetch_async_result(
             await _sleep_with_deadline(delay, deadline, timeout_msg)
             continue
 
+        if resp.status_code in (401, 403):
+            body_preview = getattr(resp, "text", "") or ""
+            raise MineruAuthError(
+                f"拉取 MinerU 异步结果鉴权失败 (task_id={task_id}, HTTP {resp.status_code}): {body_preview[:300]}"
+            )
+
         if resp.status_code == 404:
             raise MineruTaskTerminalError(
-                f"MinerU 异步任务结果不存在或已过期 (task_id={task_id}, HTTP 404)"
+                f"MinerU 异步任务结果不存在或已过期 (task_id={task_id}, HTTP 404)",
+                status_code=404,
             )
 
         if resp.status_code in _RETRYABLE_STATUS_CODES:
@@ -424,7 +511,8 @@ async def _fetch_async_result(
         if 400 <= resp.status_code < 500:
             body_preview = getattr(resp, "text", "") or ""
             raise MineruTaskTerminalError(
-                f"拉取 MinerU 异步结果失败 (task_id={task_id}, HTTP {resp.status_code}): {body_preview[:300]}"
+                f"拉取 MinerU 异步结果失败 (task_id={task_id}, HTTP {resp.status_code}): {body_preview[:300]}",
+                status_code=resp.status_code,
             )
 
         resp.raise_for_status()
@@ -464,6 +552,12 @@ async def _probe_resume_task(
             )
             await _sleep_with_deadline(delay, deadline, timeout_msg)
             continue
+
+        if resp.status_code in (401, 403):
+            body_preview = getattr(resp, "text", "") or ""
+            raise MineruAuthError(
+                f"探测 MinerU 旧任务鉴权失败 (task_id={resume_task_id}, HTTP {resp.status_code}): {body_preview[:300]}"
+            )
 
         if resp.status_code in (404, 422):
             logger.info(
@@ -569,6 +663,7 @@ async def _parse_pdf_async(
     poll_max_consecutive_errors: int,
     resume_task_id: Optional[str] = None,
     on_task_submitted: Optional[Callable[[str], Any]] = None,
+    on_task_cleared: Optional[Callable[[], Any]] = None,
     on_progress: Optional[Callable[[str, str], Any]] = None,
 ) -> Dict[str, str]:
     """异步调用 MinerU：提交 /tasks → 轮询 /tasks/{id} → 拉取 /tasks/{id}/result。"""
@@ -602,14 +697,29 @@ async def _parse_pdf_async(
                         deadline=deadline,
                     )
                     if probe_outcome == "completed":
-                        return await _fetch_async_result(
-                            client,
-                            base_url=base_url,
-                            task_id=resume_task_id,
-                            result_timeout=result_timeout,
-                            deadline=deadline,
-                        )
-                    if probe_outcome == "active":
+                        try:
+                            return await _fetch_async_result(
+                                client,
+                                base_url=base_url,
+                                task_id=resume_task_id,
+                                result_timeout=result_timeout,
+                                deadline=deadline,
+                            )
+                        except MineruTaskTerminalError as exc:
+                            if not _is_not_found_terminal_error(exc):
+                                raise
+                            logger.warning(
+                                "MinerU 旧任务探测为 completed 但拉取结果返回 404，清理旧 ID 并回落重提交 1 次: "
+                                "task_id={}, error={}",
+                                resume_task_id,
+                                exc,
+                            )
+                            await _invoke_callback(on_task_cleared)
+                            task_id = None
+                    elif probe_outcome == "miss":
+                        # 先清掉远端已失效/失败的旧死 ID，避免重提失败时 DB 仍残留死 ID
+                        await _invoke_callback(on_task_cleared)
+                    elif probe_outcome == "active":
                         task_id = resume_task_id
                     elif probe_outcome == "unknown":
                         # 未知状态不盲目重提覆盖旧 task_id，计入连续未知计数后有限退避轮询
@@ -709,11 +819,19 @@ async def _parse_pdf_async(
                             )
                         continue
 
+                    if resp.status_code in (401, 403):
+                        body_preview = getattr(resp, "text", "") or ""
+                        raise MineruAuthError(
+                            f"查询 MinerU 异步状态鉴权失败 (task_id={task_id}, HTTP {resp.status_code}): "
+                            f"{body_preview[:300]}"
+                        )
+
                     if resp.status_code == 404 or (400 <= resp.status_code < 500):
                         body_preview = getattr(resp, "text", "") or ""
                         raise MineruTaskTerminalError(
                             f"MinerU 异步任务不可用 (task_id={task_id}, HTTP {resp.status_code}): "
-                            f"{body_preview[:300]}"
+                            f"{body_preview[:300]}",
+                            status_code=resp.status_code,
                         )
 
                     try:
@@ -818,6 +936,7 @@ async def parse_pdf(
     poll_max_consecutive_errors: Optional[int] = None,
     resume_task_id: Optional[str] = None,
     on_task_submitted: Optional[Callable[[str], Any]] = None,
+    on_task_cleared: Optional[Callable[[], Any]] = None,
     on_progress: Optional[Callable[[str, str], Any]] = None,
 ) -> Dict[str, str]:
     """调用 MinerU 服务解析 PDF 文件，按配置在 sync / async 两种请求模式间分流。"""
@@ -867,6 +986,7 @@ async def parse_pdf(
             ),
             resume_task_id=resume_task_id,
             on_task_submitted=on_task_submitted,
+            on_task_cleared=on_task_cleared,
             on_progress=on_progress,
         )
 

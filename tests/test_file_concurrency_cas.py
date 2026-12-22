@@ -228,7 +228,7 @@ async def _table_counts(session_factory, file_id: str) -> dict[str, int]:
 async def test_schema_version_5_and_result_run_version_columns(isolated_mysql_db):
     """Schema 版本递增至 5，且迁移幂等补齐两张结果表的 run_version 列。"""
     _, temp_engine, _, _ = isolated_mysql_db
-    assert init_service.CURRENT_SCHEMA_VERSION == 5
+    assert init_service.CURRENT_SCHEMA_VERSION >= 5
     migration_pairs = {(t, c) for t, c, _ in init_service._COLUMN_MIGRATIONS}
     assert ("extraction_result", "run_version") in migration_pairs
     assert ("analysis_result", "run_version") in migration_pairs

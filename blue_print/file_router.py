@@ -108,6 +108,7 @@ from service.extraction_service import (
     strip_legacy_model_pages,
 )
 from utils.concurrency import limiter_context
+from service.mineru_client import cancel_remote_task, compute_mineru_task_fingerprint
 from utils.config import get_config
 from utils.file_utils import generate_file_id
 from utils.milvus_client import get_milvus_client
@@ -1533,6 +1534,12 @@ async def delete_file(
 
     current_progress = getattr(file_row, "progress", None)
     current_run_version = int(getattr(file_row, "run_version", 0) or 0)
+    raw_mineru_task_id = getattr(file_row, "mineru_task_id", None)
+    clean_mineru_task_id = (
+        raw_mineru_task_id.strip()
+        if isinstance(raw_mineru_task_id, str) and raw_mineru_task_id.strip()
+        else None
+    )
     is_active = await is_file_lease_active(
         db,
         file_id,
@@ -1563,6 +1570,13 @@ async def delete_file(
     if force:
         _cancel_active_task(file_id)
 
+    if clean_mineru_task_id:
+        background_tasks.add_task(
+            cancel_remote_task,
+            get_config().mineru.base_url,
+            clean_mineru_task_id,
+        )
+
     background_tasks.add_task(cleanup_deleted_files_batch, [file_id])
 
     return ResponseWrapper(message="文件已删除")
@@ -1577,6 +1591,10 @@ async def retry_file(
     parser: Optional[str] = Query(
         None,
         description="仅 stage=parsing 时有效：切换解析器（mineru / pymupdf）；不传沿用文件原解析器。",
+    ),
+    force_reparse: bool = Query(
+        False,
+        description="仅 stage=parsing 时有效：为 true 时强制忽略已有 MinerU task_id 重新解析。",
     ),
     callback_url: Optional[str] = None,
     callback_mode: CallbackModeEnum = CallbackModeEnum.full,
@@ -1675,22 +1693,49 @@ async def retry_file(
         if stage == "parsing":
             from utils import vl_client as _vl_client_for_retry
 
-            pdf_exists = _vl_client_for_retry.pdf_path(file_id).exists()
-            raw_task_id = getattr(file_record, "mineru_task_id", None)
-            has_mineru_task = isinstance(raw_task_id, str) and bool(raw_task_id.strip())
-            if not pdf_exists and not has_mineru_task:
-                await db.rollback()
-                raise HTTPException(
-                    status_code=400,
-                    detail="原始 PDF 文件不存在或已过期清理，无法重新解析，请重新上传",
+            type_row = (
+                await db.execute(
+                    select(DocType.default_parser, DocType.max_parse_pages).where(
+                        DocType.type_id == type_id
+                    )
                 )
-            type_default_parser = (
-                await db.execute(select(DocType.default_parser).where(DocType.type_id == type_id))
-            ).scalar_one_or_none()
+            ).first()
+            type_default_parser = type_row[0] if type_row is not None else None
+            type_max_parse_pages = type_row[1] if type_row is not None else None
             effective_parser = resolve_effective_parser(
                 requested_parser or getattr(file_record, "parser", None),
                 type_default_parser,
             )
+
+            pdf_exists = _vl_client_for_retry.pdf_path(file_id).exists()
+            if not pdf_exists:
+                raw_task_id = getattr(file_record, "mineru_task_id", None)
+                raw_fp = getattr(file_record, "mineru_task_fingerprint", None)
+                has_mineru_task = isinstance(raw_task_id, str) and bool(raw_task_id.strip())
+                has_mineru_fp = isinstance(raw_fp, str) and bool(raw_fp.strip())
+                mineru_cfg = get_config().mineru
+                is_async_mineru = (
+                    effective_parser == "mineru"
+                    and (getattr(mineru_cfg, "request_mode", "sync") or "sync").strip().lower()
+                    == "async"
+                )
+                fp_matches = False
+                if has_mineru_task and has_mineru_fp and not force_reparse and is_async_mineru:
+                    current_fp = compute_mineru_task_fingerprint(
+                        mineru_cfg.base_url,
+                        mineru_cfg.backend,
+                        type_max_parse_pages,
+                    )
+                    fp_matches = raw_fp.strip() == current_fp
+                if not fp_matches:
+                    await db.rollback()
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            "原始 PDF 文件不存在或已过期清理，且无参数指纹匹配的 MinerU 任务可续接，"
+                            "无法重新解析，请重新上传"
+                        ),
+                    )
         elif stage in ("tableing", "chunking"):
             has_content = (
                 await db.execute(
@@ -1757,6 +1802,7 @@ async def retry_file(
         request_input={"path": {"file_id": file_id, "stage": stage},
             "query": list(request.query_params.multi_items()) if request else []},
         parameters={"mode": mode, "type_id": type_id, "stage": stage, "parser": effective_parser,
+            "force_reparse": force_reparse,
             "callback_url": callback_url, "callback_mode": callback_mode.value,
             "input_params": input_params,
             "config_versions": version_map_from_snapshot(config_snapshot),
@@ -1775,6 +1821,7 @@ async def retry_file(
                     file_id, stage, session, parser=effective_parser,
                     run_version=new_run_version,
                     frozen_config_snapshot=config_snapshot,
+                    force_reparse=force_reparse,
                     **({"model_config": request_model_config} if request_model_config is not None else {}),
                 ),
                 type_id=type_id,
@@ -1801,6 +1848,7 @@ async def retry_file(
                 parser=effective_parser,
                 run_version=new_run_version,
                 frozen_config_snapshot=config_snapshot,
+                force_reparse=force_reparse,
                 **({"model_config": request_model_config} if request_model_config is not None else {}),
             ),
             type_id=type_id,
@@ -1832,6 +1880,7 @@ async def retry_file(
                 parser=effective_parser,
                 run_version=new_run_version,
                 frozen_config_snapshot=config_snapshot,
+                force_reparse=force_reparse,
                 **({"model_config": request_model_config} if request_model_config is not None else {}),
             ),
             type_id=type_id,

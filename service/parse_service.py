@@ -16,7 +16,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from model.database import get_session_factory
 from model.tables import File, FileContent
-from service.mineru_client import MineruTaskTerminalError, parse_pdf
+from service.mineru_client import (
+    MineruAuthError,
+    MineruTaskTerminalError,
+    MineruUnknownStateError,
+    compute_mineru_task_fingerprint,
+    parse_pdf,
+)
 from service.fast_parse_service import parse_pdf_fast_for_pipeline
 from service.stage_status import StaleRunError, assert_run_active, mark_file_failed
 from service.type_config_service import get_file_type_runtime_config, resolve_effective_parser
@@ -27,7 +33,102 @@ from utils.concurrency import get_limiter
 # 连接在大字段写入期间断开时，客户端无法判断服务端是否已经提交。
 # 重试使用幂等的「按 file_id 更新/插入」操作，允许覆盖这种不确定状态。
 _FILE_CONTENT_RETRY_DELAYS = (1, 2, 4)
+_MINERU_TASK_ID_RETRY_DELAYS = (0.5, 1.0, 2.0)
+_MINERU_TASK_ID_MAX_LEN = 128
 _MYSQL_CONNECTION_ERROR_CODES = {2006, 2013, 2055}
+
+
+async def _read_mineru_task_state(file_id: str) -> tuple[Optional[str], Optional[str]]:
+    """使用独立短会话读取 files 表中当前的 (mineru_task_id, mineru_task_fingerprint)。"""
+    async with get_session_factory()() as s:
+        res = await s.execute(
+            select(File.mineru_task_id, File.mineru_task_fingerprint).where(
+                File.file_id == file_id
+            )
+        )
+        row = res.first()
+        if row is None:
+            return None, None
+        raw_task_id = row[0] if len(row) > 0 else None
+        raw_fp = row[1] if len(row) > 1 else None
+        task_id = (
+            raw_task_id.strip()
+            if isinstance(raw_task_id, str) and raw_task_id.strip()
+            else None
+        )
+        fingerprint = (
+            raw_fp.strip()
+            if isinstance(raw_fp, str) and raw_fp.strip()
+            else None
+        )
+        return task_id, fingerprint
+
+
+async def _persist_mineru_task_state(
+    file_id: str,
+    run_version: int | None,
+    task_id: Optional[str],
+    fingerprint: Optional[str],
+    *,
+    desc: str,
+) -> None:
+    """使用独立短会话 + run_version 守卫 + 退避重试写入或清空 MinerU 任务 ID 与指纹。"""
+    clean_task_id: Optional[str] = None
+    clean_fp: Optional[str] = None
+    if task_id is not None:
+        clean_task_id = str(task_id).strip()
+        if not (1 <= len(clean_task_id) <= _MINERU_TASK_ID_MAX_LEN):
+            logger.warning(
+                "忽略非法长度的 mineru_task_id: file_id={}, length={}, max_len={}",
+                file_id,
+                len(clean_task_id),
+                _MINERU_TASK_ID_MAX_LEN,
+            )
+            return
+        clean_fp = str(fingerprint).strip() if fingerprint else None
+
+    task_conditions = [File.file_id == file_id]
+    if run_version is not None:
+        task_conditions.append(File.run_version == int(run_version))
+    values = {
+        "mineru_task_id": clean_task_id,
+        "mineru_task_fingerprint": clean_fp,
+    }
+    max_attempts = len(_MINERU_TASK_ID_RETRY_DELAYS) + 1
+
+    for attempt in range(1, max_attempts + 1):
+        try:
+            async with get_session_factory()() as s:
+                res = await s.execute(
+                    update(File).where(*task_conditions).values(**values)
+                )
+                if run_version is not None and (getattr(res, "rowcount", None) == 0):
+                    await assert_run_active(s, file_id, run_version)
+                await s.commit()
+            return
+        except StaleRunError:
+            raise
+        except Exception as exc:
+            if attempt >= max_attempts:
+                logger.warning(
+                    "{} mineru_task_id 重试耗尽（不影响主流程）: file_id={}, attempts={}, error={}",
+                    desc,
+                    file_id,
+                    max_attempts,
+                    exc,
+                )
+                return
+            delay = _MINERU_TASK_ID_RETRY_DELAYS[attempt - 1]
+            logger.warning(
+                "{} mineru_task_id 失败，{}s 后重试 ({}/{}): file_id={}, error={}",
+                desc,
+                delay,
+                attempt,
+                max_attempts,
+                file_id,
+                exc,
+            )
+            await asyncio.sleep(delay)
 
 
 def _payload_bytes(value: object) -> int:
@@ -111,6 +212,17 @@ async def _save_file_content_once(
             )
         )
 
+    # 延后清空（Bug 23）：仅在 file_content 落库的同一事务内原子清空 task_id 与指纹。
+    # 若 save_file_content 失败回滚，则 task_id 与指纹完整保留，供重试直接续接。
+    clear_conditions = [File.file_id == file_id]
+    if run_version is not None:
+        clear_conditions.append(File.run_version == int(run_version))
+    await session.execute(
+        update(File)
+        .where(*clear_conditions)
+        .values(mineru_task_id=None, mineru_task_fingerprint=None)
+    )
+
     await session.commit()
 
 
@@ -124,6 +236,7 @@ async def parse_file(
     run_version: int | None = None,
     mark_on_failure: bool = True,
     pdf_path: Optional[Path] = None,
+    force_reparse: bool = False,
 ) -> Tuple[str, str]:
     """调用 MinerU 或 PyMuPDF 解析文件，返回 Markdown 内容和 middle_json。
 
@@ -151,9 +264,8 @@ async def parse_file(
     try:
         cfg = get_config().mineru
         existing_file_parser = None
-        existing_mineru_task_id = None
         file_exec = await session.execute(
-            select(File.parser, File.mineru_task_id).where(File.file_id == file_id)
+            select(File.parser).where(File.file_id == file_id)
         )
         first_fn = getattr(file_exec, "first", None)
         if callable(first_fn):
@@ -165,13 +277,6 @@ async def parse_file(
                     val = file_row[0]
                     if isinstance(val, str):
                         existing_file_parser = val
-                except (TypeError, KeyError, IndexError):
-                    pass
-                try:
-                    if len(file_row) > 1:
-                        task_val = file_row[1]
-                        if isinstance(task_val, str) and task_val.strip():
-                            existing_mineru_task_id = task_val.strip()
                 except (TypeError, KeyError, IndexError):
                     pass
         type_cfg = await get_file_type_runtime_config(file_id, session)
@@ -197,6 +302,7 @@ async def parse_file(
         }
         if not is_mineru_async:
             parsing_values["mineru_task_id"] = None
+            parsing_values["mineru_task_fingerprint"] = None
 
         conditions = [File.file_id == file_id]
         if run_version is not None:
@@ -238,24 +344,56 @@ async def parse_file(
                     gate.get("reason"),
                 )
         elif is_mineru_async:
-            async def _save_mineru_task_id(task_id: str) -> None:
-                task_conditions = [File.file_id == file_id]
-                if run_version is not None:
-                    task_conditions.append(File.run_version == int(run_version))
-                res = await session.execute(
-                    update(File)
-                    .where(*task_conditions)
-                    .values(mineru_task_id=task_id)
-                )
-                if run_version is not None and (getattr(res, "rowcount", None) == 0):
-                    await assert_run_active(session, file_id, run_version)
-                await session.commit()
-
             # 解析请求独立限流；排队、提交与轮询期间均不占用数据库连接，取回结果后释放令牌。
             limiter = get_limiter("mineru_parse", get_config().mineru.queue_width)
             async with limiter.context({"file_id": file_id, "stage": "parsing"}):
-                # 拿到令牌后一次性抓取完整配置快照，消除排队前后配置撕裂。
+                # 拿到令牌后一次性抓取完整配置快照，并重新从 DB 读取 task_id 与参数指纹。
                 run_cfg = get_config().mineru
+                current_fingerprint = compute_mineru_task_fingerprint(
+                    run_cfg.base_url,
+                    run_cfg.backend,
+                    type_cfg.max_parse_pages,
+                )
+                resume_task_id: Optional[str] = None
+                existing_task_id, existing_fp = await _read_mineru_task_state(file_id)
+                if existing_task_id:
+                    if force_reparse:
+                        logger.info(
+                            "force_reparse=True，跳过旧 MinerU task_id 重新解析: "
+                            "file_id={}, old_task_id={}",
+                            file_id,
+                            existing_task_id,
+                        )
+                    elif existing_fp == current_fingerprint:
+                        resume_task_id = existing_task_id
+                    else:
+                        logger.warning(
+                            "旧 MinerU task_id 指纹为空或不匹配，保守跳过续接并重新提交: "
+                            "file_id={}, old_task_id={}, existing_fp={}, current_fp={}",
+                            file_id,
+                            existing_task_id,
+                            existing_fp or "<empty>",
+                            current_fingerprint,
+                        )
+
+                async def _save_mineru_task_id(task_id: str) -> None:
+                    await _persist_mineru_task_state(
+                        file_id,
+                        run_version,
+                        task_id,
+                        current_fingerprint,
+                        desc="保存",
+                    )
+
+                async def _clear_mineru_task_id() -> None:
+                    await _persist_mineru_task_state(
+                        file_id,
+                        run_version,
+                        None,
+                        None,
+                        desc="清理",
+                    )
+
                 result = await parse_pdf(
                     file_name=file_path,
                     **parse_pdf_source_kwargs,
@@ -270,8 +408,9 @@ async def parse_file(
                     poll_timeout=run_cfg.poll_timeout,
                     result_timeout=run_cfg.result_timeout,
                     poll_max_consecutive_errors=run_cfg.poll_max_consecutive_errors,
-                    resume_task_id=existing_mineru_task_id,
+                    resume_task_id=resume_task_id,
                     on_task_submitted=_save_mineru_task_id,
+                    on_task_cleared=_clear_mineru_task_id,
                     on_progress=on_progress,
                 )
             content = result["md_content"]
@@ -298,10 +437,12 @@ async def parse_file(
         end_conditions = [File.file_id == file_id]
         if run_version is not None:
             end_conditions.append(File.run_version == int(run_version))
+        # 延后清空（Bug 23）：此处仅记录解析返回时间，不提前清空 mineru_task_id 与指纹；
+        # 真正清空动作合并进 save_file_content 的同一数据库事务中。
         stmt = (
             update(File)
             .where(*end_conditions)
-            .values(end_parsing_time=datetime.now(), mineru_task_id=None)
+            .values(end_parsing_time=datetime.now())
         )
         res = await session.execute(stmt)
         if run_version is not None and (getattr(res, "rowcount", None) == 0):
@@ -319,26 +460,27 @@ async def parse_file(
     except StaleRunError:
         raise
     except Exception as e:
+        extra_values: dict[str, Any] = {}
         if isinstance(e, MineruTaskTerminalError):
-            try:
-                clear_conditions = [File.file_id == file_id]
-                if run_version is not None:
-                    clear_conditions.append(File.run_version == int(run_version))
-                await session.execute(
-                    update(File)
-                    .where(*clear_conditions)
-                    .values(mineru_task_id=None)
-                )
-                await session.commit()
-            except Exception as clear_exc:
-                logger.warning(
-                    "清理终态失败的 mineru_task_id 失败: file_id={}, error={}",
-                    file_id,
-                    clear_exc,
-                )
+            # 原子终态清理：随错误状态一并清空，不单独发易失败的 UPDATE；
+            # MineruAuthError / MineruUnknownStateError 不继承此类，绝不清 ID。
+            extra_values["mineru_task_id"] = None
+            extra_values["mineru_task_fingerprint"] = None
+        elif isinstance(e, (MineruAuthError, MineruUnknownStateError)):
+            logger.warning(
+                "保留 mineru_task_id 供核对/重试（{}）: file_id={}, error={}",
+                type(e).__name__,
+                file_id,
+                e,
+            )
         if mark_on_failure:
             await mark_file_failed(
-                session, file_id, "parsing_failed", e, run_version=run_version
+                session,
+                file_id,
+                "parsing_failed",
+                e,
+                run_version=run_version,
+                **extra_values,
             )
         logger.error("文件解析失败: {}, 错误: {}", file_id, e)
         raise

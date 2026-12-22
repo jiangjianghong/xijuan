@@ -24,7 +24,7 @@ from utils.milvus_client import MilvusClient
 
 
 # 数据库 schema 版本与初始化锁配置
-CURRENT_SCHEMA_VERSION = 5
+CURRENT_SCHEMA_VERSION = 6
 SCHEMA_VERSION_META_KEY = "schema_version"
 SCHEMA_INIT_LOCK_NAME = "xijuan_schema_init"
 SCHEMA_INIT_LOCK_TIMEOUT = 30
@@ -108,6 +108,8 @@ _COLUMN_MIGRATIONS: list[tuple[str, str, str]] = [
     ("extraction_result", "field_version", "INT NULL"),
     ("analysis_result", "rule_version", "INT NULL"),
     ("files", "mineru_task_id", "VARCHAR(128) NULL"),
+    # Bug 23：MinerU 异步任务参数指纹列
+    ("files", "mineru_task_fingerprint", "VARCHAR(64) NULL"),
     # Bug 13 阶段 1：轻量租约、重试起始阶段与运行版本列
     ("files", "retry_from_stage", "VARCHAR(32) NULL"),
     ("files", "last_stable_progress", "VARCHAR(32) NULL"),

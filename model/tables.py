@@ -243,6 +243,8 @@ class File(Base):
     file_size: Mapped[int] = mapped_column(BigInteger, default=0)
     parser: Mapped[str | None] = mapped_column(String(32), nullable=True)
     mineru_task_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # Bug 23：MinerU 异步任务参数指纹，防跨参数/跨服误续接
+    mineru_task_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
     # 提交解析时传入的入参快照（默认值 <- 传入值覆盖后的完整结果）。
     # 存合并后的完整快照而非仅传入部分：retry 天然沿用当时的值，事后也能查到
     # 那一次跑用的到底是什么。代价是改了参数默认值后 retry 不会用新默认值——

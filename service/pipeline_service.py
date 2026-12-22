@@ -29,6 +29,7 @@ from service.analysis_service import run_analysis, run_analysis_stream
 from service.chunk_service import chunk_content, save_chunks
 from service.embedding_service import embed_chunks, submit_to_milvus
 from service.extraction_service import run_extraction, run_extraction_stream
+from service.mineru_client import MineruTaskTerminalError, compute_mineru_task_fingerprint
 from service.parse_service import parse_file, save_file_content
 from service.stage_status import (
     StaleRunError,
@@ -37,8 +38,9 @@ from service.stage_status import (
     mark_file_failed_with_retry,
 )
 from service.table_service import parse_tables, save_tables
-from service.type_config_service import get_file_type_runtime_config
+from service.type_config_service import get_file_type_runtime_config, resolve_effective_parser
 from utils.callback import notify_callback
+from utils.config import get_config
 from utils.errors import format_exception as _format_exception
 from utils.milvus_client import MilvusClient
 from utils.page_mapping import build_page_mapping
@@ -74,6 +76,13 @@ def _sse_event(event: str, data: Dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
+def _failure_extra_kwargs(current_stage: str, exc: BaseException) -> Dict[str, Any]:
+    """编排层原子终态清理：仅 parsing 阶段遇 MineruTaskTerminalError 才清空 task_id 与指纹。"""
+    if current_stage == "parsing" and isinstance(exc, MineruTaskTerminalError):
+        return {"mineru_task_id": None, "mineru_task_fingerprint": None}
+    return {}
+
+
 async def _parse_file_with_stream_progress(
     file_path: str,
     file_content_bytes: bytes | Path | str | None,
@@ -81,6 +90,7 @@ async def _parse_file_with_stream_progress(
     session: AsyncSession,
     parser: str | None = None,
     run_version: int | None = None,
+    force_reparse: bool = False,
 ) -> AsyncGenerator[tuple[str, Any], None]:
     """执行 parse_file 并在异步轮询期间转发 parsing_progress SSE 事件。"""
     progress_queue: asyncio.Queue[tuple[str, str] | None] = asyncio.Queue()
@@ -102,6 +112,8 @@ async def _parse_file_with_stream_progress(
                 extra_kwargs["run_version"] = run_version
             if "mark_on_failure" in sig.parameters or has_varkw:
                 extra_kwargs["mark_on_failure"] = False
+            if force_reparse and ("force_reparse" in sig.parameters or has_varkw):
+                extra_kwargs["force_reparse"] = True
             return await parse_file(
                 file_path,
                 file_content_bytes,
@@ -345,6 +357,9 @@ async def _prepare_retry_transaction(
     stage: str,
     run_version: int | None,
     frozen_config_snapshot: dict | None,
+    *,
+    parser: str | None = None,
+    force_reparse: bool = False,
 ) -> tuple[int | None, dict | None, FileContent | None, List[Dict[str, Any]], str]:
     """单事务原子执行：校验 run_version + 前置数据校验 + 按序删下游表 + 重置时间戳 + 切换 progress。
 
@@ -389,7 +404,13 @@ async def _prepare_retry_transaction(
     mineru_task_id = (
         getattr(file_row, "mineru_task_id", None) if file_row is not None else None
     )
+    mineru_task_fingerprint = (
+        getattr(file_row, "mineru_task_fingerprint", None) if file_row is not None else None
+    )
     has_mineru_task = isinstance(mineru_task_id, str) and bool(mineru_task_id.strip())
+    has_mineru_fp = (
+        isinstance(mineru_task_fingerprint, str) and bool(mineru_task_fingerprint.strip())
+    )
 
     # 2) 前置数据校验（必须在任何 DELETE 之前完成）
     file_content: FileContent | None = None
@@ -397,9 +418,29 @@ async def _prepare_retry_transaction(
         from utils import vl_client as _vl_client_for_retry
 
         pdf_file = _vl_client_for_retry.pdf_path(file_id)
-        if not pdf_file.exists() and not has_mineru_task:
-            await session.rollback()
-            raise FileNotFoundError("原始 PDF 文件不存在或已被清理，请重新上传")
+        if not pdf_file.exists():
+            can_resume = False
+            if has_mineru_task and has_mineru_fp and not force_reparse:
+                cfg = get_config().mineru
+                type_cfg = await get_file_type_runtime_config(file_id, session)
+                effective_parser = resolve_effective_parser(
+                    parser or getattr(file_row, "parser", None),
+                    getattr(type_cfg, "default_parser", None),
+                )
+                is_async_mineru = (
+                    effective_parser == "mineru"
+                    and (getattr(cfg, "request_mode", "sync") or "sync").strip().lower() == "async"
+                )
+                if is_async_mineru:
+                    current_fp = compute_mineru_task_fingerprint(
+                        cfg.base_url,
+                        cfg.backend,
+                        getattr(type_cfg, "max_parse_pages", None),
+                    )
+                    can_resume = mineru_task_fingerprint.strip() == current_fp
+            if not can_resume:
+                await session.rollback()
+                raise FileNotFoundError("原始 PDF 文件不存在或已被清理，且无参数指纹匹配的 MinerU 任务可续接，请重新上传")
     elif stage in ("tableing", "chunking"):
         file_content = (
             await session.execute(
@@ -849,6 +890,7 @@ async def run_pipeline_stream(
         await mark_file_failed_with_retry(
             None, file_id, f"{current_stage}_failed", e,
             run_version=effective_run_version,
+            **_failure_extra_kwargs(current_stage, e),
         )
         yield _sse_event("error", {
             "file_id": file_id,
@@ -1100,6 +1142,7 @@ async def run_pipeline(
         await mark_file_failed_with_retry(
             None, file_id, f"{current_stage}_failed", e,
             run_version=effective_run_version,
+            **_failure_extra_kwargs(current_stage, e),
         )
         await notify_callback(
             callback_url,
@@ -1122,6 +1165,7 @@ async def run_from_stage_stream(
     parser: str | None = None,
     run_version: int | None = None,
     frozen_config_snapshot: dict | None = None,
+    force_reparse: bool = False,
 ) -> AsyncGenerator[str, None]:
     """从指定阶段重新开始处理（流式版本）。
 
@@ -1190,7 +1234,8 @@ async def run_from_stage_stream(
             tables,
             orig_name,
         ) = await _prepare_retry_transaction(
-            session, file_id, stage, run_version, frozen_config_snapshot
+            session, file_id, stage, run_version, frozen_config_snapshot,
+            parser=parser, force_reparse=force_reparse,
         )
         page_mapping = file_content.page_mapping if file_content else []
 
@@ -1217,6 +1262,7 @@ async def run_from_stage_stream(
                 _parse_file_with_stream_progress(
                     orig_name, pdf_source, file_id, session, parser=parser,
                     run_version=effective_run_version,
+                    force_reparse=force_reparse,
                 )
             ) as parse_stream:
                 async for kind, payload in parse_stream:
@@ -1530,6 +1576,7 @@ async def run_from_stage_stream(
         await mark_file_failed_with_retry(
             None, file_id, f"{current_stage}_failed", e,
             run_version=effective_run_version,
+            **_failure_extra_kwargs(current_stage, e),
         )
         yield _sse_event("error", {
             "file_id": file_id,
@@ -1570,6 +1617,7 @@ async def run_from_stage(
     parser: str | None = None,
     run_version: int | None = None,
     frozen_config_snapshot: dict | None = None,
+    force_reparse: bool = False,
 ) -> None:
     """从指定阶段重新开始处理。
 
@@ -1605,7 +1653,8 @@ async def run_from_stage(
             tables,
             orig_name,
         ) = await _prepare_retry_transaction(
-            session, file_id, stage, run_version, frozen_config_snapshot
+            session, file_id, stage, run_version, frozen_config_snapshot,
+            parser=parser, force_reparse=force_reparse,
         )
         page_mapping = file_content.page_mapping if file_content else []
 
@@ -1624,6 +1673,7 @@ async def run_from_stage(
             content, middle_json_str = await parse_file(
                 orig_name, pdf_source, file_id, session, parser=parser,
                 mark_on_failure=False,
+                force_reparse=force_reparse,
                 **_version_kwarg(effective_run_version),
             )
             page_mapping = _build_page_mapping_with_metrics(file_id, content, middle_json_str)
@@ -1835,6 +1885,7 @@ async def run_from_stage(
         await mark_file_failed_with_retry(
             None, file_id, f"{current_stage}_failed", e,
             run_version=effective_run_version,
+            **_failure_extra_kwargs(current_stage, e),
         )
         await notify_callback(
             callback_url,

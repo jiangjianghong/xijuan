@@ -386,6 +386,14 @@ class _FakeSession:
         return None
 
 
+class _FakeSessionFactory:
+    async def __aenter__(self):
+        return _FakeSession()
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return None
+
+
 @pytest.mark.asyncio
 async def test_parse_file_captures_single_mineru_snapshot_after_token(monkeypatch):
     clear_limiters()
@@ -446,6 +454,7 @@ async def test_parse_file_captures_single_mineru_snapshot_after_token(monkeypatc
             ),
         )
 
+        monkeypatch.setattr(parse_service, "get_session_factory", lambda: _FakeSessionFactory)
         gate = asyncio.Event()
         holder_acquired = asyncio.Event()
         captured_kwargs: dict = {}
