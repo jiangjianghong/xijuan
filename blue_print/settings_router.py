@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Literal
 
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, Response
+from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field
 
 from model.schemas import ResponseWrapper
@@ -26,8 +28,10 @@ from service.settings_service import (
     ConfigFieldError,
     ConfigWriteError,
     SettingsService,
+    notify_config_swapped,
 )
-from utils.config import get_config
+from utils.concurrency import replace_limiters
+from utils.config import AppConfig, get_config
 from utils.auth_middleware import COOKIE_NAME, client_ip
 
 
@@ -177,7 +181,8 @@ async def read_config(
     service: SettingsService = Depends(get_settings_service),
 ):
     try:
-        return ResponseWrapper(data=service.read_public_config())
+        data = await asyncio.to_thread(service.read_public_config)
+        return ResponseWrapper(data=data)
     except (ConfigFieldError, ConfigWriteError) as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -192,18 +197,43 @@ async def update_config(
         path: operation.model_dump(exclude_none=True)
         for path, operation in payload.secrets.items()
     }
-    try:
-        data = service.update_config(
+    persist_task = asyncio.create_task(
+        asyncio.to_thread(
+            service.persist_config_update,
             base_version=payload.base_version,
             changes=payload.changes,
             secrets=secret_payload,
         )
+    )
+    try:
+        try:
+            new_cfg, new_limits, data = await asyncio.shield(persist_task)
+        except asyncio.CancelledError:
+            # 线程中的落盘无法中途撤回；完成后回到主循环同步限流器与订阅者，防止快照撕裂。
+            def _sync_after_cancel(
+                done_task: asyncio.Task[tuple[AppConfig, dict[str, int], dict[str, Any]]],
+            ) -> None:
+                if done_task.cancelled():
+                    return
+                exc = done_task.exception()
+                if exc is not None:
+                    logger.warning("已取消的配置更新在后台线程失败: {}", exc)
+                    return
+                cancelled_cfg, cancelled_limits, _ = done_task.result()
+                if get_config() is cancelled_cfg:
+                    replace_limiters(cancelled_limits)
+                    notify_config_swapped(cancelled_cfg)
+
+            persist_task.add_done_callback(_sync_after_cancel)
+            raise
     except ConfigConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ConfigFieldError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except ConfigWriteError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+    replace_limiters(new_limits)
+    notify_config_swapped(new_cfg)
     return ResponseWrapper(message="配置已保存并即时生效", data=data)
 
 

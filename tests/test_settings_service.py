@@ -650,3 +650,165 @@ def test_update_mineru_async_settings_and_validate_poll_interval(config_path: Pa
             changes={"mineru": {"parse_timeout": 5, "poll_interval": 10}},
             secrets={},
         )
+
+
+def test_write_atomic_retries_permission_error_and_cleans_temp_file(
+    config_path: Path, monkeypatch
+):
+    from service import settings_service as ss
+
+    service = SettingsService(config_path)
+    original_replace = ss.os.replace
+    attempts = 0
+    delays: list[float] = []
+
+    def flaky_replace(src, dst):
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 2:
+            raise PermissionError(13, "Access denied")
+        return original_replace(src, dst)
+
+    monkeypatch.setattr(ss.os, "replace", flaky_replace)
+    monkeypatch.setattr(ss.time, "sleep", delays.append)
+
+    before = service.read_public_config()
+    updated = service.update_config(
+        base_version=before["version"],
+        changes={"mineru": {"queue_width": 4}},
+        secrets={},
+    )
+
+    assert attempts == 3
+    assert delays == [0.02, 0.05]
+    assert updated["config"]["mineru"]["queue_width"] == 4
+    assert "queue_width: 4" in config_path.read_text(encoding="utf-8")
+    assert list(config_path.parent.glob("*.tmp")) == []
+
+
+def test_write_atomic_raises_after_exhausting_permission_retries_and_cleans_temp(
+    config_path: Path, monkeypatch
+):
+    from service import settings_service as ss
+    from service.settings_service import ConfigWriteError, _REPLACE_RETRY_DELAYS
+
+    service = SettingsService(config_path)
+    before_text = config_path.read_text(encoding="utf-8")
+    attempts = 0
+    delays: list[float] = []
+
+    def always_denied(src, dst):
+        nonlocal attempts
+        attempts += 1
+        raise PermissionError(13, "Access denied")
+
+    monkeypatch.setattr(ss.os, "replace", always_denied)
+    monkeypatch.setattr(ss.time, "sleep", delays.append)
+
+    before = service.read_public_config()
+    with pytest.raises(ConfigWriteError, match="配置文件被占用"):
+        service.update_config(
+            base_version=before["version"],
+            changes={"mineru": {"queue_width": 4}},
+            secrets={},
+        )
+
+    assert attempts == len(_REPLACE_RETRY_DELAYS) + 1 == 6
+    assert delays == list(_REPLACE_RETRY_DELAYS)
+    assert config_path.read_text(encoding="utf-8") == before_text
+    assert list(config_path.parent.glob("*.tmp")) == []
+
+
+def test_write_atomic_does_not_retry_non_permission_os_error(
+    config_path: Path, monkeypatch
+):
+    from service import settings_service as ss
+    from service.settings_service import ConfigWriteError
+
+    service = SettingsService(config_path)
+    attempts = 0
+    delays: list[float] = []
+
+    def disk_full(src, dst):
+        nonlocal attempts
+        attempts += 1
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(ss.os, "replace", disk_full)
+    monkeypatch.setattr(ss.time, "sleep", delays.append)
+
+    before = service.read_public_config()
+    with pytest.raises(ConfigWriteError, match="写入配置文件失败"):
+        service.update_config(
+            base_version=before["version"],
+            changes={"mineru": {"queue_width": 4}},
+            secrets={},
+        )
+
+    assert attempts == 1
+    assert delays == []
+    assert list(config_path.parent.glob("*.tmp")) == []
+
+
+def test_persist_config_update_swaps_snapshot_under_lock_without_calling_callbacks(
+    config_path: Path, monkeypatch
+):
+    from service import settings_service as ss
+
+    service = SettingsService(config_path)
+    calls: list[str] = []
+    lock_held_on_replace: list[bool] = []
+    original_replace_config = ss.replace_config
+
+    def spy_replace_config(cfg):
+        lock_held_on_replace.append(service._write_lock._is_owned())
+        return original_replace_config(cfg)
+
+    monkeypatch.setattr(ss, "replace_config", spy_replace_config)
+    monkeypatch.setattr(ss, "replace_limiters", lambda limits: calls.append("limiters"))
+    monkeypatch.setattr(ss, "notify_config_swapped", lambda cfg: calls.append("hook"))
+
+    before = service.read_public_config()
+    new_cfg, new_limits, payload = service.persist_config_update(
+        base_version=before["version"],
+        changes={"concurrency": {"global_llm": 9}},
+        secrets={},
+    )
+
+    assert lock_held_on_replace == [True]
+    assert calls == []
+    assert new_cfg is get_config()
+    assert new_limits["global_llm"] == 9
+    assert payload["config"]["concurrency"]["global_llm"] == 9
+
+
+def test_config_swapped_hook_receives_new_config_and_isolates_errors(config_path: Path):
+    from service.settings_service import (
+        on_config_swapped,
+        register_config_swapped_hook,
+        unregister_config_swapped_hook,
+    )
+
+    received: list[int] = []
+
+    def bad_hook(cfg):
+        raise RuntimeError("hook exploded")
+
+    @on_config_swapped
+    def good_hook(cfg):
+        received.append(cfg.mineru.queue_width)
+
+    register_config_swapped_hook(bad_hook)
+    try:
+        service = SettingsService(config_path)
+        before = service.read_public_config()
+        updated = service.update_config(
+            base_version=before["version"],
+            changes={"mineru": {"queue_width": 5}},
+            secrets={},
+        )
+        assert updated["config"]["mineru"]["queue_width"] == 5
+        assert received == [5]
+    finally:
+        unregister_config_swapped_hook(bad_hook)
+        unregister_config_swapped_hook(good_hook)

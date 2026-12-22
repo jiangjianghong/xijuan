@@ -8,11 +8,13 @@ import json
 import os
 import secrets
 import tempfile
+import time
 from datetime import date, datetime
 from pathlib import Path
 from threading import RLock
-from typing import Any, Mapping, MutableMapping
+from typing import Any, Callable, Mapping, MutableMapping
 
+from loguru import logger
 from pydantic import ValidationError
 from ruamel.yaml import YAML
 
@@ -81,6 +83,46 @@ _RETIRED_MODEL_FIELDS = {
 }
 
 _VERSION_KEY = secrets.token_bytes(32)
+_REPLACE_RETRY_DELAYS = (0.02, 0.05, 0.1, 0.2, 0.3)
+
+ConfigSwappedHook = Callable[[AppConfig], None]
+_config_swapped_hooks: list[ConfigSwappedHook] = []
+_config_swapped_hooks_lock = RLock()
+
+
+def register_config_swapped_hook(hook: ConfigSwappedHook) -> ConfigSwappedHook:
+    """注册配置热替换完成后的通知钩子，供清理周期/客户端超时等模块订阅。"""
+    with _config_swapped_hooks_lock:
+        if hook not in _config_swapped_hooks:
+            _config_swapped_hooks.append(hook)
+    return hook
+
+
+def unregister_config_swapped_hook(hook: ConfigSwappedHook) -> None:
+    """移除已注册的配置热替换通知钩子。"""
+    with _config_swapped_hooks_lock:
+        if hook in _config_swapped_hooks:
+            _config_swapped_hooks.remove(hook)
+
+
+def on_config_swapped(hook: ConfigSwappedHook) -> ConfigSwappedHook:
+    """register_config_swapped_hook 的语义别名（可作装饰器使用）。"""
+    return register_config_swapped_hook(hook)
+
+
+def notify_config_swapped(new_cfg: AppConfig) -> None:
+    """通知所有订阅者配置已完成热替换；单个回调异常仅记录日志，不影响配置保存响应。"""
+    with _config_swapped_hooks_lock:
+        hooks = list(_config_swapped_hooks)
+    for hook in hooks:
+        try:
+            hook(new_cfg)
+        except Exception as exc:
+            logger.warning(
+                "配置热替换回调执行失败，已忽略以免影响配置保存: hook={}, error={}",
+                getattr(hook, "__qualname__", repr(hook)),
+                exc,
+            )
 
 
 class SettingsError(RuntimeError):
@@ -299,20 +341,49 @@ class SettingsService:
                 self.yaml.dump(document, stream)
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.replace(temp_path, self.config_path)
+            for idx, delay in enumerate((0.0, *_REPLACE_RETRY_DELAYS)):
+                if delay:
+                    time.sleep(delay)
+                try:
+                    os.replace(temp_path, self.config_path)
+                    break
+                except PermissionError as exc:
+                    if idx >= len(_REPLACE_RETRY_DELAYS):
+                        raise ConfigWriteError(f"配置文件被占用，替换失败: {exc}") from exc
+                    logger.warning(
+                        "配置文件替换遇占用，准备重试: path={}, attempt={}/{}, delay={}s, error={}",
+                        self.config_path,
+                        idx + 1,
+                        len(_REPLACE_RETRY_DELAYS),
+                        _REPLACE_RETRY_DELAYS[idx],
+                        exc,
+                    )
+        except ConfigWriteError:
+            raise
         except OSError as exc:
             raise ConfigWriteError(f"写入配置文件失败: {exc}") from exc
         finally:
-            if temp_path is not None and temp_path.exists():
-                temp_path.unlink(missing_ok=True)
+            if temp_path is not None:
+                try:
+                    temp_path.unlink(missing_ok=True)
+                except OSError as cleanup_exc:
+                    logger.warning(
+                        "清理临时配置文件失败: temp_path={}, error={}",
+                        temp_path,
+                        cleanup_exc,
+                    )
 
-    def update_config(
+    def persist_config_update(
         self,
         *,
         base_version: str,
         changes: Mapping[str, Any],
         secrets: Mapping[str, Any],
-    ) -> dict[str, Any]:
+    ) -> tuple[AppConfig, dict[str, int], dict[str, Any]]:
+        """在写锁内完成校验、原子落盘与内存快照替换，返回 (new_cfg, new_limits, payload)。
+
+        不在锁内调用限流器更新或订阅者回调，由调用方返回主事件循环后执行。
+        """
         with self._write_lock:
             document = self._load_document()
             if _version(document) != base_version:
@@ -334,11 +405,28 @@ class SettingsService:
             except Exception as exc:
                 raise ConfigFieldError(f"tokenizer.encoding 无效：{exc}") from exc
 
-            # 配置校验通过并成功落盘后再同步容量，避免写入失败改变运行中的闸门。
+            # 配置校验通过并成功落盘后再替换进程内快照，避免写入失败污染运行态。
             limits = validated.concurrency.model_dump(mode="python")
             limits["mineru_parse"] = validated.mineru.queue_width
             limits["pymupdf_parse"] = validated.mineru.pymupdf_queue_width
+            payload = self._public_payload(document)
             self._write_atomic(document)
-            replace_limiters(limits)
             replace_config(validated)
-            return self._public_payload(document)
+            return validated, limits, payload
+
+    def update_config(
+        self,
+        *,
+        base_version: str,
+        changes: Mapping[str, Any],
+        secrets: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """同步兼容封装：落盘并替换快照后，再更新限流器并通知订阅者。"""
+        validated, limits, payload = self.persist_config_update(
+            base_version=base_version,
+            changes=changes,
+            secrets=secrets,
+        )
+        replace_limiters(limits)
+        notify_config_swapped(validated)
+        return payload

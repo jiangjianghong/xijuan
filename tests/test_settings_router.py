@@ -320,3 +320,255 @@ async def test_concurrent_logins_do_not_block_health_or_anyio_pool(router_depend
     assert max_active <= AUTH_VERIFY_CONCURRENCY
     assert len(responses) == 20
     assert all(resp.status_code == 401 for resp in responses)
+
+
+async def test_patch_config_slow_disk_does_not_block_event_loop_or_health(
+    router_dependencies, monkeypatch
+):
+    """慢盘 300ms 时，事件循环 asyncio.sleep(0.01) 探针与 /health 延迟均 <20ms。"""
+    settings_service, auth_service = router_dependencies
+    orig_write = settings_service._write_atomic
+    write_threads: list[str] = []
+    entered = threading.Event()
+
+    def slow_write(document):
+        write_threads.append(threading.current_thread().name)
+        entered.set()
+        time.sleep(0.3)
+        return orig_write(document)
+
+    monkeypatch.setattr(settings_service, "_write_atomic", slow_write)
+
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[get_settings_service] = lambda: settings_service
+    app.dependency_overrides[get_settings_auth] = lambda: auth_service
+
+    @app.get("/health")
+    async def health():
+        return {"status": "ok"}
+
+    main_thread = threading.current_thread().name
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        assert (await client.get("/health")).status_code == 200
+        await login(client)
+        current = (await client.get("/settings/config")).json()["data"]
+
+        patch_task = asyncio.create_task(
+            client.patch(
+                "/settings/config",
+                json={
+                    "base_version": current["version"],
+                    "changes": {"mineru": {"queue_width": 3}},
+                    "secrets": {},
+                },
+            )
+        )
+        while not entered.is_set():
+            await asyncio.sleep(0.002)
+
+        t0 = time.perf_counter()
+        await asyncio.sleep(0.01)
+        sleep_lag_ms = (time.perf_counter() - t0 - 0.01) * 1000.0
+
+        t1 = time.perf_counter()
+        health_resp = await client.get("/health")
+        health_ms = (time.perf_counter() - t1) * 1000.0
+
+        patch_resp = await patch_task
+
+    assert patch_resp.status_code == 200
+    assert patch_resp.json()["data"]["config"]["mineru"]["queue_width"] == 3
+    assert write_threads and write_threads[0] != main_thread
+    assert health_resp.status_code == 200
+    assert sleep_lag_ms < 20.0, f"事件循环探针延迟过高: {sleep_lag_ms:.2f}ms"
+    assert health_ms < 20.0, f"/health 延迟过高: {health_ms:.2f}ms"
+
+
+async def test_concurrent_access_control_write_and_get_config_no_freeze(
+    router_dependencies, monkeypatch
+):
+    """线程池持锁写 API Key 时，主循环 GET /settings/config 与 /health 不冻结且版本一致。"""
+    from service.access_control_service import AccessControlService
+
+    settings_service, auth_service = router_dependencies
+    access_service = AccessControlService(settings_service.config_path)
+    orig_write = access_service._write_atomic
+    holding_lock = threading.Event()
+
+    def slow_key_write(document):
+        holding_lock.set()
+        time.sleep(0.15)
+        return orig_write(document)
+
+    monkeypatch.setattr(access_service, "_write_atomic", slow_key_write)
+
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[get_settings_service] = lambda: settings_service
+    app.dependency_overrides[get_settings_auth] = lambda: auth_service
+
+    @app.get("/health")
+    async def health():
+        return {"status": "ok"}
+
+    before_version = access_service.read()["version"]
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        await login(client)
+        assert (await client.get("/health")).status_code == 200
+
+        write_task = asyncio.create_task(
+            asyncio.to_thread(
+                access_service.mutate,
+                version=before_version,
+                kind="api_keys",
+                operation="create",
+                values={"name": "并发测试Key"},
+            )
+        )
+        while not holding_lock.is_set():
+            await asyncio.sleep(0.002)
+
+        read_task = asyncio.create_task(client.get("/settings/config"))
+        t0 = time.perf_counter()
+        health_resp = await client.get("/health")
+        health_ms = (time.perf_counter() - t0) * 1000.0
+
+        created, read_resp = await asyncio.gather(write_task, read_task)
+
+    assert health_resp.status_code == 200
+    assert health_ms < 20.0
+    assert read_resp.status_code == 200
+    assert read_resp.json()["data"]["version"] in {before_version, created["version"]}
+    after_resp = await asyncio.to_thread(settings_service.read_public_config)
+    assert after_resp["version"] == created["version"]
+
+
+async def test_patch_config_updates_global_and_task_limiters_on_main_loop(
+    router_dependencies,
+):
+    """更新 concurrency.global_llm 与 task_extraction 后，限流器容量在主循环立即生效。"""
+    from service.settings_service import (
+        register_config_swapped_hook,
+        unregister_config_swapped_hook,
+    )
+    from utils.concurrency import (
+        clear_limiters,
+        get_limiter,
+        register_task_limiter,
+        runtime_snapshot,
+        unregister_task_limiter,
+    )
+
+    settings_service, auth_service = router_dependencies
+    clear_limiters()
+    hook_threads: list[tuple[str, int, int]] = []
+    main_thread = threading.current_thread().name
+
+    def hook(cfg):
+        hook_threads.append(
+            (
+                threading.current_thread().name,
+                cfg.concurrency.global_llm,
+                cfg.concurrency.task_extraction,
+            )
+        )
+
+    register_config_swapped_hook(hook)
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[get_settings_service] = lambda: settings_service
+    app.dependency_overrides[get_settings_auth] = lambda: auth_service
+
+    global_llm = get_limiter("global_llm", 1)
+    task_ext = register_task_limiter("task_extraction", "file-1", 1)
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            await login(client)
+            current = (await client.get("/settings/config")).json()["data"]
+            resp = await client.patch(
+                "/settings/config",
+                json={
+                    "base_version": current["version"],
+                    "changes": {"concurrency": {"global_llm": 5, "task_extraction": 4}},
+                    "secrets": {},
+                },
+            )
+        assert resp.status_code == 200
+        assert global_llm.limit == 5
+        assert task_ext.limit == 4
+        assert "task_extraction" not in runtime_snapshot()["pools"]
+        assert hook_threads == [(main_thread, 5, 4)]
+    finally:
+        unregister_config_swapped_hook(hook)
+        unregister_task_limiter("task_extraction", "file-1")
+        clear_limiters()
+
+
+async def test_patch_config_cancelled_mid_write_still_syncs_limiters_and_hooks(
+    router_dependencies, monkeypatch
+):
+    """PATCH 中途取消时，后台落盘完成后仍回到主循环同步限流器与订阅者。"""
+    from service.settings_service import (
+        register_config_swapped_hook,
+        unregister_config_swapped_hook,
+    )
+    from utils.concurrency import clear_limiters, get_limiter
+
+    settings_service, auth_service = router_dependencies
+    orig_write = settings_service._write_atomic
+    entered = threading.Event()
+    proceed = threading.Event()
+    hook_called = asyncio.Event()
+    hook_values: list[int] = []
+
+    def gated_write(document):
+        entered.set()
+        assert proceed.wait(timeout=2.0)
+        return orig_write(document)
+
+    def hook(cfg):
+        hook_values.append(cfg.concurrency.global_llm)
+        hook_called.set()
+
+    monkeypatch.setattr(settings_service, "_write_atomic", gated_write)
+    register_config_swapped_hook(hook)
+    clear_limiters()
+    global_llm = get_limiter("global_llm", 1)
+
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[get_settings_service] = lambda: settings_service
+    app.dependency_overrides[get_settings_auth] = lambda: auth_service
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            await login(client)
+            current = (await client.get("/settings/config")).json()["data"]
+            patch_task = asyncio.create_task(
+                client.patch(
+                    "/settings/config",
+                    json={
+                        "base_version": current["version"],
+                        "changes": {"concurrency": {"global_llm": 6}},
+                        "secrets": {},
+                    },
+                )
+            )
+            while not entered.is_set():
+                await asyncio.sleep(0.002)
+
+            patch_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await patch_task
+
+            proceed.set()
+            await asyncio.wait_for(hook_called.wait(), timeout=2.0)
+
+        assert config_module.get_config().concurrency.global_llm == 6
+        assert global_llm.limit == 6
+        assert hook_values == [6]
+    finally:
+        proceed.set()
+        unregister_config_swapped_hook(hook)
+        clear_limiters()
