@@ -259,7 +259,7 @@ async def test_file_config_snapshot_executes_reference_and_param_fields(
 @pytest.mark.parametrize("stream", [False, True], ids=["test", "test_stream"])
 @pytest.mark.parametrize("field_id", ["advanced", "param_basic", "param_advanced"])
 async def test_saved_field_debug_loads_historical_snapshot_and_renders(
-    stream, field_id, snapshot_db, fake_retrieval_and_llm,
+    stream, field_id, snapshot_db, fake_retrieval_and_llm, monkeypatch,
 ):
     """已保存字段调试保留真实选版、入参默认值校验和落库上游引用读取。"""
     snapshot_db.session.add(ExtractionResult(
@@ -273,7 +273,15 @@ async def test_saved_field_debug_loads_historical_snapshot_and_renders(
         params={"date": debug_date},
     )
     if stream:
-        response = await extraction_router.test_extraction_stream(request, snapshot_db.db)
+        from contextlib import asynccontextmanager
+        from model import database
+
+        @asynccontextmanager
+        async def fake_session():
+            yield snapshot_db.db
+
+        monkeypatch.setattr(database, "get_session_factory", lambda: fake_session)
+        response = await extraction_router.test_extraction_stream(request)
         chunks = [
             chunk.decode() if isinstance(chunk, bytes) else chunk
             async for chunk in response.body_iterator

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 from typing import AsyncGenerator, Awaitable, Optional, TypeVar
 
 from sqlalchemy.engine import URL
@@ -141,7 +142,13 @@ async def release_read_transaction(session: object) -> bool:
     if rollback is None:
         return False
     in_tx = getattr(session, "in_transaction", None)
-    if not callable(in_tx) or not in_tx():
+    if not callable(in_tx) or inspect.iscoroutinefunction(in_tx):
+        return False
+    active = in_tx()
+    if inspect.iscoroutine(active):
+        active.close()
+        return False
+    if not active:
         return False
     await rollback()
     return True
