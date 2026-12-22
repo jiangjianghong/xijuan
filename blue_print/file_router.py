@@ -4,14 +4,19 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import ExitStack, aclosing
+import os
+from pathlib import Path
 import re
+import shutil
 import time
+import uuid
 from datetime import datetime, timedelta
 from typing import Any, Awaitable, Callable, Dict, List, Literal, Optional
 
 import anyio
 from fastapi import APIRouter, BackgroundTasks, Body, Depends, Form, HTTPException, Query, Request, UploadFile, File
 from fastapi.responses import FileResponse
+from starlette.background import BackgroundTask
 from loguru import logger
 from sqlalchemy import case, delete, func, select, text, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -70,7 +75,18 @@ from service.lease_service import (
     release_file_lease,
     resolve_lease_ttl,
 )
-from service.retention_service import trigger_retention_check
+from service.retention_service import (
+    register_active_pdf,
+    register_active_upload_part,
+    trigger_retention_check,
+    unregister_active_pdf,
+    unregister_active_upload_part,
+)
+from service.upload_budget import (
+    add_reserved_bytes,
+    release_budget,
+    try_reserve_file_slot,
+)
 from service.file_context_service import query_file_context
 from service.pipeline_service import run_from_stage, run_from_stage_stream, run_pipeline, run_pipeline_stream
 from service.config_version_service import (
@@ -811,6 +827,7 @@ async def _execute_pipeline_entry(
     is_retry: bool = False,
     enable_heartbeat: bool = True,
     reraise: bool = True,
+    budget_ticket: str | None = None,
 ) -> Any:
     """非流式管线统一执行包装器（parse/retry × async/sync 共 4 入口复用）。
 
@@ -877,6 +894,8 @@ async def _execute_pipeline_entry(
         if run_version is not None:
             with anyio.move_on_after(5.0, shield=True):
                 await _release_lease_safely(file_id, run_version)
+        if budget_ticket is not None:
+            release_budget(budget_ticket)
 
 
 async def _stream_pipeline_entry(
@@ -890,6 +909,7 @@ async def _stream_pipeline_entry(
     type_id: str = "default",
     is_retry: bool = False,
     enable_heartbeat: bool = True,
+    budget_ticket: str | None = None,
 ):
     """流式管线统一执行包装器（parse/retry × stream 共 2 入口复用）。
 
@@ -957,18 +977,81 @@ async def _stream_pipeline_entry(
         if run_version is not None:
             with anyio.move_on_after(5.0, shield=True):
                 await _release_lease_safely(file_id, run_version)
+        if budget_ticket is not None:
+            release_budget(budget_ticket)
+
+
+_UPLOAD_CHUNK_SIZE = 1024 * 1024  # 1 MiB 流式分块读写
+_CONTENT_LENGTH_OVERHEAD_BYTES = 10 * 1024 * 1024  # multipart 表单冗余 10 MiB
+
+
+class _UploadTooLargeError(Exception):
+    """流式接收期间累计字节超过 max_file_size。"""
+
+
+def _resolve_disk_probe_path(target_dir: Path) -> Path:
+    """向上寻找已存在的目录用于 shutil.disk_usage 探测。"""
+    probe = target_dir
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    return probe
+
+
+def _unlink_quietly(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        logger.warning("清理临时/未受理 PDF 失败 {}: {}", path, exc)
+
+
+async def _stream_upload_to_part_file(
+    upload: UploadFile,
+    tmp_path: Path,
+    max_file_size: int,
+) -> int:
+    """以 1 MiB 分块流式将上传文件写入临时 `.part` 文件，返回总字节数。
+
+    期间在 Bug 19 中登记活跃临时文件防保留策略误删；任何异常（含超限与取消）
+    都会在 finally 中关闭句柄、删除未落位的 `.part` 文件并解除登记。
+    """
+    await asyncio.to_thread(tmp_path.parent.mkdir, parents=True, exist_ok=True)
+    register_active_upload_part(tmp_path)
+    fh = await asyncio.to_thread(open, tmp_path, "wb")
+    total_bytes = 0
+    succeeded = False
+    try:
+        while True:
+            chunk = await upload.read(_UPLOAD_CHUNK_SIZE)
+            if not chunk:
+                break
+            total_bytes += len(chunk)
+            if total_bytes > max_file_size:
+                raise _UploadTooLargeError(f"文件大小超过限制 ({max_file_size} 字节)")
+            await asyncio.to_thread(fh.write, chunk)
+        await asyncio.to_thread(fh.flush)
+        succeeded = True
+        return total_bytes
+    finally:
+        try:
+            await asyncio.to_thread(fh.close)
+        except Exception as close_exc:
+            logger.warning("关闭临时上传文件句柄失败 {}: {}", tmp_path, close_exc)
+        if not succeeded:
+            await asyncio.to_thread(_unlink_quietly, tmp_path)
+        unregister_active_upload_part(tmp_path)
 
 
 async def _run_pipeline_background(
     file_id: str,
     file_name: str,
-    file_content_bytes: bytes,
+    pdf_path: Path | bytes,
     callback_url: str | None = None,
     type_id: str = "default",
     callback_mode: str | None = None,
     log_id: str | None = None,
     model_config: dict | None = None,
     parser: str | None = None,
+    budget_ticket: str | None = None,
 ):
     """后台运行 pipeline（委托统一入口包装器）。"""
     await _execute_pipeline_entry(
@@ -978,7 +1061,7 @@ async def _run_pipeline_background(
         log_id,
         None,
         lambda session: run_pipeline(
-            file_id, file_name, file_content_bytes, session,
+            file_id, file_name, pdf_path, session,
             callback_url=callback_url, callback_mode=callback_mode,
             parser=parser,
             **({"model_config": model_config} if model_config is not None else {}),
@@ -987,17 +1070,19 @@ async def _run_pipeline_background(
         is_retry=False,
         enable_heartbeat=False,
         reraise=False,
+        budget_ticket=budget_ticket,
     )
 
 
 async def _stream_pipeline_generator(
     file_id: str,
     file_name: str,
-    file_content_bytes: bytes,
+    pdf_path: Path | bytes,
     type_id: str = "default",
     log_id: str | None = None,
     model_config: dict | None = None,
     parser: str | None = None,
+    budget_ticket: str | None = None,
 ):
     """流式 pipeline 生成器（委托统一流式入口包装器）。"""
     async with aclosing(
@@ -1008,13 +1093,14 @@ async def _stream_pipeline_generator(
             log_id,
             None,
             lambda session: run_pipeline_stream(
-                file_id, file_name, file_content_bytes, session,
+                file_id, file_name, pdf_path, session,
                 parser=parser,
                 **({"model_config": model_config} if model_config is not None else {}),
             ),
             type_id=type_id,
             is_retry=False,
             enable_heartbeat=False,
+            budget_ticket=budget_ticket,
         )
     ) as stream:
         async for event in stream:
@@ -1064,98 +1150,147 @@ async def parse_file(
       {"file_id": "...", "status": "parsing/tableing/chunking/embedding/extracting/analyzing/complete"}
     - callback_mode=simple 时，抽取/分析阶段不发 field_done / rule_done，只发一次 stage_done。
     """
-    cfg = get_config().mineru
+    app_cfg = get_config()
+    cfg = app_cfg.mineru
+    storage_cfg = app_cfg.storage
 
     try:
         request_model_config = parse_model_config(model_config_json)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    # 检查文件大小
-    file_content_bytes = await file.read()
-    if len(file_content_bytes) > cfg.max_file_size:
-        return ResponseWrapper(
-            code=400,
-            message=f"文件大小超过限制 ({cfg.max_file_size // 1024 // 1024}MB)",
+    # O(1) 前置准入检查（未读取文件正文前执行）
+    if request is not None:
+        raw_content_length = request.headers.get("content-length")
+        if raw_content_length:
+            try:
+                content_length = int(raw_content_length)
+            except ValueError:
+                content_length = -1
+            if content_length > cfg.max_file_size + _CONTENT_LENGTH_OVERHEAD_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"文件大小超过限制 ({max(1, cfg.max_file_size // 1024 // 1024)}MB)",
+                )
+
+    from utils import vl_client as _vl_client_for_storage
+
+    pdf_dir = _vl_client_for_storage._get_pdf_storage_dir()
+    min_free_disk_bytes = getattr(storage_cfg, "min_free_disk_bytes", 0)
+    if min_free_disk_bytes > 0:
+        disk_free = (await asyncio.to_thread(shutil.disk_usage, _resolve_disk_probe_path(pdf_dir))).free
+        if disk_free < min_free_disk_bytes:
+            raise HTTPException(
+                status_code=503,
+                detail="服务器磁盘剩余空间不足，暂不接受新文件上传，请稍后重试",
+            )
+
+    max_queued_files = getattr(storage_cfg, "max_queued_files", 50)
+    max_queued_bytes = getattr(storage_cfg, "max_queued_bytes", 0)
+    budget_ticket = f"upload-{uuid.uuid4().hex}"
+    if not try_reserve_file_slot(budget_ticket, max_queued_files):
+        raise HTTPException(
+            status_code=429,
+            detail="当前上传与排队文件数已达上限，请稍后重试",
+            headers={"Retry-After": "5"},
         )
 
-    file_name = file.filename or "unknown.pdf"
-    type_id = (type_id or "default").strip() or "default"
+    handed_off = False
+    tmp_path: Path | None = None
+    pdf_target: Path | None = None
+    pdf_committed = False
+    try:
+        file_name = file.filename or "unknown.pdf"
+        type_id = (type_id or "default").strip() or "default"
 
-    # 校验文档类型存在。不校验的话，错的 type_id 会静默建档并跑完整条管线，
-    # 最终 progress=complete 但字段/规则查不到任何配置、提取与分析结果全空——
-    # 调用方只看到「处理完成」，排查不到是类型传错了。
-    # 用 HTTPException 而非 ResponseWrapper(code=400)：前端三条上传路径都只认
-    # HTTP 状态码（ui/js/api.js 的 request / xhr.status / response.ok），body 里的
-    # code 无人消费；stream 模式下更会被当成 SSE 流读进去然后静默 resolve。
-    # 只校验存在性，不看 enabled：禁用类型的上传维持原行为。
-    # 'default' 由 init_service 启动时 INSERT IGNORE 保证存在，无需特例放行。
-    from model.database import get_session_factory
-    from service.type_param_store import (
-        ParamValidationError,
-        load_type_param_defs,
-        normalize_raw_params,
-        resolve_input_params,
-    )
+        # 校验文档类型存在。不校验的话，错的 type_id 会静默建档并跑完整条管线，
+        # 最终 progress=complete 但字段/规则查不到任何配置、提取与分析结果全空——
+        # 调用方只看到「处理完成」，排查不到是类型传错了。
+        # 用 HTTPException 而非 ResponseWrapper(code=400)：前端三条上传路径都只认
+        # HTTP 状态码（ui/js/api.js 的 request / xhr.status / response.ok），body 里的
+        # code 无人消费；stream 模式下更会被当成 SSE 流读进去然后静默 resolve。
+        # 只校验存在性，不看 enabled：禁用类型的上传维持原行为。
+        # 'default' 由 init_service 启动时 INSERT IGNORE 保证存在，无需特例放行。
+        from model.database import get_session_factory
+        from service.type_param_store import (
+            ParamValidationError,
+            load_type_param_defs,
+            normalize_raw_params,
+            resolve_input_params,
+        )
 
-    session_factory = get_session_factory()
-    async with session_factory() as db:
-        doc_type_row = (
-            await db.execute(
-                select(DocType.type_id, DocType.default_parser).where(DocType.type_id == type_id)
-            )
-        ).first()
-        if not doc_type_row:
-            raise HTTPException(status_code=400, detail=f"文档类型不存在: {type_id}")
-        try:
-            effective_parser = resolve_effective_parser(parser, doc_type_row[1])
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        session_factory = get_session_factory()
+        async with session_factory() as db:
+            doc_type_row = (
+                await db.execute(
+                    select(DocType.type_id, DocType.default_parser).where(DocType.type_id == type_id)
+                )
+            ).first()
+            if not doc_type_row:
+                raise HTTPException(status_code=400, detail=f"文档类型不存在: {type_id}")
+            try:
+                effective_parser = resolve_effective_parser(parser, doc_type_row[1])
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        # 入参校验必须早于建档：传参错误是调用方的 bug，放过去的代价是跑完 MinerU
-        # 与几十次 LLM 调用之后，几个字段悄悄用空串抽出了错的结果。
-        try:
-            param_defs = await load_type_param_defs(type_id, db)
-            input_params = resolve_input_params(param_defs, normalize_raw_params(params))
-        except ParamValidationError as e:
-            raise HTTPException(status_code=400, detail=str(e)) from e
+            # 入参校验必须早于建档：传参错误是调用方的 bug，放过去的代价是跑完 MinerU
+            # 与几十次 LLM 调用之后，几个字段悄悄用空串抽出了错的结果。
+            try:
+                param_defs = await load_type_param_defs(type_id, db)
+                input_params = resolve_input_params(param_defs, normalize_raw_params(params))
+            except ParamValidationError as e:
+                raise HTTPException(status_code=400, detail=str(e)) from e
 
-        try:
-            field_versions = parse_version_map_json(field_versions_json, "field_versions")
-            rule_versions = parse_version_map_json(rule_versions_json, "rule_versions")
-            config_snapshot = await resolve_file_config_snapshot(
-                db, type_id, field_versions, rule_versions
-            )
-        except ConfigVersionError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            try:
+                field_versions = parse_version_map_json(field_versions_json, "field_versions")
+                rule_versions = parse_version_map_json(rule_versions_json, "rule_versions")
+                config_snapshot = await resolve_file_config_snapshot(
+                    db, type_id, field_versions, rule_versions
+                )
+            except ConfigVersionError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         file_id = generate_file_id(type_id, file_name)
+        pdf_target = _vl_client_for_storage.pdf_path(file_id)
+        tmp_path = pdf_target.parent / ".tmp" / f"{file_id}.part"
 
-        # 持久化原始 PDF 字节，VL 抽取依赖（写盘失败不阻断主流程）
+        # 流式 1 MiB 分块落盘（不占 DB 连接），写满即删 .part 返 413
         with log_context(file_id=file_id, type_id=type_id):
             try:
-                from utils import vl_client as _vl_client_for_storage
-                pdf_target = _vl_client_for_storage.pdf_path(file_id)
-                pdf_target.parent.mkdir(parents=True, exist_ok=True)
-                pdf_target.write_bytes(file_content_bytes)
+                total_bytes = await _stream_upload_to_part_file(
+                    file, tmp_path, cfg.max_file_size
+                )
+            except _UploadTooLargeError:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"文件大小超过限制 ({max(1, cfg.max_file_size // 1024 // 1024)}MB)",
+                )
+            except HTTPException:
+                raise
             except Exception as e:
-                logger.warning("写盘 PDF 失败（不阻断 pipeline）: file_id={} error={}", file_id, e)
+                logger.error("流式写盘 PDF 失败: file_id={} error={}", file_id, e)
+                raise HTTPException(status_code=500, detail="文件写入磁盘失败") from e
 
-        # file_id 已带纳秒时间戳，每次上传都是全新记录，直接建档
-        new_file = FileModel(
-            file_id=file_id,
-            type_id=type_id,
-            file_name=file_name,
-            file_size=len(file_content_bytes),
-            parser=effective_parser,
-            input_params=input_params,
-            config_snapshot=config_snapshot,
-            # 初始即排队态：拿到 global_pipeline 令牌后由 parse_service 改写为 parsing，
-            # 排队时长因此不计入解析耗时
-            progress="queued",
-        )
-        db.add(new_file)
-        log_id = new_log_id()
+            if total_bytes <= 0:
+                await asyncio.to_thread(_unlink_quietly, tmp_path)
+                raise HTTPException(status_code=400, detail="上传文件为空")
+
+            if not add_reserved_bytes(budget_ticket, total_bytes, max_queued_bytes):
+                await asyncio.to_thread(_unlink_quietly, tmp_path)
+                raise HTTPException(
+                    status_code=429,
+                    detail="当前排队文件总大小已达预算上限，请稍后重试",
+                    headers={"Retry-After": "5"},
+                )
+
+            try:
+                await asyncio.to_thread(os.replace, tmp_path, pdf_target)
+                pdf_committed = True
+            except Exception as e:
+                await asyncio.to_thread(_unlink_quietly, tmp_path)
+                logger.error("原子落位 PDF 失败: file_id={} error={}", file_id, e)
+                raise HTTPException(status_code=500, detail="文件落盘失败") from e
+
         raw_input = await _raw_file_request(request) if request else {
             "file": "xxx", "mode": mode, "type_id": type_id, "callback_url": callback_url,
             "callback_mode": callback_mode.value, "params": params,
@@ -1163,82 +1298,125 @@ async def parse_file(
             "field_versions": field_versions_json,
             "rule_versions": rule_versions_json,
         }
-        await db.commit()
-    from service.invocation_log_service import create_log
-    await create_log(
-        log_id=log_id, kind="file_parse", status="queued", file_id=file_id,
-        file_name=file_name, file_size=len(file_content_bytes), type_id=type_id,
-        request_input=raw_input, parameters={"mode": mode, "type_id": type_id, "parser": effective_parser,
-            "callback_url": callback_url, "callback_mode": callback_mode.value,
-            "input_params": input_params,
-            "config_versions": version_map_from_snapshot(config_snapshot),
-            "model_config": redact_model_config(request_model_config)}, created_at=datetime.now(),
-    )
 
-    # 非阻塞合并唤醒后台 PDF 保留清理循环，避免在 BackgroundTasks 中串行阻断管线启动
-    trigger_retention_check()
+        # 落盘成功后再开短事务受理；若 DB 写入失败，立即删除已落盘 PDF 并释放预算
+        log_id = new_log_id()
+        try:
+            async with session_factory() as db:
+                # file_id 已带纳秒时间戳，每次上传都是全新记录，直接建档
+                new_file = FileModel(
+                    file_id=file_id,
+                    type_id=type_id,
+                    file_name=file_name,
+                    file_size=total_bytes,
+                    parser=effective_parser,
+                    input_params=input_params,
+                    config_snapshot=config_snapshot,
+                    # 初始即排队态：拿到 global_pipeline 令牌后由 parse_service 改写为 parsing，
+                    # 排队时长因此不计入解析耗时
+                    progress="queued",
+                )
+                db.add(new_file)
+                await db.commit()
+        except BaseException:
+            if pdf_committed and pdf_target is not None:
+                await asyncio.to_thread(_unlink_quietly, pdf_target)
+                pdf_committed = False
+            raise
 
-    if mode == "async":
-        background_tasks.add_task(
-            _run_pipeline_background,
-            file_id,
-            file_name,
-            file_content_bytes,
-            callback_url,
-            type_id,
-            callback_mode.value,
-            log_id,
-            request_model_config,
-            effective_parser,
-        )
-        return ResponseWrapper(
-            message="文件已提交处理（异步）",
-            data={
-                "file_id": file_id,
-                "parser": effective_parser,
+        from service.invocation_log_service import create_log
+        await create_log(
+            log_id=log_id, kind="file_parse", status="queued", file_id=file_id,
+            file_name=file_name, file_size=total_bytes, type_id=type_id,
+            request_input=raw_input, parameters={"mode": mode, "type_id": type_id, "parser": effective_parser,
+                "callback_url": callback_url, "callback_mode": callback_mode.value,
+                "input_params": input_params,
                 "config_versions": version_map_from_snapshot(config_snapshot),
-            },
+                "model_config": redact_model_config(request_model_config)}, created_at=datetime.now(),
         )
-    elif mode == "stream":
-        return ClosingStreamingResponse(
-            _stream_pipeline_generator(
-                file_id, file_name, file_content_bytes, type_id, log_id, request_model_config, effective_parser
-            ),
-            media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache",
-                "Connection": "keep-alive",
-                "X-Accel-Buffering": "no",
-            },
-        )
-    elif mode == "sync":
-        await _execute_pipeline_entry(
-            file_id,
-            file_name,
-            "parsing",
-            log_id,
-            None,
-            lambda session: run_pipeline(
-                file_id, file_name, file_content_bytes, session,
-                callback_url=callback_url, callback_mode=callback_mode.value,
-                parser=effective_parser,
-                **({"model_config": request_model_config} if request_model_config is not None else {}),
-            ),
-            type_id=type_id,
-            is_retry=False,
-            enable_heartbeat=False,
-            reraise=True,
-        )
-        return ResponseWrapper(
-            message="文件处理完成",
-            data={
-                "file_id": file_id,
-                "parser": effective_parser,
-                "config_versions": version_map_from_snapshot(config_snapshot),
-            },
-        )
-    else:
-        raise HTTPException(status_code=422, detail=f"无效的 mode 参数: {mode}")
+
+        # 非阻塞合并唤醒后台 PDF 保留清理循环，避免在 BackgroundTasks 中串行阻断管线启动
+        trigger_retention_check()
+
+        if mode == "async":
+            background_tasks.add_task(
+                _run_pipeline_background,
+                file_id,
+                file_name,
+                pdf_target,
+                callback_url,
+                type_id,
+                callback_mode.value,
+                log_id,
+                request_model_config,
+                effective_parser,
+                budget_ticket=budget_ticket,
+            )
+            handed_off = True
+            return ResponseWrapper(
+                message="文件已提交处理（异步）",
+                data={
+                    "file_id": file_id,
+                    "parser": effective_parser,
+                    "config_versions": version_map_from_snapshot(config_snapshot),
+                },
+            )
+        elif mode == "stream":
+            response = ClosingStreamingResponse(
+                _stream_pipeline_generator(
+                    file_id,
+                    file_name,
+                    pdf_target,
+                    type_id,
+                    log_id,
+                    request_model_config,
+                    effective_parser,
+                    budget_ticket=budget_ticket,
+                ),
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "Connection": "keep-alive",
+                    "X-Accel-Buffering": "no",
+                },
+            )
+            handed_off = True
+            return response
+        elif mode == "sync":
+            handed_off = True
+            await _execute_pipeline_entry(
+                file_id,
+                file_name,
+                "parsing",
+                log_id,
+                None,
+                lambda session: run_pipeline(
+                    file_id, file_name, pdf_target, session,
+                    callback_url=callback_url, callback_mode=callback_mode.value,
+                    parser=effective_parser,
+                    **({"model_config": request_model_config} if request_model_config is not None else {}),
+                ),
+                type_id=type_id,
+                is_retry=False,
+                enable_heartbeat=False,
+                reraise=True,
+                budget_ticket=budget_ticket,
+            )
+            return ResponseWrapper(
+                message="文件处理完成",
+                data={
+                    "file_id": file_id,
+                    "parser": effective_parser,
+                    "config_versions": version_map_from_snapshot(config_snapshot),
+                },
+            )
+        else:
+            raise HTTPException(status_code=422, detail=f"无效的 mode 参数: {mode}")
+    finally:
+        if not handed_off:
+            if tmp_path is not None and not pdf_committed:
+                await asyncio.to_thread(_unlink_quietly, tmp_path)
+            release_budget(budget_ticket)
 
 
 @router.get("/{file_id}/status", response_model=ResponseWrapper)
@@ -1287,14 +1465,23 @@ async def get_file_pdf(file_id: str):
         raise HTTPException(status_code=404, detail="原始 PDF 不存在")
 
     pdf = vl_client.pdf_path(file_id)
-    if not pdf.is_file():
-        raise HTTPException(status_code=404, detail="原始 PDF 不存在")
-    return FileResponse(
-        pdf,
-        media_type="application/pdf",
-        filename=f"{file_id}.pdf",
-        content_disposition_type="inline",
-    )
+    register_active_pdf(file_id)
+    try:
+        if not pdf.is_file():
+            unregister_active_pdf(file_id)
+            raise HTTPException(status_code=404, detail="原始 PDF 不存在")
+        return FileResponse(
+            pdf,
+            media_type="application/pdf",
+            filename=f"{file_id}.pdf",
+            content_disposition_type="inline",
+            background=BackgroundTask(unregister_active_pdf, file_id),
+        )
+    except HTTPException:
+        raise
+    except Exception:
+        unregister_active_pdf(file_id)
+        raise
 
 
 def _cleanup_file_artifacts(file_id: str, type_id: str = "default") -> None:

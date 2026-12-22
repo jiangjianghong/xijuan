@@ -544,6 +544,9 @@ class StorageConfig(BaseModel):
     max_retention_minutes: int = Field(0, ge=0)      # PDF 最久保存时间(分钟)，0=不限
     cleanup_interval_minutes: int = Field(10, ge=1)  # 后台清理扫描周期(分钟)
     protect_recent_minutes: int = Field(15, ge=1)    # 近期上传保护窗(分钟)，保护刚上传文件及临时分片
+    max_queued_files: int = Field(50, ge=1)          # 在传/排队/执行文件件数上限
+    max_queued_bytes: int = Field(4 * 1024 * 1024 * 1024, ge=0)     # 排队/在传总字节预算上限，0=不限
+    min_free_disk_bytes: int = Field(2 * 1024 * 1024 * 1024, ge=0)  # 上传目录最小磁盘剩余字节，0=不限
 
 
 class SettingsSecurityConfig(BaseModel):

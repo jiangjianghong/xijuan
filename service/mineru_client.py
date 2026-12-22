@@ -209,26 +209,48 @@ async def _invoke_callback(cb: Optional[Callable[..., Any]], *args: Any) -> None
         await result
 
 
+def _ensure_pdf_source(
+    file_content: Optional[bytes],
+    pdf_path: Optional[Path],
+) -> tuple[Optional[bytes], Optional[Path]]:
+    """校验并返回可用的 PDF 输入源（优先使用磁盘路径流式上传）。"""
+    if pdf_path is not None:
+        return None, Path(pdf_path)
+    if file_content is not None:
+        return file_content, None
+    raise FileNotFoundError("缺少 PDF 文件源（pdf_path 与 file_content 均为空），无法提交解析")
+
+
 async def _parse_pdf_sync(
     *,
     file_name: str,
-    file_content: bytes,
+    file_content: Optional[bytes] = None,
+    pdf_path: Optional[Path] = None,
     file_id: Optional[str],
     base_url: str,
     timeout: int,
     max_parse_pages: Optional[int],
     backend: Optional[str],
 ) -> Dict[str, str]:
-    """同步调用 MinerU POST /file_parse 解析 PDF。"""
+    """同步调用 MinerU POST /file_parse 解析 PDF（支持路径流式读取）。"""
     url = f"{base_url.rstrip('/')}/file_parse"
-    files = {"files": (file_name, file_content, "application/pdf")}
     data = _build_parse_form_data(file_id, max_parse_pages, backend)
+    actual_bytes, actual_path = _ensure_pdf_source(file_content, pdf_path)
 
     page_limit = f"前 {max_parse_pages} 页" if max_parse_pages else "全部页"
     logger.info("调用 MinerU 同步解析: file_name={}, page_limit={}", file_name, page_limit)
 
     async with httpx.AsyncClient(timeout=build_httpx_timeout(timeout)) as client:
-        resp = await client.post(url, files=files, data=data)
+        if actual_path is not None:
+            fh = open(actual_path, "rb")
+            try:
+                files = {"files": (file_name, fh, "application/pdf")}
+                resp = await client.post(url, files=files, data=data)
+            finally:
+                fh.close()
+        else:
+            files = {"files": (file_name, actual_bytes, "application/pdf")}
+            resp = await client.post(url, files=files, data=data)
         resp.raise_for_status()
         return _parse_response_payload(resp)
 
@@ -238,23 +260,31 @@ async def _submit_async_task(
     *,
     base_url: str,
     file_name: str,
-    file_content: bytes,
+    file_content: Optional[bytes] = None,
+    pdf_path: Optional[Path] = None,
     file_id: Optional[str],
     max_parse_pages: Optional[int],
     backend: Optional[str],
     submit_timeout: int,
     deadline: Optional[float] = None,
 ) -> str:
-    """向 MinerU POST /tasks 提交异步解析任务，返回 task_id。"""
+    """向 MinerU POST /tasks 提交异步解析任务，返回 task_id。
+
+    当传入 `pdf_path` 时，每次重试循环内都会重新 `open(pdf_path, "rb")`
+    并在 `finally` 中关闭句柄，确保重试不会上传已读到 EOF 的 0 字节文件。
+    """
     submit_url = f"{base_url.rstrip('/')}/tasks"
     data = _build_parse_form_data(file_id, max_parse_pages, backend)
+    actual_bytes, actual_path = _ensure_pdf_source(file_content, pdf_path)
     max_attempts = len(_SUBMIT_RETRY_DELAYS) + 1
     timeout_msg = f"MinerU 异步解析超时（提交阶段）(file_name={file_name})"
 
     for attempt in range(1, max_attempts + 1):
         req_timeout = _resolve_deadline_timeout(submit_timeout, deadline, timeout_msg)
-        files = {"files": (file_name, file_content, "application/pdf")}
+        fh = open(actual_path, "rb") if actual_path is not None else None
         try:
+            source = fh if fh is not None else actual_bytes
+            files = {"files": (file_name, source, "application/pdf")}
             resp = await client.post(
                 submit_url,
                 files=files,
@@ -275,6 +305,9 @@ async def _submit_async_task(
             )
             await _sleep_with_deadline(delay, deadline, timeout_msg)
             continue
+        finally:
+            if fh is not None:
+                fh.close()
 
         if resp.status_code in (429, 503):
             if attempt >= max_attempts:
@@ -436,7 +469,8 @@ async def _probe_resume_task(
 async def _parse_pdf_async(
     *,
     file_name: str,
-    file_content: bytes,
+    file_content: Optional[bytes] = None,
+    pdf_path: Optional[Path] = None,
     file_id: Optional[str],
     base_url: str,
     timeout: int,
@@ -501,6 +535,7 @@ async def _parse_pdf_async(
                         base_url=base_url,
                         file_name=file_name,
                         file_content=file_content,
+                        pdf_path=pdf_path,
                         file_id=file_id,
                         max_parse_pages=max_parse_pages,
                         backend=backend,
@@ -649,8 +684,9 @@ async def _parse_pdf_async(
 
 async def parse_pdf(
     file_name: str,
-    file_content: bytes,
+    file_content: Optional[bytes] = None,
     *,
+    pdf_path: Optional[Path] = None,
     file_id: Optional[str] = None,
     base_url: Optional[str] = None,
     timeout: Optional[int] = None,
@@ -679,6 +715,7 @@ async def parse_pdf(
         return await _parse_pdf_async(
             file_name=file_name,
             file_content=file_content,
+            pdf_path=Path(pdf_path) if pdf_path is not None else None,
             file_id=file_id,
             base_url=effective_base_url,
             timeout=effective_timeout,
@@ -700,6 +737,7 @@ async def parse_pdf(
     return await _parse_pdf_sync(
         file_name=file_name,
         file_content=file_content,
+        pdf_path=Path(pdf_path) if pdf_path is not None else None,
         file_id=file_id,
         base_url=effective_base_url,
         timeout=effective_timeout,

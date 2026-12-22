@@ -7,6 +7,7 @@ import inspect
 import json
 import time
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Callable, List, Optional, Tuple
 
 from loguru import logger
@@ -115,16 +116,37 @@ async def _save_file_content_once(
 
 async def parse_file(
     file_path: str,
-    file_content_bytes: bytes,
+    file_content_bytes: bytes | Path | str | None,
     file_id: str,
     session: AsyncSession,
     parser: Optional[str] = None,
     on_progress: Optional[Callable[[str, str], Any]] = None,
     run_version: int | None = None,
     mark_on_failure: bool = True,
+    pdf_path: Optional[Path] = None,
 ) -> Tuple[str, str]:
-    """调用 MinerU 或 PyMuPDF 解析文件，返回 Markdown 内容和 middle_json。"""
+    """调用 MinerU 或 PyMuPDF 解析文件，返回 Markdown 内容和 middle_json。
+
+    支持传入 `pdf_path`（或直接把 `Path` 作为第二个参数传入）进行流式读盘解析，
+    同时兼容旧调用方直接传入 `bytes`。
+    """
     logger.info("开始解析文件: {}", file_id)
+
+    actual_pdf_path: Optional[Path] = None
+    actual_bytes: Optional[bytes] = None
+    if pdf_path is not None:
+        actual_pdf_path = Path(pdf_path)
+    elif isinstance(file_content_bytes, (Path, str)):
+        actual_pdf_path = Path(file_content_bytes)
+    else:
+        actual_bytes = file_content_bytes
+
+    parse_pdf_source_kwargs: dict[str, Any] = {}
+    if actual_pdf_path is not None:
+        parse_pdf_source_kwargs["file_content"] = None
+        parse_pdf_source_kwargs["pdf_path"] = actual_pdf_path
+    else:
+        parse_pdf_source_kwargs["file_content"] = actual_bytes
 
     try:
         cfg = get_config().mineru
@@ -199,10 +221,13 @@ async def parse_file(
 
         if effective_parser == "pymupdf":
             limiter = get_limiter("pymupdf_parse", get_config().mineru.pymupdf_queue_width)
+            fast_source: bytes | Path = (
+                actual_pdf_path if actual_pdf_path is not None else (actual_bytes or b"")
+            )
             async with limiter.context({"file_id": file_id, "stage": "parsing"}):
                 content, middle_json_str, gate = await asyncio.to_thread(
                     parse_pdf_fast_for_pipeline,
-                    file_content_bytes,
+                    fast_source,
                     max_parse_pages=type_cfg.max_parse_pages,
                 )
             if gate.get("decision") in ("warn_mixed_image_tables", "fallback_mineru"):
@@ -231,7 +256,7 @@ async def parse_file(
             async with limiter.context({"file_id": file_id, "stage": "parsing"}):
                 result = await parse_pdf(
                     file_name=file_path,
-                    file_content=file_content_bytes,
+                    **parse_pdf_source_kwargs,
                     file_id=file_id,
                     base_url=cfg.base_url,
                     timeout=cfg.parse_timeout,
@@ -249,7 +274,7 @@ async def parse_file(
             async with limiter.context({"file_id": file_id, "stage": "parsing"}):
                 result = await parse_pdf(
                     file_name=file_path,
-                    file_content=file_content_bytes,
+                    **parse_pdf_source_kwargs,
                     file_id=file_id,
                     base_url=cfg.base_url,
                     timeout=cfg.parse_timeout,

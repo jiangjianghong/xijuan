@@ -17,6 +17,7 @@ import re
 import time
 from collections import Counter
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import fitz
@@ -678,7 +679,7 @@ def _merge_paragraph_blocks(blocks: List[_RawBlock], body_size: float) -> List[_
 
 
 def parse_pdf_bytes_fast(
-    file_bytes: bytes,
+    file_bytes: bytes | Path | str,
     *,
     max_parse_pages: Optional[int] = None,
     strip_header_footer: bool = True,
@@ -686,13 +687,16 @@ def parse_pdf_bytes_fast(
     detect_borderless: bool = True,
     include_preview_extras: bool = True,
 ) -> Dict[str, Any]:
-    """从内存 PDF 字节流执行路线一轻量快速解析。
+    """从内存 PDF 字节流或本地文件路径执行路线一轻量快速解析。
 
     include_preview_extras=False 时跳过预览用大纲/表名二次提取与页码重算校验，
     供生产管线 parsing 阶段极速返回 (content, middle_json, gate)。
     """
     t_start = time.perf_counter()
-    doc = fitz.open(stream=file_bytes, filetype="pdf")
+    if isinstance(file_bytes, (Path, str)):
+        doc = fitz.open(str(file_bytes))
+    else:
+        doc = fitz.open(stream=file_bytes, filetype="pdf")
     try:
         if doc.needs_pass:
             raise ValueError("PDF 已加密且需要密码，暂不支持快速解析")
@@ -1121,7 +1125,7 @@ def parse_pdf_bytes_fast(
 
 
 def parse_pdf_fast_for_pipeline(
-    file_bytes: bytes,
+    file_bytes: bytes | Path | str,
     *,
     max_parse_pages: Optional[int] = None,
 ) -> Tuple[str, str, Dict[str, Any]]:

@@ -8,6 +8,7 @@ import inspect
 import json
 import time
 from datetime import datetime
+from pathlib import Path
 from typing import Any, AsyncGenerator, Dict, List
 
 import anyio
@@ -75,7 +76,7 @@ def _sse_event(event: str, data: Dict[str, Any]) -> str:
 
 async def _parse_file_with_stream_progress(
     file_path: str,
-    file_content_bytes: bytes,
+    file_content_bytes: bytes | Path | str | None,
     file_id: str,
     session: AsyncSession,
     parser: str | None = None,
@@ -514,7 +515,7 @@ async def _finalize_aborted_stream(
 async def run_pipeline_stream(
     file_id: str,
     file_path: str,
-    file_content_bytes: bytes,
+    file_content_bytes: bytes | Path | str | None,
     session: AsyncSession,
     parser: str | None = None,
     run_version: int | None = None,
@@ -885,7 +886,7 @@ async def run_pipeline_stream(
 async def run_pipeline(
     file_id: str,
     file_path: str,
-    file_content_bytes: bytes,
+    file_content_bytes: bytes | Path | str | None,
     session: AsyncSession,
     callback_url: str | None = None,
     callback_mode: str | None = None,
@@ -906,7 +907,7 @@ async def run_pipeline(
     Args:
         file_id: 文件 ID。
         file_path: 文件路径/文件名。
-        file_content_bytes: 文件二进制内容。
+        file_content_bytes: 持久化 PDF 路径（Path，推荐）或兼容旧调用方的字节内容。
         session: 数据库会话。
         callback_url: 可选回调地址，每个阶段完成后 POST 状态通知。
         callback_mode: 回调粒度。`simple` 时抽取/分析阶段不发 field_done / rule_done。
@@ -1203,11 +1204,7 @@ async def run_from_stage_stream(
             from utils import vl_client as _vl_client_for_retry
 
             pdf_file = _vl_client_for_retry.pdf_path(file_id)
-            pdf_bytes = (
-                await asyncio.to_thread(pdf_file.read_bytes)
-                if pdf_file.exists()
-                else b""
-            )
+            pdf_source = pdf_file if pdf_file.exists() else None
 
             yield _sse_event("parsing_start", {
                 "file_id": file_id,
@@ -1218,7 +1215,7 @@ async def run_from_stage_stream(
             content, middle_json_str = "", ""
             async with contextlib.aclosing(
                 _parse_file_with_stream_progress(
-                    orig_name, pdf_bytes, file_id, session, parser=parser,
+                    orig_name, pdf_source, file_id, session, parser=parser,
                     run_version=effective_run_version,
                 )
             ) as parse_stream:
@@ -1621,15 +1618,11 @@ async def run_from_stage(
             from utils import vl_client as _vl_client_for_retry
 
             pdf_file = _vl_client_for_retry.pdf_path(file_id)
-            pdf_bytes = (
-                await asyncio.to_thread(pdf_file.read_bytes)
-                if pdf_file.exists()
-                else b""
-            )
+            pdf_source = pdf_file if pdf_file.exists() else None
 
             await notify_callback(callback_url, file_id, "parsing")
             content, middle_json_str = await parse_file(
-                orig_name, pdf_bytes, file_id, session, parser=parser,
+                orig_name, pdf_source, file_id, session, parser=parser,
                 mark_on_failure=False,
                 **_version_kwarg(effective_run_version),
             )
