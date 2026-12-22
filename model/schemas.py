@@ -235,7 +235,7 @@ class ImportConfigsResponse(BaseModel):
 
 
 class DocTypeBatchDeleteRequest(BaseModel):
-    type_ids: List[str]
+    type_ids: List[str] = Field(..., min_length=1, max_length=50)
     force: bool = False
 
 

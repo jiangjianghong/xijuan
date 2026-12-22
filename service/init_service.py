@@ -30,7 +30,7 @@ from utils.milvus_client import MilvusClient
 
 
 # 数据库 schema 版本与初始化锁配置
-CURRENT_SCHEMA_VERSION = 2
+CURRENT_SCHEMA_VERSION = 3
 SCHEMA_VERSION_META_KEY = "schema_version"
 SCHEMA_INIT_LOCK_NAME = "xijuan_schema_init"
 SCHEMA_INIT_LOCK_TIMEOUT = 30
@@ -44,6 +44,22 @@ _SCHEMA_META_DDL = (
     "`meta_value` VARCHAR(255) NOT NULL, "
     "`updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP "
     "ON UPDATE CURRENT_TIMESTAMP"
+    ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
+)
+
+_PENDING_CLEANUP_DDL = (
+    "CREATE TABLE IF NOT EXISTS `pending_cleanup` ("
+    "`id` BIGINT AUTO_INCREMENT PRIMARY KEY, "
+    "`file_id` VARCHAR(64) NOT NULL, "
+    "`target` VARCHAR(32) NOT NULL, "
+    "`status` VARCHAR(16) NOT NULL DEFAULT 'pending', "
+    "`attempts` INT NOT NULL DEFAULT 0, "
+    "`last_error` TEXT NULL, "
+    "`created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+    "`updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP "
+    "ON UPDATE CURRENT_TIMESTAMP, "
+    "INDEX `ix_pending_cleanup_status` (`status`, `created_at`), "
+    "INDEX `ix_pending_cleanup_file` (`file_id`, `target`)"
     ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
 )
 
@@ -151,6 +167,14 @@ _INDEX_MIGRATIONS: list[tuple[str, str, str]] = [
     ("analysis_task", "ix_analysis_task_status_created", "`status`, `created_at`"),
 ]
 
+# 待移除冗余单列索引清单（主键均已以 file_id 打头，Bug 11）
+_INDEX_DROP_MIGRATIONS: list[tuple[str, str]] = [
+    ("file_table", "ix_file_table_file_id"),
+    ("file_chunk", "ix_file_chunk_file_id"),
+    ("extraction_result", "ix_extraction_result_file_id"),
+    ("analysis_result", "ix_analysis_result_file_id"),
+]
+
 
 def compute_migrations_hash() -> str:
     """计算当前全部结构迁移清单的 SHA-256 哈希，防止增改迁移漏递增版本号。"""
@@ -162,6 +186,7 @@ def compute_migrations_hash() -> str:
         ],
         "longtext": [list(item) for item in _LONGTEXT_MIGRATIONS],
         "indexes": [list(item) for item in _INDEX_MIGRATIONS],
+        "drop_indexes": [list(item) for item in _INDEX_DROP_MIGRATIONS],
     }
     raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
@@ -191,6 +216,13 @@ def _is_mysql_duplicate_ddl_error(exc: DBAPIError) -> bool:
     orig = getattr(exc, "orig", None)
     args = getattr(orig, "args", ())
     return bool(args and args[0] in (1060, 1061))
+
+
+def _is_mysql_missing_index_error(exc: DBAPIError) -> bool:
+    """识别 MySQL 索引已不存在的竞争错误：1091 Can't DROP key。"""
+    orig = getattr(exc, "orig", None)
+    args = getattr(orig, "args", ())
+    return bool(args and args[0] == 1091)
 
 
 @asynccontextmanager
@@ -378,6 +410,7 @@ async def _run_schema_ddl_and_backfills(conn) -> None:
         )
 
     await conn.run_sync(Base.metadata.create_all)
+    await conn.execute(text(_PENDING_CLEANUP_DDL))
     await _ensure_agent_attachment_mediumblob(conn)
 
     # 自动补充新列（仅当列不存在时添加）
@@ -464,6 +497,28 @@ async def _run_schema_ddl_and_backfills(conn) -> None:
             except DBAPIError as exc:
                 if _is_mysql_duplicate_ddl_error(exc):
                     logger.debug("索引 {}.{} 已存在，跳过", table_name, index_name)
+                else:
+                    raise
+
+    # 幂等移除冗余单列索引（复合主键已以 file_id 打头）
+    for table_name, index_name in _INDEX_DROP_MIGRATIONS:
+        result = await conn.execute(
+            text(
+                "SELECT COUNT(*) FROM information_schema.STATISTICS "
+                "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :table_name "
+                "AND INDEX_NAME = :index_name"
+            ),
+            {"table_name": table_name, "index_name": index_name},
+        )
+        if result.scalar() > 0:
+            try:
+                await conn.execute(
+                    text(f"DROP INDEX `{index_name}` ON `{table_name}`")
+                )
+                logger.info("已移除 {} 表冗余索引 {}", table_name, index_name)
+            except DBAPIError as exc:
+                if _is_mysql_missing_index_error(exc):
+                    logger.debug("索引 {}.{} 已不存在，跳过", table_name, index_name)
                 else:
                     raise
 

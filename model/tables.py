@@ -302,10 +302,6 @@ class FileTable(Base):
     end_pos: Mapped[int] = mapped_column(Integer, default=0)    # 原文结束位置
     page_num: Mapped[str | None] = mapped_column(String(20), nullable=True, default="")
 
-    __table_args__ = (
-        Index("ix_file_table_file_id", "file_id"),
-    )
-
 
 # ── 4. file_chunk 表 ────────────────────────────────────────
 
@@ -320,10 +316,6 @@ class FileChunk(Base):
     start_pos: Mapped[int] = mapped_column(Integer, default=0)  # 原文起始位置
     end_pos: Mapped[int] = mapped_column(Integer, default=0)    # 原文结束位置
     page_num: Mapped[str | None] = mapped_column(String(20), nullable=True, default="")
-
-    __table_args__ = (
-        Index("ix_file_chunk_file_id", "file_id"),
-    )
 
 
 # ── 5. extraction_field 表 ──────────────────────────────────
@@ -484,10 +476,6 @@ class ExtractionResult(Base):
     model_pages: Mapped[list | None] = mapped_column(JSON, nullable=True)
     token_usage: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
-    __table_args__ = (
-        Index("ix_extraction_result_file_id", "file_id"),
-    )
-
 
 # ── 9. analysis_result 表 ───────────────────────────────────
 
@@ -505,8 +493,28 @@ class AnalysisResult(Base):
     source_refs: Mapped[dict | None] = mapped_column(JSON, nullable=True)  # 依赖字段的参考块
     token_usage: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
+
+# ── 10. pending_cleanup 表 ──────────────────────────────────
+
+class PendingCleanup(Base):
+    """外部资源待清理清单：随 DB 删除事务原子写入，提交后异步执行并支持失败重试。"""
+
+    __tablename__ = "pending_cleanup"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    file_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    target: Mapped[str] = mapped_column(String(32), nullable=False)  # 'milvus' / 'pdf'
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now()
+    )
+
     __table_args__ = (
-        Index("ix_analysis_result_file_id", "file_id"),
+        Index("ix_pending_cleanup_status", "status", "created_at"),
+        Index("ix_pending_cleanup_file", "file_id", "target"),
     )
 
 

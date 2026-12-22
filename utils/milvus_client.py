@@ -384,13 +384,26 @@ class MilvusClient:
         Args:
             file_id: 文件 ID。
         """
+        self.delete_by_file_ids([file_id])
+
+    def delete_by_file_ids(self, file_ids: List[str]) -> None:
+        """批量删除指定 file_id 列表的所有记录（使用 JSON 安全转义）。"""
+        cleaned = [str(fid) for fid in file_ids if fid]
+        if not cleaned:
+            return
         collection = self._collection
         if collection is None:
             collection = self.ensure_collection()
 
-        expr = f'file_id == "{file_id}"'
+        import json
+
+        if len(cleaned) == 1:
+            expr = f"file_id == {json.dumps(cleaned[0])}"
+        else:
+            values = ", ".join(json.dumps(fid) for fid in cleaned)
+            expr = f"file_id in [{values}]"
         collection.delete(expr)
-        logger.info("Milvus 删除 file_id={} 的所有记录", file_id)
+        logger.info("Milvus 批量删除 {} 个文件的所有记录", len(cleaned))
 
 
 _singleton: Optional["MilvusClient"] = None

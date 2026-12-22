@@ -54,6 +54,10 @@ from model.tables import (
     InvocationLog,
     Project,
 )
+from service.cleanup_service import (
+    cleanup_deleted_files_batch,
+    record_pending_cleanups,
+)
 from service.invocation_log_service import new_log_id, track_file_call
 from service.file_context_service import query_file_context
 from service.pipeline_service import run_from_stage, run_from_stage_stream, run_pipeline, run_pipeline_stream
@@ -562,14 +566,14 @@ async def batch_delete_files(
 ):
     """批量删除文件及关联数据。
 
-    MySQL 关联表同步删完并一次性提交;每个被成功删除的 file_id 都
-    调度一次后台 `_cleanup_file_artifacts` 处理 Milvus + PDF。
+    去重排序后按固定表顺序删除 MySQL 关联表并登记 `pending_cleanup` 清单；
+    commit() 成功后调度单一后台 `cleanup_deleted_files_batch` 处理 Milvus + PDF。
     """
     deleted_count = 0
     failed_ids: list[str] = []
-    cleanup_items: list[tuple[str, str]] = []
+    deleted_file_ids: list[str] = []
 
-    for file_id in request.file_ids:
+    for file_id in sorted(set(request.file_ids)):
         try:
             stmt = select(FileModel).where(FileModel.file_id == file_id)
             result = await db.execute(stmt)
@@ -579,24 +583,26 @@ async def batch_delete_files(
                 failed_ids.append(file_id)
                 continue
 
-            await db.execute(delete(FileContent).where(FileContent.file_id == file_id))
-            await db.execute(delete(FileTable).where(FileTable.file_id == file_id))
-            await db.execute(delete(FileChunk).where(FileChunk.file_id == file_id))
-            await db.execute(delete(ExtractionResult).where(ExtractionResult.file_id == file_id))
             await db.execute(delete(AnalysisResult).where(AnalysisResult.file_id == file_id))
+            await db.execute(delete(ExtractionResult).where(ExtractionResult.file_id == file_id))
+            await db.execute(delete(FileChunk).where(FileChunk.file_id == file_id))
+            await db.execute(delete(FileTable).where(FileTable.file_id == file_id))
+            await db.execute(delete(FileContent).where(FileContent.file_id == file_id))
             await db.execute(delete(FileModel).where(FileModel.file_id == file_id))
 
-            cleanup_items.append((file_id, file_record.type_id or "default"))
+            deleted_file_ids.append(file_id)
             deleted_count += 1
         except Exception as e:
             with log_context(file_id=file_id):
                 logger.error("删除文件失败 (file_id={}): {}", file_id, e)
             failed_ids.append(file_id)
 
+    if deleted_file_ids:
+        await record_pending_cleanups(db, deleted_file_ids)
     await db.commit()
 
-    for fid, item_type_id in cleanup_items:
-        background_tasks.add_task(_cleanup_file_artifacts, fid, item_type_id)
+    if deleted_file_ids:
+        background_tasks.add_task(cleanup_deleted_files_batch, deleted_file_ids)
 
     return ResponseWrapper(
         data=BatchDeleteResponse(
@@ -1019,15 +1025,16 @@ async def delete_file(
     if not file_record:
         raise HTTPException(status_code=404, detail="文件不存在")
 
-    await db.execute(delete(FileContent).where(FileContent.file_id == file_id))
-    await db.execute(delete(FileTable).where(FileTable.file_id == file_id))
-    await db.execute(delete(FileChunk).where(FileChunk.file_id == file_id))
-    await db.execute(delete(ExtractionResult).where(ExtractionResult.file_id == file_id))
     await db.execute(delete(AnalysisResult).where(AnalysisResult.file_id == file_id))
+    await db.execute(delete(ExtractionResult).where(ExtractionResult.file_id == file_id))
+    await db.execute(delete(FileChunk).where(FileChunk.file_id == file_id))
+    await db.execute(delete(FileTable).where(FileTable.file_id == file_id))
+    await db.execute(delete(FileContent).where(FileContent.file_id == file_id))
     await db.execute(delete(FileModel).where(FileModel.file_id == file_id))
+    await record_pending_cleanups(db, [file_id])
     await db.commit()
 
-    background_tasks.add_task(_cleanup_file_artifacts, file_id, file_record.type_id or "default")
+    background_tasks.add_task(cleanup_deleted_files_batch, [file_id])
 
     return ResponseWrapper(message="文件已删除")
 

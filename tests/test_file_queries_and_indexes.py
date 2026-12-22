@@ -419,7 +419,7 @@ async def test_mysql_composite_indexes_migration_and_explain(monkeypatch):
             )
 
         # 执行版本化迁移
-        assert init_service.CURRENT_SCHEMA_VERSION == 2
+        assert init_service.CURRENT_SCHEMA_VERSION >= 2
         await init_service.init_database()
 
         async with temp_engine.begin() as conn:
@@ -429,7 +429,7 @@ async def test_mysql_composite_indexes_migration_and_explain(monkeypatch):
                 )
             ).scalar()
             assert meta_ver == init_service.build_schema_version_tag()
-            assert str(meta_ver).startswith("2:")
+            assert int(str(meta_ver).split(":", 1)[0]) >= 2
 
             # 验证 7 个复合索引全部存在且列顺序完全一致
             rows = (
