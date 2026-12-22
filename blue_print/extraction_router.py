@@ -21,7 +21,7 @@ from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from model.database import get_db
+from model.database import get_db, release_read_transaction
 from model.schemas import (
     ConfigDefaultVersionRequest,
     ConfigVersionNameRequest,
@@ -705,10 +705,7 @@ async def test_extraction(
         # 调试接口每次只测一个字段，直接取一份快照复用给下面各分支
         if field.search_type == "hybrid":
             snapshot = await load_extraction_snapshot(file_id, db, need_vectors=needs_vector_index([field]))
-        else:
-            snapshot = await load_extraction_snapshot(file_id, db)
-
-        if field.search_type == "hybrid":
+            await release_read_transaction(db)
             events = []
             hybrid_debug_events = events
             extracted_value, reason, refs, model_pages = await extract_hybrid_field(
@@ -722,7 +719,8 @@ async def test_extraction(
                 elif event["event"] == "llm_response":
                     llm_output = event["data"]["raw_response"]
         elif field.source_type == "table":
-            # 表格类提取
+            # 表格类提取：查询转纯数据后在等待模型前释放读事务
+            snapshot = await load_extraction_snapshot(file_id, db)
             stmt = select(FileTable).where(FileTable.file_id == file_id)
             result = await db.execute(stmt)
             tables = result.scalars().all()
@@ -731,13 +729,15 @@ async def test_extraction(
                 {"table_name": t.table_name, "table_content": t.table_content[:500] + "..." if len(t.table_content) > 500 else t.table_content}
                 for t in tables
             ]
+            await release_read_transaction(db)
 
             extracted_value, reason, refs, model_pages = await extract_table_field(file_id, field, snapshot)
             llm_input = _render_debug_llm_input(field, refs)
             llm_output = extracted_value
 
         elif field.source_type == "vl":
-            # VL 类提取：直接调用 extract_vl_field，附带元信息
+            # VL 类提取：释放读事务后再调用 VL 模型
+            await release_read_transaction(db)
             extracted_value, reason, refs, model_pages = await extract_vl_field(
                 file_id, field, capture_final_prompt=True
             )
@@ -758,7 +758,8 @@ async def test_extraction(
             llm_output = extracted_value
 
         else:
-            # 文本类提取
+            # 文本类提取：查询转纯数据后在等待模型/外部检索前释放读事务
+            snapshot = await load_extraction_snapshot(file_id, db)
             stmt = select(FileContent).where(FileContent.file_id == file_id)
             result = await db.execute(stmt)
             file_content = result.scalar_one_or_none()
@@ -767,6 +768,7 @@ async def test_extraction(
                 raise HTTPException(status_code=404, detail="文件内容不存在")
 
             content = file_content.file_content
+            await release_read_transaction(db)
             search_type = field.search_type or "context"
             search_config = field.search_config or {}
 
@@ -819,29 +821,32 @@ def _sse_event(event: str, data: Dict[str, Any]) -> str:
 
 
 @router.post("/test/stream")
-async def test_extraction_stream(
-    req: ExtractionTestRequest, db: AsyncSession = Depends(get_db)
-):
+async def test_extraction_stream(req: ExtractionTestRequest):
     """字段提取调试流式接口，分步返回检索结果、提示词、LLM 响应和提取结果。"""
-    file_id = req.file_id
-
-    field = await _load_debug_field(req, db)
-
-    # 参数渲染先于字段引用渲染（进阶字段的引用解析在 stream 生成器内部做）
+    from model.database import get_session_factory
     from service.type_params import render_field_params
 
-    debug_params = await resolve_debug_params(file_id, req.params, db)
-    field, _ = render_field_params(field, debug_params)
+    file_id = req.file_id
+    session_factory = get_session_factory()
+    async with session_factory() as db:
+        field = await _load_debug_field(req, db)
+        # 参数渲染先于字段引用渲染（进阶字段的引用解析在 stream 生成器内部做）
+        debug_params = await resolve_debug_params(file_id, req.params, db)
+        field, _ = render_field_params(field, debug_params)
     version = int(getattr(field, "version", 1) or 1)
 
     async def event_generator():
         done_item = None
         async with token_usage_scope("field_debug") as usage:
-            async for item in model_config_stream(test_field_extraction_stream(file_id, field, db), req.model_overrides):
-                if item["event"] == "done":
-                    done_item = item
-                else:
-                    yield _sse_event(item["event"], {**item["data"], "version": version})
+            async with session_factory() as stream_db:
+                async for item in model_config_stream(
+                    test_field_extraction_stream(file_id, field, stream_db),
+                    req.model_overrides,
+                ):
+                    if item["event"] == "done":
+                        done_item = item
+                    else:
+                        yield _sse_event(item["event"], {**item["data"], "version": version})
         yield _sse_event("token_usage", {"token_usage": usage.snapshot(), "version": version})
         if done_item is not None:
             yield _sse_event(done_item["event"], {**done_item["data"], "version": version})

@@ -20,7 +20,7 @@ from sqlalchemy import inspect as sa_inspect
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from model.database import rollback_if_broken
+from model.database import release_read_transaction, rollback_if_broken
 from model.tables import ExtractionField, ExtractionResult, File, FileChunk, FileContent, FileTable
 from service import vl_service
 from service.extraction_snapshot import (
@@ -4182,6 +4182,7 @@ async def test_field_extraction_stream(
 
         # ── VL 模式：单独走通 4 步骤，结束后直接 return ───────
         if source_type == "vl":
+            await release_read_transaction(session)
             async for evt in _vl_field_extraction_stream(file_id, field):
                 yield evt
             return
@@ -4191,6 +4192,7 @@ async def test_field_extraction_stream(
                 debug_snapshot = await load_extraction_snapshot(
                     file_id, session, need_vectors=needs_vector_index([field]),
                 )
+                await release_read_transaction(session)
                 async with aclosing(_iter_hybrid_extraction(file_id, field, debug_snapshot, capture_debug=True)) as hybrid_stream:
                     async for event in hybrid_stream:
                         yield event
@@ -4206,10 +4208,19 @@ async def test_field_extraction_stream(
 
         try:
             if source_type == "table":
-                # 表格检索
+                # 表格检索：先投影成纯对象再释放读事务，避免跨 LLM/SSE 长持连接
                 stmt = select(FileTable).where(FileTable.file_id == file_id)
                 result = await session.execute(stmt)
-                tables = result.scalars().all()
+                tables = [
+                    SimpleNamespace(
+                        table_index=tb.table_index,
+                        table_name=tb.table_name,
+                        table_content=tb.table_content or "",
+                        page_num=tb.page_num or "",
+                    )
+                    for tb in result.scalars().all()
+                ]
+                await release_read_transaction(session)
 
                 match_type = field.table_match_type or "contains"
                 keywords = field.table_match_keywords or []
@@ -4348,9 +4359,11 @@ async def test_field_extraction_stream(
 
                 content = file_content.file_content
                 page_mapping = file_content.page_mapping or []
+                middle_json = getattr(file_content, "middle_json", None)
 
                 search_results = []
                 if search_type == "page":
+                    await release_read_transaction(session)
                     # page 方法不走通用按 keyword 分组流程；预览与实际注入一致：区间
                     # 逐页拆分、每页各带【第X页】标记
                     page_range_raw = (search_config or {}).get("page_range", "")
@@ -4360,9 +4373,7 @@ async def test_field_extraction_stream(
                         max_len = (search_config or {}).get("max_length", _DEFAULT_PAGE_MAX_LENGTH)
                         if not isinstance(max_len, int) or max_len <= 0:
                             max_len = _DEFAULT_PAGE_MAX_LENGTH
-                        page_projection = build_page_projection(
-                            getattr(file_content, "middle_json", None)
-                        )
+                        page_projection = build_page_projection(middle_json)
                         legacy_sliced = None
                         if page_projection is not None:
                             pages = select_page_projection(
@@ -4396,28 +4407,33 @@ async def test_field_extraction_stream(
                 elif search_type == "context":
                     # 调试流是串行路径，这里现取快照分块，与并发链路共用同一份检索语义
                     debug_snapshot = await load_extraction_snapshot(file_id, session)
+                    await release_read_transaction(session)
                     search_results = await search_context(
                         content, search_config, debug_snapshot.chunks,
                         candidate_only=True,
                     )
                 elif search_type == "section":
+                    await release_read_transaction(session)
                     search_results = await search_section(
                         content, search_config, candidate_only=True
                     )
                 elif search_type == "rule":
                     debug_snapshot = await load_extraction_snapshot(file_id, session)
+                    await release_read_transaction(session)
                     search_results = await search_rule(
                         content, search_config, debug_snapshot.chunks,
                         candidate_only=True,
                     )
                 elif search_type == "chunk_db":
                     debug_snapshot = await load_extraction_snapshot(file_id, session)
+                    await release_read_transaction(session)
                     search_results = await search_chunk_db(
                         file_id, search_config, debug_snapshot.chunks,
                         candidate_only=True,
                     )
                 elif search_type == "bm25":
                     debug_snapshot = await load_extraction_snapshot(file_id, session)
+                    await release_read_transaction(session)
                     search_results = search_bm25(
                         file_id, search_config, debug_snapshot.chunks,
                         candidate_only=True,
@@ -4426,10 +4442,13 @@ async def test_field_extraction_stream(
                     debug_snapshot = await load_extraction_snapshot(
                         file_id, session, need_vectors=True
                     )
+                    await release_read_transaction(session)
                     search_results = await search_vector_db(
                         file_id, search_config, debug_snapshot.vector_index,
                         candidate_only=True,
                     )
+                else:
+                    await release_read_transaction(session)
 
                 search_results = await _rerank_text_candidates(
                     field, search_type, search_config, search_results

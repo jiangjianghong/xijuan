@@ -19,7 +19,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from model.database import get_db, get_session_factory
+from model.database import get_db, get_session_factory, release_read_transaction
 from model.schemas import (
     ConfigDefaultVersionRequest,
     ConfigVersionNameRequest,
@@ -424,6 +424,7 @@ async def test_analysis(
     expression = _rendered.expression
     system_prompt = _rendered.system_prompt
     web_search = _rendered.web_search
+    await release_read_transaction(db)
 
     async for item in test_rule_analysis_stream(
         file_id,
@@ -750,60 +751,62 @@ async def run_independent_analysis(
 
 
 @router.post("/test/stream")
-async def test_analysis_stream(
-    req: AnalysisTestRequest, db: AsyncSession = Depends(get_db)
-):
+async def test_analysis_stream(req: AnalysisTestRequest):
     """逻辑分析调试流式接口，分步返回依赖字段值、表达式解析、LLM 提示词/响应和分析结果。
 
     模式 1: rule_id + file_id - 使用已保存的规则配置
     模式 2: config + file_id - 使用临时配置
     """
-    file_id = req.file_id
-
-    rule = await _load_debug_rule(req, db)
-    rule_type = rule.rule_type
-    expression = rule.expression
-    system_prompt = getattr(rule, "system_prompt", None) or ""
-    depend_fields = getattr(rule, "depend_fields", None) or []
-    web_search = getattr(rule, "web_search", None)
-    is_formatted = getattr(rule, "is_formatted", 0)
-    output_schema = getattr(rule, "output_schema", None)
-    extra_params = getattr(rule, "extra_params", None)
-
-    # 参数渲染先于 <field_result> 渲染（后者在 test_rule_analysis_stream 内部做）
+    from model import database
     from blue_print.extraction_router import resolve_debug_params
     from service.type_params import render_rule_params
 
-    _debug_params = await resolve_debug_params(file_id, req.params, db)
-    _rendered = render_rule_params(
-        SimpleNamespace(
-            expression=expression,
-            system_prompt=system_prompt,
-            web_search=web_search,
-        ),
-        _debug_params,
-    )
-    expression = _rendered.expression
-    system_prompt = _rendered.system_prompt
-    web_search = _rendered.web_search
+    file_id = req.file_id
+    session_factory = database.get_session_factory()
+    async with session_factory() as db:
+        rule = await _load_debug_rule(req, db)
+        rule_type = rule.rule_type
+        expression = rule.expression
+        system_prompt = getattr(rule, "system_prompt", None) or ""
+        depend_fields = getattr(rule, "depend_fields", None) or []
+        web_search = getattr(rule, "web_search", None)
+        is_formatted = getattr(rule, "is_formatted", 0)
+        output_schema = getattr(rule, "output_schema", None)
+        extra_params = getattr(rule, "extra_params", None)
+        version = int(getattr(rule, "version", 1) or 1)
+
+        # 参数渲染先于 <field_result> 渲染（后者在 test_rule_analysis_stream 内部做）
+        _debug_params = await resolve_debug_params(file_id, req.params, db)
+        _rendered = render_rule_params(
+            SimpleNamespace(
+                expression=expression,
+                system_prompt=system_prompt,
+                web_search=web_search,
+            ),
+            _debug_params,
+        )
+        expression = _rendered.expression
+        system_prompt = _rendered.system_prompt
+        web_search = _rendered.web_search
 
     async def event_generator():
         done_item = None
         async with token_usage_scope("rule_debug") as usage:
-            async for item in test_rule_analysis_stream(
-                file_id, rule_type, expression, depend_fields, system_prompt, db,
-                web_search=web_search, is_formatted=is_formatted, output_schema=output_schema,
-                re_extract=req.re_extract,
-                **({"extra_params": extra_params} if extra_params is not None else {}),
-                **({"model_config": req.model_overrides} if req.model_overrides is not None else {}),
-            ):
-                if item["event"] == "done":
-                    done_item = item
-                else:
-                    yield _sse_event(item["event"], {**item["data"], "version": int(getattr(rule, "version", 1) or 1)})
-        yield _sse_event("token_usage", {"token_usage": usage.snapshot(), "version": int(getattr(rule, "version", 1) or 1)})
+            async with session_factory() as stream_db:
+                async for item in test_rule_analysis_stream(
+                    file_id, rule_type, expression, depend_fields, system_prompt, stream_db,
+                    web_search=web_search, is_formatted=is_formatted, output_schema=output_schema,
+                    re_extract=req.re_extract,
+                    **({"extra_params": extra_params} if extra_params is not None else {}),
+                    **({"model_config": req.model_overrides} if req.model_overrides is not None else {}),
+                ):
+                    if item["event"] == "done":
+                        done_item = item
+                    else:
+                        yield _sse_event(item["event"], {**item["data"], "version": version})
+        yield _sse_event("token_usage", {"token_usage": usage.snapshot(), "version": version})
         if done_item is not None:
-            yield _sse_event(done_item["event"], {**done_item["data"], "version": int(getattr(rule, "version", 1) or 1)})
+            yield _sse_event(done_item["event"], {**done_item["data"], "version": version})
 
     return StreamingResponse(
         event_generator(),

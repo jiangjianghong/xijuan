@@ -180,6 +180,13 @@ class MySQLConfig(BaseModel):
     pool_size: int = 50
     max_overflow: int = 10
     pool_timeout: int = 10
+    # 建连与会话级超时默认值；暂不切换隔离级别（需配合事务审计后评估）
+    connect_timeout: int = Field(5, ge=1)
+    max_execution_time_ms: int = Field(30000, ge=1000)
+    lock_wait_timeout: int = Field(15, ge=1)
+    innodb_lock_wait_timeout: int = Field(10, ge=1)
+    net_read_timeout: int = Field(30, ge=1)
+    net_write_timeout: int = Field(30, ge=1)
 
 
 class ExtractionConfig(BaseModel):

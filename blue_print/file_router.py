@@ -662,7 +662,6 @@ async def parse_file(
         None, alias="rule_versions",
         description="分析规则版本映射 JSON，如 {\"validity_check\":1}；未指定的规则使用最新版本。",
     ),
-    db: AsyncSession = Depends(get_db),
     request: Request = None,
 ):
     """提交文件解析（支持 sync/async/stream）。
@@ -702,20 +701,7 @@ async def parse_file(
     # code 无人消费；stream 模式下更会被当成 SSE 流读进去然后静默 resolve。
     # 只校验存在性，不看 enabled：禁用类型的上传维持原行为。
     # 'default' 由 init_service 启动时 INSERT IGNORE 保证存在，无需特例放行。
-    doc_type_row = (
-        await db.execute(
-            select(DocType.type_id, DocType.default_parser).where(DocType.type_id == type_id)
-        )
-    ).first()
-    if not doc_type_row:
-        raise HTTPException(status_code=400, detail=f"文档类型不存在: {type_id}")
-    try:
-        effective_parser = resolve_effective_parser(parser, doc_type_row[1])
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    # 入参校验必须早于建档：传参错误是调用方的 bug，放过去的代价是跑完 MinerU
-    # 与几十次 LLM 调用之后，几个字段悄悄用空串抽出了错的结果。
+    from model.database import get_session_factory
     from service.type_param_store import (
         ParamValidationError,
         load_type_param_defs,
@@ -723,56 +709,72 @@ async def parse_file(
         resolve_input_params,
     )
 
-    try:
-        param_defs = await load_type_param_defs(type_id, db)
-        input_params = resolve_input_params(param_defs, normalize_raw_params(params))
-    except ParamValidationError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
-
-    try:
-        field_versions = parse_version_map_json(field_versions_json, "field_versions")
-        rule_versions = parse_version_map_json(rule_versions_json, "rule_versions")
-        config_snapshot = await resolve_file_config_snapshot(
-            db, type_id, field_versions, rule_versions
-        )
-    except ConfigVersionError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    file_id = generate_file_id(type_id, file_name)
-
-    # 持久化原始 PDF 字节，VL 抽取依赖（写盘失败不阻断主流程）
-    with log_context(file_id=file_id, type_id=type_id):
+    session_factory = get_session_factory()
+    async with session_factory() as db:
+        doc_type_row = (
+            await db.execute(
+                select(DocType.type_id, DocType.default_parser).where(DocType.type_id == type_id)
+            )
+        ).first()
+        if not doc_type_row:
+            raise HTTPException(status_code=400, detail=f"文档类型不存在: {type_id}")
         try:
-            from utils import vl_client as _vl_client_for_storage
-            pdf_target = _vl_client_for_storage.pdf_path(file_id)
-            pdf_target.parent.mkdir(parents=True, exist_ok=True)
-            pdf_target.write_bytes(file_content_bytes)
-        except Exception as e:
-            logger.warning("写盘 PDF 失败（不阻断 pipeline）: file_id={} error={}", file_id, e)
+            effective_parser = resolve_effective_parser(parser, doc_type_row[1])
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    # file_id 已带纳秒时间戳，每次上传都是全新记录，直接建档
-    new_file = FileModel(
-        file_id=file_id,
-        type_id=type_id,
-        file_name=file_name,
-        file_size=len(file_content_bytes),
-        parser=effective_parser,
-        input_params=input_params,
-        config_snapshot=config_snapshot,
-        # 初始即排队态：拿到 global_pipeline 令牌后由 parse_service 改写为 parsing，
-        # 排队时长因此不计入解析耗时
-        progress="queued",
-    )
-    db.add(new_file)
-    log_id = new_log_id()
-    raw_input = await _raw_file_request(request) if request else {
-        "file": "xxx", "mode": mode, "type_id": type_id, "callback_url": callback_url,
-        "callback_mode": callback_mode.value, "params": params,
-        "model_config": redact_model_config(model_config_json),
-        "field_versions": field_versions_json,
-        "rule_versions": rule_versions_json,
-    }
-    await db.commit()
+        # 入参校验必须早于建档：传参错误是调用方的 bug，放过去的代价是跑完 MinerU
+        # 与几十次 LLM 调用之后，几个字段悄悄用空串抽出了错的结果。
+        try:
+            param_defs = await load_type_param_defs(type_id, db)
+            input_params = resolve_input_params(param_defs, normalize_raw_params(params))
+        except ParamValidationError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+
+        try:
+            field_versions = parse_version_map_json(field_versions_json, "field_versions")
+            rule_versions = parse_version_map_json(rule_versions_json, "rule_versions")
+            config_snapshot = await resolve_file_config_snapshot(
+                db, type_id, field_versions, rule_versions
+            )
+        except ConfigVersionError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        file_id = generate_file_id(type_id, file_name)
+
+        # 持久化原始 PDF 字节，VL 抽取依赖（写盘失败不阻断主流程）
+        with log_context(file_id=file_id, type_id=type_id):
+            try:
+                from utils import vl_client as _vl_client_for_storage
+                pdf_target = _vl_client_for_storage.pdf_path(file_id)
+                pdf_target.parent.mkdir(parents=True, exist_ok=True)
+                pdf_target.write_bytes(file_content_bytes)
+            except Exception as e:
+                logger.warning("写盘 PDF 失败（不阻断 pipeline）: file_id={} error={}", file_id, e)
+
+        # file_id 已带纳秒时间戳，每次上传都是全新记录，直接建档
+        new_file = FileModel(
+            file_id=file_id,
+            type_id=type_id,
+            file_name=file_name,
+            file_size=len(file_content_bytes),
+            parser=effective_parser,
+            input_params=input_params,
+            config_snapshot=config_snapshot,
+            # 初始即排队态：拿到 global_pipeline 令牌后由 parse_service 改写为 parsing，
+            # 排队时长因此不计入解析耗时
+            progress="queued",
+        )
+        db.add(new_file)
+        log_id = new_log_id()
+        raw_input = await _raw_file_request(request) if request else {
+            "file": "xxx", "mode": mode, "type_id": type_id, "callback_url": callback_url,
+            "callback_mode": callback_mode.value, "params": params,
+            "model_config": redact_model_config(model_config_json),
+            "field_versions": field_versions_json,
+            "rule_versions": rule_versions_json,
+        }
+        await db.commit()
     from service.invocation_log_service import create_log
     await create_log(
         log_id=log_id, kind="file_parse", status="queued", file_id=file_id,
@@ -822,13 +824,14 @@ async def parse_file(
     else:
         with log_context(file_id=file_id, type_id=type_id):
             async with pipeline_slot(file_id, file_name=file_name):
-                async with track_file_call(log_id, file_id, db):
-                    await run_pipeline(
-                        file_id, file_name, file_content_bytes, db,
-                        callback_url=callback_url, callback_mode=callback_mode.value,
-                        parser=effective_parser,
-                        **({"model_config": request_model_config} if request_model_config is not None else {}),
-                    )
+                async with get_session_factory()() as db:
+                    async with track_file_call(log_id, file_id, db):
+                        await run_pipeline(
+                            file_id, file_name, file_content_bytes, db,
+                            callback_url=callback_url, callback_mode=callback_mode.value,
+                            parser=effective_parser,
+                            **({"model_config": request_model_config} if request_model_config is not None else {}),
+                        )
         return ResponseWrapper(
             message="文件处理完成",
             data={
@@ -965,7 +968,6 @@ async def retry_file(
     model_config_body: Optional[Dict[str, Any]] = Body(
         None, embed=True, alias="model_config", description=MODEL_CONFIG_DESCRIPTION,
     ),
-    db: AsyncSession = Depends(get_db),
     request: Request = None,
     field_versions_body: Optional[ConfigVersionMap] = Body(
         None, embed=True, alias="field_versions",
@@ -987,85 +989,92 @@ async def retry_file(
         request_model_config = validate_model_config(model_config_body)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    # 检查文件是否存在
-    stmt = select(FileModel).where(FileModel.file_id == file_id)
-    result = await db.execute(stmt)
-    file_record = result.scalar_one_or_none()
+    # 短事务完成校验与配置快照更新，返回 StreamingResponse 前即释放连接
+    from model.database import get_session_factory
 
-    if not file_record:
-        raise HTTPException(status_code=404, detail="文件不存在")
-    type_id = file_record.type_id or "default"
-    # 提前取成普通字符串：后台任务里请求会话已关闭，再读 ORM 属性会 detached
-    file_name = file_record.file_name or ""
+    session_factory = get_session_factory()
+    async with session_factory() as db:
+        # 检查文件是否存在
+        stmt = select(FileModel).where(FileModel.file_id == file_id)
+        result = await db.execute(stmt)
+        file_record = result.scalar_one_or_none()
 
-    stage_aliases = {
-        "table_name_validating": "tableing",
-    }
-    stage = stage_aliases.get(stage, stage)
+        if not file_record:
+            raise HTTPException(status_code=404, detail="文件不存在")
+        type_id = file_record.type_id or "default"
+        # 提前取成普通字符串：后台任务里请求会话已关闭，再读 ORM 属性会 detached
+        file_name = file_record.file_name or ""
+        file_size = getattr(file_record, "file_size", 0)
+        input_params = getattr(file_record, "input_params", {}) or {}
 
-    valid_stages = ("parsing", "tableing", "chunking", "embedding", "extracting", "analyzing")
-    if stage not in valid_stages:
-        raise HTTPException(
-            status_code=400,
-            detail=f"无效的阶段: {stage}，有效值: {valid_stages}",
-        )
+        stage_aliases = {
+            "table_name_validating": "tableing",
+        }
+        stage = stage_aliases.get(stage, stage)
 
-    try:
-        requested_parser = normalize_parser(parser)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    if stage != "parsing" and requested_parser is not None:
-        raise HTTPException(
-            status_code=400,
-            detail="仅重试 parsing 阶段时支持指定或切换 parser",
-        )
-
-    effective_parser = None
-    if stage == "parsing":
-        from utils import vl_client as _vl_client_for_retry
-        if not _vl_client_for_retry.pdf_path(file_id).exists():
+        valid_stages = ("parsing", "tableing", "chunking", "embedding", "extracting", "analyzing")
+        if stage not in valid_stages:
             raise HTTPException(
                 status_code=400,
-                detail="原始 PDF 文件不存在或已过期清理，无法重新解析，请重新上传",
+                detail=f"无效的阶段: {stage}，有效值: {valid_stages}",
             )
-        type_default_parser = (
-            await db.execute(select(DocType.default_parser).where(DocType.type_id == type_id))
-        ).scalar_one_or_none()
-        effective_parser = resolve_effective_parser(
-            requested_parser or getattr(file_record, "parser", None),
-            type_default_parser,
-        )
-        file_record.parser = effective_parser
 
-    try:
-        if stage == "analyzing":
-            if field_versions_body:
-                raise ConfigVersionError("重试 analyzing 阶段不能指定 field_versions；字段抽取结果不会重跑")
-            fields = (getattr(file_record, "config_snapshot", None) or {}).get("fields")
-            if fields is None:
-                fields = await resolve_field_configs(db, type_id)
-            rules = await resolve_rule_configs(db, type_id, rule_versions_body)
-            config_snapshot = {"fields": fields, "rules": rules}
-        else:
-            config_snapshot = await resolve_file_config_snapshot(
-                db, type_id, field_versions_body, rule_versions_body
+        try:
+            requested_parser = normalize_parser(parser)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if stage != "parsing" and requested_parser is not None:
+            raise HTTPException(
+                status_code=400,
+                detail="仅重试 parsing 阶段时支持指定或切换 parser",
             )
-    except ConfigVersionError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    file_record.config_snapshot = config_snapshot
-    await db.commit()
+
+        effective_parser = None
+        if stage == "parsing":
+            from utils import vl_client as _vl_client_for_retry
+            if not _vl_client_for_retry.pdf_path(file_id).exists():
+                raise HTTPException(
+                    status_code=400,
+                    detail="原始 PDF 文件不存在或已过期清理，无法重新解析，请重新上传",
+                )
+            type_default_parser = (
+                await db.execute(select(DocType.default_parser).where(DocType.type_id == type_id))
+            ).scalar_one_or_none()
+            effective_parser = resolve_effective_parser(
+                requested_parser or getattr(file_record, "parser", None),
+                type_default_parser,
+            )
+            file_record.parser = effective_parser
+
+        try:
+            if stage == "analyzing":
+                if field_versions_body:
+                    raise ConfigVersionError("重试 analyzing 阶段不能指定 field_versions；字段抽取结果不会重跑")
+                fields = (getattr(file_record, "config_snapshot", None) or {}).get("fields")
+                if fields is None:
+                    fields = await resolve_field_configs(db, type_id)
+                rules = await resolve_rule_configs(db, type_id, rule_versions_body)
+                config_snapshot = {"fields": fields, "rules": rules}
+            else:
+                config_snapshot = await resolve_file_config_snapshot(
+                    db, type_id, field_versions_body, rule_versions_body
+                )
+        except ConfigVersionError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        file_record.config_snapshot = config_snapshot
+        await db.commit()
 
     log_id = new_log_id()
     from service.invocation_log_service import create_log
     await create_log(
         log_id=log_id, kind="file_retry", status="queued", file_id=file_id,
-        file_name=file_name, file_size=getattr(file_record, "file_size", 0), type_id=type_id,
+        file_name=file_name, file_size=file_size, type_id=type_id,
         request_input={"path": {"file_id": file_id, "stage": stage},
             "query": list(request.query_params.multi_items()) if request else []},
         parameters={"mode": mode, "type_id": type_id, "stage": stage, "parser": effective_parser,
             "callback_url": callback_url, "callback_mode": callback_mode.value,
-            "input_params": getattr(file_record, "input_params", {}) or {},
+            "input_params": input_params,
             "config_versions": version_map_from_snapshot(config_snapshot),
             "model_config": redact_model_config(model_config_body)}, created_at=datetime.now(),
     )
@@ -1097,13 +1106,14 @@ async def retry_file(
     elif mode == "sync":
         with log_context(file_id=file_id, type_id=type_id):
             async with pipeline_slot(file_id, file_name=file_name):
-                async with track_file_call(log_id, file_id, db):
-                    await run_from_stage(
-                        file_id, stage, db, callback_url=callback_url,
-                        callback_mode=callback_mode.value,
-                        parser=effective_parser,
-                        **({"model_config": request_model_config} if request_model_config is not None else {}),
-                    )
+                async with get_session_factory()() as db:
+                    async with track_file_call(log_id, file_id, db):
+                        await run_from_stage(
+                            file_id, stage, db, callback_url=callback_url,
+                            callback_mode=callback_mode.value,
+                            parser=effective_parser,
+                            **({"model_config": request_model_config} if request_model_config is not None else {}),
+                        )
         retry_resp_data = {"config_versions": version_map_from_snapshot(config_snapshot)}
         if effective_parser is not None:
             retry_resp_data["parser"] = effective_parser

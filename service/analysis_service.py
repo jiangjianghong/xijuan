@@ -14,7 +14,7 @@ from loguru import logger
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from model.database import rollback_if_broken
+from model.database import release_read_transaction, rollback_if_broken
 from model.tables import AnalysisResult, AnalysisRule, ExtractionResult, File
 from service.extraction_service import (
     build_temporary_extraction_plan,
@@ -947,6 +947,12 @@ async def test_rule_analysis_stream(
             plan = await build_temporary_extraction_plan(
                 file_id, depend_fields, session
             )
+            # 先将计划中的 ORM 字段移出 session，避免 rollback 触发属性过期
+            if isinstance(session, AsyncSession):
+                for _field in getattr(plan, "ordered_fields", ()):
+                    if hasattr(_field, "_sa_instance_state") and _field in session:
+                        session.expunge(_field)
+            await release_read_transaction(session)
             yield {
                 "event": "extraction_started",
                 "data": {"total": len(plan.ordered_fields)},
@@ -978,6 +984,7 @@ async def test_rule_analysis_stream(
             field_values = {
                 er.field_id: er.extracted_value for er in extraction_results
             }
+            await release_read_transaction(session)
 
         input_values: Dict[str, str] = {}
         for fid in depend_fields:

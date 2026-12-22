@@ -8,7 +8,7 @@ from loguru import logger
 from sqlalchemy import select, update, delete, text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
-from model.database import get_engine, get_session_factory
+from model.database import build_mysql_url, get_engine, get_session_factory
 from utils.config import get_config
 from model.tables import (
     AnalysisResult,
@@ -26,23 +26,28 @@ from utils.milvus_client import MilvusClient
 async def ensure_database_exists() -> None:
     """确保数据库存在，如果不存在则创建。"""
     cfg = get_config().mysql
-    # 连接到 MySQL 服务器（不指定数据库）
-    server_url = f"mysql+aiomysql://{cfg.username}:{cfg.password}@{cfg.host}:{cfg.port}/?charset=utf8mb4"
-    temp_engine = create_async_engine(server_url, echo=False)
+    # 连接到 MySQL 服务器（不指定数据库），复用 URL.create 转义密码特殊字符
+    server_url = build_mysql_url(include_database=False)
+    temp_engine = create_async_engine(
+        server_url,
+        echo=False,
+        connect_args={"connect_timeout": 5},
+    )
 
-    async with temp_engine.begin() as conn:
-        # 检查数据库是否存在
-        result = await conn.execute(text(f"SHOW DATABASES LIKE '{cfg.database}'"))
-        exists = result.fetchone() is not None
+    try:
+        async with temp_engine.begin() as conn:
+            # 检查数据库是否存在
+            result = await conn.execute(text(f"SHOW DATABASES LIKE '{cfg.database}'"))
+            exists = result.fetchone() is not None
 
-        if not exists:
-            logger.info("数据库 {} 不存在，正在创建...", cfg.database)
-            await conn.execute(text(f"CREATE DATABASE `{cfg.database}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"))
-            logger.info("数据库 {} 创建成功", cfg.database)
-        else:
-            logger.info("数据库 {} 已存在", cfg.database)
-
-    await temp_engine.dispose()
+            if not exists:
+                logger.info("数据库 {} 不存在，正在创建...", cfg.database)
+                await conn.execute(text(f"CREATE DATABASE `{cfg.database}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"))
+                logger.info("数据库 {} 创建成功", cfg.database)
+            else:
+                logger.info("数据库 {} 已存在", cfg.database)
+    finally:
+        await temp_engine.dispose()
 
 
 async def _ensure_config_identity_unique_index(

@@ -49,8 +49,15 @@ async def test_extraction_debug_stream_returns_selected_version(monkeypatch):
     def render_params(current_field, _params):
         return current_field, {}
 
+    from contextlib import asynccontextmanager
+    from model import database
     from service import type_params
 
+    @asynccontextmanager
+    async def fake_session():
+        yield object()
+
+    monkeypatch.setattr(database, "get_session_factory", lambda: fake_session)
     monkeypatch.setattr(extraction_router, "_load_debug_field", load_debug_field)
     monkeypatch.setattr(extraction_router, "resolve_debug_params", resolve_params)
     monkeypatch.setattr(extraction_router, "test_field_extraction_stream", fake_extraction_stream)
@@ -58,7 +65,7 @@ async def test_extraction_debug_stream_returns_selected_version(monkeypatch):
     monkeypatch.setattr(type_params, "render_field_params", render_params)
 
     request = ExtractionTestRequest(file_id="file-1", field_id="metric", version=4)
-    response = await extraction_router.test_extraction_stream(request, object())
+    response = await extraction_router.test_extraction_stream(request)
     chunks = []
     async for chunk in response.body_iterator:
         chunks.append(chunk.decode() if isinstance(chunk, bytes) else chunk)

@@ -463,17 +463,23 @@ def _debug_request(*, re_extract=True):
 
 
 async def test_analysis_stream_router_passes_reextract_flag(monkeypatch):
+    from contextlib import asynccontextmanager
+    from model import database
+
     captured = {}
 
     async def fake_stream(*_args, **kwargs):
         captured["re_extract"] = kwargs["re_extract"]
         yield {"event": "done", "data": {}}
 
+    @asynccontextmanager
+    async def fake_session():
+        yield _debug_session()
+
+    monkeypatch.setattr(database, "get_session_factory", lambda: fake_session)
     monkeypatch.setattr(analysis_router, "test_rule_analysis_stream", fake_stream)
 
-    response = await analysis_router.test_analysis_stream(
-        _debug_request(), _debug_session()
-    )
+    response = await analysis_router.test_analysis_stream(_debug_request())
     body = b""
     async for chunk in response.body_iterator:
         body += chunk.encode() if isinstance(chunk, str) else chunk
