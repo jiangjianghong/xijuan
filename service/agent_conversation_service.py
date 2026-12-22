@@ -12,7 +12,7 @@ from weakref import WeakValueDictionary
 
 import httpx
 from loguru import logger
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from model.database import get_session_factory
@@ -52,15 +52,68 @@ async def try_acquire_conversation_turn_lock(conversation_id: str) -> asyncio.Lo
         return lock
 
 
+def _session_dialect_name(session: AsyncSession) -> str:
+    bind = getattr(session, "bind", None)
+    if bind is None and hasattr(session, "get_bind"):
+        try:
+            bind = session.get_bind()
+        except Exception:
+            bind = None
+    return getattr(getattr(bind, "dialect", None), "name", "")
+
+
+async def _has_legacy_migration_events(
+    session: AsyncSession,
+    conversation_id: str,
+) -> bool:
+    """检查指定会话是否已写入过旧版迁移事件，防止重复执行导致事件翻倍。"""
+    existing = (
+        await session.execute(
+            select(AgentConversationEvent.event_id, AgentConversationEvent.payload)
+            .where(
+                AgentConversationEvent.conversation_id == conversation_id,
+                AgentConversationEvent.turn_id.like("legacy-%"),
+            )
+        )
+    ).all()
+    return any(
+        isinstance(payload, dict) and payload.get("source") == "legacy_migration"
+        for _, payload in existing
+    )
+
+
 async def migrate_legacy_agent_conversations(session: AsyncSession) -> int:
-    """将旧会话消息及其引用、用量快照一次性迁移为事件。"""
-    rows = (await session.execute(select(AgentConversation))).scalars().all()
+    """将旧会话消息及其引用、用量快照幂等迁移为事件。"""
+    dialect = _session_dialect_name(session)
+    stmt = select(AgentConversation)
+    if dialect == "mysql":
+        stmt = (
+            stmt.where(
+                or_(
+                    func.json_length(AgentConversation.messages) > 0,
+                    func.json_length(AgentConversation.file_ids) > 0,
+                    AgentConversation.context_usage.is_not(None),
+                )
+            )
+            .execution_options(populate_existing=True)
+            .with_for_update()
+        )
+    rows = (await session.execute(stmt)).scalars().all()
     migrated = 0
+    dirty = False
     for row in rows:
         messages = row.messages or []
         file_ids = row.file_ids or []
         context_usage = row.context_usage
         if not messages and not file_ids and not context_usage:
+            continue
+
+        if await _has_legacy_migration_events(session, row.conversation_id):
+            # 已写入过迁移事件（例如前次清理旧列前中断），仅清理旧字段不重复追加事件
+            row.messages = []
+            row.file_ids = []
+            row.context_usage = None
+            dirty = True
             continue
 
         legacy_turn = 0
@@ -96,8 +149,9 @@ async def migrate_legacy_agent_conversations(session: AsyncSession) -> int:
         row.file_ids = []
         row.context_usage = None
         migrated += 1
+        dirty = True
 
-    if migrated:
+    if dirty:
         await session.commit()
     return migrated
 

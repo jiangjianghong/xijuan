@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import re
+import time
+from contextlib import asynccontextmanager
 from typing import Optional
 
 from loguru import logger
 from sqlalchemy import select, update, delete, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from model.database import build_mysql_url, get_engine, get_session_factory
@@ -23,9 +29,212 @@ from model.tables import (
 from utils.milvus_client import MilvusClient
 
 
+# 数据库 schema 版本与初始化锁配置
+CURRENT_SCHEMA_VERSION = 1
+SCHEMA_VERSION_META_KEY = "schema_version"
+SCHEMA_INIT_LOCK_NAME = "xijuan_schema_init"
+SCHEMA_INIT_LOCK_TIMEOUT = 30
+# 孤儿 PDF 保护窗（秒）：仅清理创建时间与修改时间均超过 30 分钟的孤儿文件
+ORPHAN_PDF_MIN_AGE_SECONDS = 30 * 60
+_DB_NAME_RE = re.compile(r"^[a-zA-Z0-9_]+$")
+
+_SCHEMA_META_DDL = (
+    "CREATE TABLE IF NOT EXISTS `schema_meta` ("
+    "`meta_key` VARCHAR(64) PRIMARY KEY, "
+    "`meta_value` VARCHAR(255) NOT NULL, "
+    "`updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP "
+    "ON UPDATE CURRENT_TIMESTAMP"
+    ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
+)
+
+# 自动补充列清单（仅当列不存在时添加）
+_COLUMN_MIGRATIONS: list[tuple[str, str, str]] = [
+    ("agent_conversation", "context_usage", "JSON NULL"),
+    ("invocation_log", "token_usage", "JSON NULL"),
+    ("invocation_log", "actual_total_tokens", "BIGINT NULL"),
+    ("invocation_log", "estimated_total_tokens", "BIGINT NULL"),
+    ("invocation_log", "actual_calls", "INT NULL"),
+    ("invocation_log", "estimated_calls", "INT NULL"),
+    ("extraction_result", "token_usage", "JSON NULL"),
+    ("analysis_result", "token_usage", "JSON NULL"),
+    ("extraction_field", "table_match_keywords", "JSON"),
+    ("extraction_field", "table_match_max_results", "INT"),
+    ("files", "type_id", "VARCHAR(64) NOT NULL DEFAULT 'default'"),
+    ("extraction_field", "type_id", "VARCHAR(64) NOT NULL DEFAULT 'default'"),
+    ("analysis_rule", "type_id", "VARCHAR(64) NOT NULL DEFAULT 'default'"),
+    ("extraction_field", "vl_method", "VARCHAR(32) NULL"),
+    ("extraction_field", "vl_config", "JSON NULL"),
+    ("extraction_field", "vl_system_prompt", "TEXT NULL"),
+    ("extraction_field", "vl_extract_prompt", "TEXT NULL"),
+    ("extraction_field", "use_llm", "TINYINT NOT NULL DEFAULT 1"),
+    ("extraction_field", "empty_retry_enabled", "TINYINT NOT NULL DEFAULT 0"),
+    ("extraction_field", "empty_retry_count", "INT NOT NULL DEFAULT 2"),
+    ("doc_type", "is_template", "TINYINT NOT NULL DEFAULT 0"),
+    ("doc_type", "parent_type_id", "VARCHAR(64) NULL"),
+    ("doc_type", "project_id", "VARCHAR(64) NULL"),
+    ("doc_type", "max_parse_pages", "INT NULL"),
+    ("doc_type", "default_parser", "VARCHAR(32) NULL"),
+    ("doc_type", "enable_embedding", "TINYINT NOT NULL DEFAULT 1"),
+    ("files", "parser", "VARCHAR(32) NULL"),
+    ("analysis_rule", "web_search", "JSON NULL"),
+    ("files", "start_extracting_time", "DATETIME NULL"),
+    ("files", "start_analyzing_time", "DATETIME NULL"),
+    ("analysis_rule", "is_formatted", "TINYINT NOT NULL DEFAULT 0"),
+    ("analysis_rule", "output_schema", "JSON NULL"),
+    ("extraction_field", "latest_version", "INT NOT NULL DEFAULT 1"),
+    ("analysis_rule", "latest_version", "INT NOT NULL DEFAULT 1"),
+    ("extraction_field", "default_version", "INT NULL"),
+    ("analysis_rule", "default_version", "INT NULL"),
+    ("extraction_field_version", "name", "VARCHAR(200) NULL"),
+    ("analysis_rule_version", "name", "VARCHAR(200) NULL"),
+    ("extraction_field", "is_advanced", "TINYINT NOT NULL DEFAULT 0"),
+    ("extraction_field", "depend_fields", "JSON NULL"),
+    ("extraction_field", "extra_params", "JSON NULL"),
+    ("analysis_rule", "extra_params", "JSON NULL"),
+    ("extraction_result", "model_pages", "JSON NULL"),
+    ("extraction_field", "table_match_prompt", "TEXT NULL"),
+    ("files", "input_params", "JSON NULL"),
+    ("files", "config_snapshot", "JSON NULL"),
+    ("extraction_result", "field_version", "INT NULL"),
+    ("analysis_result", "rule_version", "INT NULL"),
+    ("files", "mineru_task_id", "VARCHAR(128) NULL"),
+]
+
+# ENUM 扩展迁移清单：(表名, 列名, 必须包含的枚举字面量, 目标列定义, 日志说明)
+_ENUM_MIGRATIONS: list[tuple[str, str, tuple[str, ...], str, str]] = [
+    (
+        "extraction_field",
+        "source_type",
+        ("'vl'",),
+        "ENUM('table','text','vl') NOT NULL",
+        "已扩展 extraction_field.source_type 枚举：加入 'vl'",
+    ),
+    (
+        "extraction_field",
+        "search_type",
+        ("'bm25'", "'page'", "'hybrid'"),
+        "ENUM('context','section','rule','chunk_db','bm25','vector_db','page','hybrid') NULL",
+        "已扩展 extraction_field.search_type 枚举：加入 'bm25'、'page'、'hybrid'",
+    ),
+    (
+        "analysis_rule",
+        "rule_type",
+        ("'custom'",),
+        "ENUM('judge','calc','custom') NOT NULL",
+        "已扩展 analysis_rule.rule_type 枚举：加入 'custom'",
+    ),
+]
+
+# 大文本列扩容：→ LONGTEXT。TEXT 上限 65535 字节，utf8mb4 中文只能存约
+# 21845 字，而 page 检索 + use_llm=0 会把整章原文直接当字段值落库
+# （max_length 默认 30000 字符即已超限），2026-07-28 线上 DataError 1406。
+# result_value 同理：规则通过 <field_result> 引用超长字段，结果也会超限。
+_LONGTEXT_MIGRATIONS: list[tuple[str, str]] = [
+    ("extraction_result", "extracted_value"),
+    ("analysis_result", "result_value"),
+]
+
+# 索引补充清单
+_INDEX_MIGRATIONS: list[tuple[str, str, str]] = [
+    ("files", "ix_files_type_id", "type_id"),
+    ("extraction_field", "ix_extraction_field_type_id", "type_id"),
+    ("analysis_rule", "ix_analysis_rule_type_id", "type_id"),
+    ("doc_type", "ix_doc_type_parent_type_id", "parent_type_id"),
+    ("doc_type", "ix_doc_type_project_id", "project_id"),
+]
+
+
+def compute_migrations_hash() -> str:
+    """计算当前全部结构迁移清单的 SHA-256 哈希，防止增改迁移漏递增版本号。"""
+    payload = {
+        "columns": [list(item) for item in _COLUMN_MIGRATIONS],
+        "enums": [
+            [table_name, column_name, list(required), definition]
+            for table_name, column_name, required, definition, _ in _ENUM_MIGRATIONS
+        ],
+        "longtext": [list(item) for item in _LONGTEXT_MIGRATIONS],
+        "indexes": [list(item) for item in _INDEX_MIGRATIONS],
+    }
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def build_schema_version_tag(version: int = CURRENT_SCHEMA_VERSION) -> str:
+    """生成写入 schema_meta 的版本标签：'{version}:{migrations_hash[:8]}'。"""
+    return f"{version}:{compute_migrations_hash()[:8]}"
+
+
+def _parse_schema_version_tag(value: str | None) -> tuple[int | None, str | None]:
+    if not value:
+        return None, None
+    raw = str(value).strip()
+    if ":" in raw:
+        ver_part, hash_part = raw.split(":", 1)
+    else:
+        ver_part, hash_part = raw, None
+    try:
+        return int(ver_part), hash_part
+    except ValueError:
+        return None, None
+
+
+def _is_mysql_duplicate_ddl_error(exc: DBAPIError) -> bool:
+    """识别 MySQL 幂等 DDL 竞争错误：1060 Duplicate column / 1061 Duplicate key。"""
+    orig = getattr(exc, "orig", None)
+    args = getattr(orig, "args", ())
+    return bool(args and args[0] in (1060, 1061))
+
+
+@asynccontextmanager
+async def _schema_init_lock(
+    conn,
+    lock_name: str = SCHEMA_INIT_LOCK_NAME,
+    timeout: int = SCHEMA_INIT_LOCK_TIMEOUT,
+):
+    """在单一专用连接上获取并释放 MySQL 咨询锁，串行化多实例启动迁移。"""
+    result = await conn.execute(
+        text("SELECT GET_LOCK(:name, :timeout)"),
+        {"name": lock_name, "timeout": timeout},
+    )
+    acquired = result.scalar()
+    if acquired != 1:
+        raise RuntimeError(
+            f"获取数据库初始化锁 {lock_name!r} 失败 (result={acquired}, timeout={timeout}s)"
+        )
+    logger.debug("已获取数据库初始化锁 {}", lock_name)
+    try:
+        yield
+    finally:
+        # 仅在当前仍处于活跃事务时做回滚清理，避免异常中断后在脏事务上释放锁
+        in_tx = getattr(conn, "in_transaction", None)
+        if callable(in_tx) and in_tx():
+            try:
+                await conn.rollback()
+            except Exception as exc:
+                logger.warning("释放锁前回滚事务失败 ({}): {}", lock_name, exc)
+        try:
+            release_result = await conn.execute(
+                text("SELECT RELEASE_LOCK(:name)"),
+                {"name": lock_name},
+            )
+            released = release_result.scalar()
+            if released != 1:
+                logger.warning(
+                    "释放数据库初始化锁 {} 返回异常状态: {}", lock_name, released
+                )
+            else:
+                logger.debug("已释放数据库初始化锁 {}", lock_name)
+        except Exception as exc:
+            logger.warning("释放数据库初始化锁 {} 时出错: {}", lock_name, exc)
+
+
 async def ensure_database_exists() -> None:
     """确保数据库存在，如果不存在则创建。"""
     cfg = get_config().mysql
+    db_name = cfg.database
+    if not _DB_NAME_RE.fullmatch(db_name):
+        raise ValueError(f"非法数据库名 {db_name!r}，仅允许字母、数字与下划线")
+
     # 连接到 MySQL 服务器（不指定数据库），复用 URL.create 转义密码特殊字符
     server_url = build_mysql_url(include_database=False)
     temp_engine = create_async_engine(
@@ -36,16 +245,13 @@ async def ensure_database_exists() -> None:
 
     try:
         async with temp_engine.begin() as conn:
-            # 检查数据库是否存在
-            result = await conn.execute(text(f"SHOW DATABASES LIKE '{cfg.database}'"))
-            exists = result.fetchone() is not None
-
-            if not exists:
-                logger.info("数据库 {} 不存在，正在创建...", cfg.database)
-                await conn.execute(text(f"CREATE DATABASE `{cfg.database}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"))
-                logger.info("数据库 {} 创建成功", cfg.database)
-            else:
-                logger.info("数据库 {} 已存在", cfg.database)
+            await conn.execute(
+                text(
+                    f"CREATE DATABASE IF NOT EXISTS `{db_name}` "
+                    "CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+                )
+            )
+            logger.info("数据库 {} 已就绪", db_name)
     finally:
         await temp_engine.dispose()
 
@@ -148,227 +354,212 @@ async def _ensure_agent_attachment_mediumblob(conn) -> None:
         logger.info("已扩展智能体页图附件容量为 MEDIUMBLOB")
 
 
-async def init_database() -> None:
-    """检查并创建所有数据库表。"""
-    # 先确保数据库存在
-    await ensure_database_exists()
+async def _run_schema_ddl_and_backfills(conn) -> None:
+    """执行幂等 DDL、索引补齐与基础历史数据回填（需在 _schema_init_lock 内调用）。"""
+    # 旧库的配置表曾使用 (project_id, config_id) 复合主键；版本表按稳定
+    # 配置 ID 建立外键前，必须先确保该 ID 全局唯一且有单列唯一索引。
+    for table_name, column_name, index_name in (
+        ("extraction_field", "field_id", "uq_extraction_field_field_id"),
+        ("analysis_rule", "rule_id", "uq_analysis_rule_rule_id"),
+    ):
+        await _ensure_config_identity_unique_index(
+            conn,
+            table_name=table_name,
+            column_name=column_name,
+            index_name=index_name,
+        )
 
-    logger.info("正在检查并创建数据库表...")
-    engine = get_engine()
-    async with engine.begin() as conn:
-        # 旧库的配置表曾使用 (project_id, config_id) 复合主键；版本表按稳定
-        # 配置 ID 建立外键前，必须先确保该 ID 全局唯一且有单列唯一索引。
-        for table_name, column_name, index_name in (
-            ("extraction_field", "field_id", "uq_extraction_field_field_id"),
-            ("analysis_rule", "rule_id", "uq_analysis_rule_rule_id"),
-        ):
-            await _ensure_config_identity_unique_index(
-                conn,
-                table_name=table_name,
-                column_name=column_name,
-                index_name=index_name,
-            )
+    await conn.run_sync(Base.metadata.create_all)
+    await _ensure_agent_attachment_mediumblob(conn)
 
-        await conn.run_sync(Base.metadata.create_all)
-        await _ensure_agent_attachment_mediumblob(conn)
-
-        # 自动补充新列（仅当列不存在时添加）
-        migrations = [
-            ("agent_conversation", "context_usage", "JSON NULL"),
-            ("invocation_log", "token_usage", "JSON NULL"),
-            ("invocation_log", "actual_total_tokens", "BIGINT NULL"),
-            ("invocation_log", "estimated_total_tokens", "BIGINT NULL"),
-            ("invocation_log", "actual_calls", "INT NULL"),
-            ("invocation_log", "estimated_calls", "INT NULL"),
-            ("extraction_result", "token_usage", "JSON NULL"),
-            ("analysis_result", "token_usage", "JSON NULL"),
-            ("extraction_field", "table_match_keywords", "JSON"),
-            ("extraction_field", "table_match_max_results", "INT"),
-            ("files", "type_id", "VARCHAR(64) NOT NULL DEFAULT 'default'"),
-            ("extraction_field", "type_id", "VARCHAR(64) NOT NULL DEFAULT 'default'"),
-            ("analysis_rule", "type_id", "VARCHAR(64) NOT NULL DEFAULT 'default'"),
-            ("extraction_field", "vl_method", "VARCHAR(32) NULL"),
-            ("extraction_field", "vl_config", "JSON NULL"),
-            ("extraction_field", "vl_system_prompt", "TEXT NULL"),
-            ("extraction_field", "vl_extract_prompt", "TEXT NULL"),
-            ("extraction_field", "use_llm", "TINYINT NOT NULL DEFAULT 1"),
-            ("extraction_field", "empty_retry_enabled", "TINYINT NOT NULL DEFAULT 0"),
-            ("extraction_field", "empty_retry_count", "INT NOT NULL DEFAULT 2"),
-            ("doc_type", "is_template", "TINYINT NOT NULL DEFAULT 0"),
-            ("doc_type", "parent_type_id", "VARCHAR(64) NULL"),
-            ("doc_type", "project_id", "VARCHAR(64) NULL"),
-            ("doc_type", "max_parse_pages", "INT NULL"),
-            ("doc_type", "default_parser", "VARCHAR(32) NULL"),
-            ("doc_type", "enable_embedding", "TINYINT NOT NULL DEFAULT 1"),
-            ("files", "parser", "VARCHAR(32) NULL"),
-            ("analysis_rule", "web_search", "JSON NULL"),
-            ("files", "start_extracting_time", "DATETIME NULL"),
-            ("files", "start_analyzing_time", "DATETIME NULL"),
-            ("analysis_rule", "is_formatted", "TINYINT NOT NULL DEFAULT 0"),
-            ("analysis_rule", "output_schema", "JSON NULL"),
-            ("extraction_field", "latest_version", "INT NOT NULL DEFAULT 1"),
-            ("analysis_rule", "latest_version", "INT NOT NULL DEFAULT 1"),
-            ("extraction_field", "default_version", "INT NULL"),
-            ("analysis_rule", "default_version", "INT NULL"),
-            ("extraction_field_version", "name", "VARCHAR(200) NULL"),
-            ("analysis_rule_version", "name", "VARCHAR(200) NULL"),
-            ("extraction_field", "is_advanced", "TINYINT NOT NULL DEFAULT 0"),
-            ("extraction_field", "depend_fields", "JSON NULL"),
-            ("extraction_field", "extra_params", "JSON NULL"),
-            ("analysis_rule", "extra_params", "JSON NULL"),
-            ("extraction_result", "model_pages", "JSON NULL"),
-            ("extraction_field", "table_match_prompt", "TEXT NULL"),
-            ("files", "input_params", "JSON NULL"),
-            ("files", "config_snapshot", "JSON NULL"),
-            ("extraction_result", "field_version", "INT NULL"),
-            ("analysis_result", "rule_version", "INT NULL"),
-            ("files", "mineru_task_id", "VARCHAR(128) NULL"),
-        ]
-        for table_name, column_name, column_type in migrations:
-            result = await conn.execute(
-                text(f"SELECT COUNT(*) FROM information_schema.COLUMNS "
-                     f"WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '{table_name}' "
-                     f"AND COLUMN_NAME = '{column_name}'")
-            )
-            if result.scalar() == 0:
+    # 自动补充新列（仅当列不存在时添加）
+    for table_name, column_name, column_type in _COLUMN_MIGRATIONS:
+        result = await conn.execute(
+            text(
+                "SELECT COUNT(*) FROM information_schema.COLUMNS "
+                "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :table_name "
+                "AND COLUMN_NAME = :column_name"
+            ),
+            {"table_name": table_name, "column_name": column_name},
+        )
+        if result.scalar() == 0:
+            try:
                 await conn.execute(
-                    text(f"ALTER TABLE `{table_name}` ADD COLUMN `{column_name}` {column_type}")
+                    text(
+                        f"ALTER TABLE `{table_name}` "
+                        f"ADD COLUMN `{column_name}` {column_type}"
+                    )
                 )
                 logger.info("已为 {} 表添加 {} 列", table_name, column_name)
+            except DBAPIError as exc:
+                if _is_mysql_duplicate_ddl_error(exc):
+                    logger.debug("列 {}.{} 已存在，跳过", table_name, column_name)
+                else:
+                    raise
 
-        # source_type enum 扩展：旧值 ('table','text') → 新值 ('table','text','vl')
+    # 枚举扩展
+    for table_name, column_name, required_tokens, definition, log_msg in _ENUM_MIGRATIONS:
         result = await conn.execute(
             text(
                 "SELECT COLUMN_TYPE FROM information_schema.COLUMNS "
-                "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'extraction_field' "
-                "AND COLUMN_NAME = 'source_type'"
-            )
+                "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :table_name "
+                "AND COLUMN_NAME = :column_name"
+            ),
+            {"table_name": table_name, "column_name": column_name},
         )
         col_type = (result.scalar() or "").lower()
-        if col_type and "'vl'" not in col_type:
+        if col_type and any(token not in col_type for token in required_tokens):
             await conn.execute(
                 text(
-                    "ALTER TABLE `extraction_field` "
-                    "MODIFY COLUMN `source_type` ENUM('table','text','vl') NOT NULL"
+                    f"ALTER TABLE `{table_name}` "
+                    f"MODIFY COLUMN `{column_name}` {definition}"
                 )
             )
-            logger.info("已扩展 extraction_field.source_type 枚举：加入 'vl'")
+            logger.info(log_msg)
 
-        # search_type enum 扩展：兼容旧值并加入 bm25 / page / hybrid
+    # 大文本列扩容：→ LONGTEXT
+    for table_name, column_name in _LONGTEXT_MIGRATIONS:
         result = await conn.execute(
             text(
-                "SELECT COLUMN_TYPE FROM information_schema.COLUMNS "
-                "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'extraction_field' "
-                "AND COLUMN_NAME = 'search_type'"
-            )
+                "SELECT DATA_TYPE FROM information_schema.COLUMNS "
+                "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :table_name "
+                "AND COLUMN_NAME = :column_name"
+            ),
+            {"table_name": table_name, "column_name": column_name},
         )
-        col_type = (result.scalar() or "").lower()
-        if col_type and ("'bm25'" not in col_type or "'page'" not in col_type or "'hybrid'" not in col_type):
+        data_type = (result.scalar() or "").lower()
+        if data_type and data_type != "longtext":
             await conn.execute(
                 text(
-                    "ALTER TABLE `extraction_field` "
-                    "MODIFY COLUMN `search_type` "
-                    "ENUM('context','section','rule','chunk_db','bm25','vector_db','page','hybrid') NULL"
+                    f"ALTER TABLE `{table_name}` "
+                    f"MODIFY COLUMN `{column_name}` LONGTEXT NOT NULL"
                 )
             )
-            logger.info("已扩展 extraction_field.search_type 枚举：加入 'bm25'、'page'、'hybrid'")
+            logger.info("已将 {}.{} 扩容为 LONGTEXT", table_name, column_name)
 
-        # rule_type enum 扩展：('judge','calc') → 加 'custom'
+    # 索引补充
+    for table_name, index_name, columns in _INDEX_MIGRATIONS:
         result = await conn.execute(
             text(
-                "SELECT COLUMN_TYPE FROM information_schema.COLUMNS "
-                "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'analysis_rule' "
-                "AND COLUMN_NAME = 'rule_type'"
-            )
+                "SELECT COUNT(*) FROM information_schema.STATISTICS "
+                "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :table_name "
+                "AND INDEX_NAME = :index_name"
+            ),
+            {"table_name": table_name, "index_name": index_name},
         )
-        col_type = (result.scalar() or "").lower()
-        if col_type and "'custom'" not in col_type:
-            await conn.execute(
-                text(
-                    "ALTER TABLE `analysis_rule` "
-                    "MODIFY COLUMN `rule_type` ENUM('judge','calc','custom') NOT NULL"
-                )
-            )
-            logger.info("已扩展 analysis_rule.rule_type 枚举：加入 'custom'")
-
-        # 大文本列扩容：→ LONGTEXT。TEXT 上限 65535 字节，utf8mb4 中文只能存约
-        # 21845 字，而 page 检索 + use_llm=0 会把整章原文直接当字段值落库
-        # （max_length 默认 30000 字符即已超限），2026-07-28 线上 DataError 1406。
-        # result_value 同理：规则通过 <field_result> 引用超长字段，结果也会超限
-        # （该列历史上已从 VARCHAR(500) 扩到过 TEXT，这里继续扩到 LONGTEXT）。
-        longtext_migrations = [
-            ("extraction_result", "extracted_value"),
-            ("analysis_result", "result_value"),
-        ]
-        for table_name, column_name in longtext_migrations:
-            result = await conn.execute(
-                text(f"SELECT DATA_TYPE FROM information_schema.COLUMNS "
-                     f"WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '{table_name}' "
-                     f"AND COLUMN_NAME = '{column_name}'")
-            )
-            data_type = (result.scalar() or "").lower()
-            if data_type and data_type != "longtext":
-                await conn.execute(
-                    text(f"ALTER TABLE `{table_name}` "
-                         f"MODIFY COLUMN `{column_name}` LONGTEXT NOT NULL")
-                )
-                logger.info("已将 {}.{} 扩容为 LONGTEXT", table_name, column_name)
-
-        # 索引补充：type_id 索引（IF NOT EXISTS 兼容方式）
-        index_migrations = [
-            ("files", "ix_files_type_id", "type_id"),
-            ("extraction_field", "ix_extraction_field_type_id", "type_id"),
-            ("analysis_rule", "ix_analysis_rule_type_id", "type_id"),
-            ("doc_type", "ix_doc_type_parent_type_id", "parent_type_id"),
-            ("doc_type", "ix_doc_type_project_id", "project_id"),
-        ]
-        for table_name, index_name, columns in index_migrations:
-            result = await conn.execute(
-                text(f"SELECT COUNT(*) FROM information_schema.STATISTICS "
-                     f"WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '{table_name}' "
-                     f"AND INDEX_NAME = '{index_name}'")
-            )
-            if result.scalar() == 0:
+        if result.scalar() == 0:
+            try:
                 await conn.execute(
                     text(f"CREATE INDEX `{index_name}` ON `{table_name}` ({columns})")
                 )
                 logger.info("已为 {} 表添加索引 {}", table_name, index_name)
+            except DBAPIError as exc:
+                if _is_mysql_duplicate_ddl_error(exc):
+                    logger.debug("索引 {}.{} 已存在，跳过", table_name, index_name)
+                else:
+                    raise
 
-        # 回填 default 类型（兼容老数据：旧列可能仍为 NULL/空串）
-        await conn.execute(
-            text("UPDATE files SET type_id = 'default' WHERE type_id IS NULL OR type_id = ''")
-        )
-        await conn.execute(
-            text("UPDATE extraction_field SET type_id = 'default' WHERE type_id IS NULL OR type_id = ''")
-        )
-        await conn.execute(
-            text("UPDATE analysis_rule SET type_id = 'default' WHERE type_id IS NULL OR type_id = ''")
-        )
-        await conn.execute(
-            text("UPDATE doc_type SET enable_embedding = 1 WHERE enable_embedding IS NULL")
-        )
+    # 回填 default 类型（兼容老数据：旧列可能仍为 NULL/空串）
+    await conn.execute(
+        text("UPDATE files SET type_id = 'default' WHERE type_id IS NULL OR type_id = ''")
+    )
+    await conn.execute(
+        text("UPDATE extraction_field SET type_id = 'default' WHERE type_id IS NULL OR type_id = ''")
+    )
+    await conn.execute(
+        text("UPDATE analysis_rule SET type_id = 'default' WHERE type_id IS NULL OR type_id = ''")
+    )
+    await conn.execute(
+        text("UPDATE doc_type SET enable_embedding = 1 WHERE enable_embedding IS NULL")
+    )
 
-        # 确保默认类型记录存在
-        await conn.execute(
-            text(
-                "INSERT IGNORE INTO doc_type "
-                "(type_id, type_name, description, is_default, enabled, enable_embedding) "
-                "VALUES ('default', '默认类型', '系统默认文档类型，不可删除', 1, 1, 1)"
+    # 确保默认类型记录存在
+    await conn.execute(
+        text(
+            "INSERT IGNORE INTO doc_type "
+            "(type_id, type_name, description, is_default, enabled, enable_embedding) "
+            "VALUES ('default', '默认类型', '系统默认文档类型，不可删除', 1, 1, 1)"
+        )
+    )
+
+
+async def _write_schema_version(conn, version_tag: str) -> None:
+    await conn.execute(
+        text(
+            "INSERT INTO `schema_meta` (`meta_key`, `meta_value`) "
+            "VALUES (:meta_key, :meta_value) "
+            "ON DUPLICATE KEY UPDATE `meta_value` = VALUES(`meta_value`)"
+        ),
+        {"meta_key": SCHEMA_VERSION_META_KEY, "meta_value": version_tag},
+    )
+
+
+async def init_database() -> None:
+    """检查并创建所有数据库表（持 MySQL 咨询锁 + schema_meta 版本快路径）。"""
+    await ensure_database_exists()
+
+    logger.info("正在检查并创建数据库表...")
+    engine = get_engine()
+    target_tag = build_schema_version_tag()
+    target_ver, target_hash = _parse_schema_version_tag(target_tag)
+
+    async with engine.connect() as lock_conn:
+        async with _schema_init_lock(lock_conn):
+            # CREATE TABLE IF NOT EXISTS 在 MySQL 会隐式提交，确保后续读取可见最新已提交版本。
+            await lock_conn.execute(text(_SCHEMA_META_DDL))
+            meta_result = await lock_conn.execute(
+                text(
+                    "SELECT `meta_value` FROM `schema_meta` "
+                    "WHERE `meta_key` = :meta_key"
+                ),
+                {"meta_key": SCHEMA_VERSION_META_KEY},
             )
-        )
+            stored_tag = meta_result.scalar()
+            stored_ver, stored_hash = _parse_schema_version_tag(stored_tag)
+            await lock_conn.commit()
 
-    from service.config_version_service import backfill_config_versions
+            if stored_ver is not None and stored_ver > target_ver:
+                logger.info(
+                    "数据库 schema 版本 ({}) 高于当前应用版本 ({})，跳过自动迁移",
+                    stored_tag,
+                    target_tag,
+                )
+                return
+            if stored_ver == target_ver and stored_hash == target_hash:
+                logger.info(
+                    "数据库 schema 已是最新版本 ({})，快路径跳过表结构检查与历史回填",
+                    stored_tag,
+                )
+                return
 
-    session_factory = get_session_factory()
-    async with session_factory() as session:
-        await backfill_config_versions(session)
-        from service.agent_conversation_service import migrate_legacy_agent_conversations
+            logger.info(
+                "检测到数据库 schema 需要迁移（当前={}，目标={}）",
+                stored_tag or "none",
+                target_tag,
+            )
 
-        migrated_conversations = await migrate_legacy_agent_conversations(session)
-        if migrated_conversations:
-            logger.info("已迁移旧智能体会话: {} 条", migrated_conversations)
+            await _run_schema_ddl_and_backfills(lock_conn)
+            await lock_conn.commit()
 
-    logger.info("数据库表检查完成")
+            # 业务数据回填仍在初始化锁内执行；只有全部成功后才更新 schema_meta。
+            from service.agent_conversation_service import (
+                migrate_legacy_agent_conversations,
+            )
+            from service.config_version_service import backfill_config_versions
+
+            session_factory = get_session_factory()
+            async with session_factory() as session:
+                await backfill_config_versions(session)
+                migrated_conversations = await migrate_legacy_agent_conversations(
+                    session
+                )
+                if migrated_conversations:
+                    logger.info("已迁移旧智能体会话: {} 条", migrated_conversations)
+
+            await _write_schema_version(lock_conn, target_tag)
+            await lock_conn.commit()
+
+    logger.info("数据库表检查完成 (schema_meta={})", target_tag)
 
 
 async def recover_abnormal_status(session: AsyncSession) -> None:
@@ -510,8 +701,12 @@ async def cleanup_garbage_data(
     logger.info("垃圾数据清理完成")
 
 
-async def cleanup_orphan_pdfs(session: AsyncSession) -> None:
-    """清理 uploads/ 下不在 files 表中的孤儿 PDF。"""
+async def cleanup_orphan_pdfs(
+    session: AsyncSession,
+    *,
+    min_age_seconds: int = ORPHAN_PDF_MIN_AGE_SECONDS,
+) -> None:
+    """清理 uploads/ 下不在 files 表中且超过保护窗的孤儿 PDF。"""
     from utils import vl_client
 
     storage_dir = vl_client._get_pdf_storage_dir()
@@ -522,17 +717,31 @@ async def cleanup_orphan_pdfs(session: AsyncSession) -> None:
     result = await session.execute(stmt)
     valid_ids = {row[0] for row in result.fetchall()}
 
+    now = time.time()
     removed = 0
+    skipped_recent = 0
     for pdf_file in storage_dir.glob("*.pdf"):
         file_id = pdf_file.stem
-        if file_id not in valid_ids:
+        if file_id in valid_ids:
+            continue
+        if min_age_seconds > 0:
             try:
-                pdf_file.unlink()
-                removed += 1
+                stat = pdf_file.stat()
             except OSError as e:
-                logger.warning("删除孤儿 PDF 失败 {}: {}", pdf_file, e)
-    if removed > 0:
-        logger.info("清理孤儿 PDF: {} 个", removed)
+                logger.warning("读取孤儿 PDF 状态失败 {}: {}", pdf_file, e)
+                continue
+            # 同时考虑创建时间与修改时间，避免误删仍在上传或刚落盘但尚未入库的文件
+            file_ts = max(stat.st_ctime, stat.st_mtime)
+            if now - file_ts <= min_age_seconds:
+                skipped_recent += 1
+                continue
+        try:
+            pdf_file.unlink()
+            removed += 1
+        except OSError as e:
+            logger.warning("删除孤儿 PDF 失败 {}: {}", pdf_file, e)
+    if removed > 0 or skipped_recent > 0:
+        logger.info("清理孤儿 PDF: 删除 {} 个，保护窗内跳过 {} 个", removed, skipped_recent)
 
 
 async def run_init() -> None:

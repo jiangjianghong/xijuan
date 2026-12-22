@@ -26,6 +26,18 @@ class Base(DeclarativeBase):
     pass
 
 
+class SchemaMeta(Base):
+    """数据库 schema 版本与迁移元信息。"""
+
+    __tablename__ = "schema_meta"
+
+    meta_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    meta_value: Mapped[str] = mapped_column(String(255), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
 class AnalysisTask(Base):
     """独立分析异步任务；与文件级 analysis_result 的 persist 开关无关。"""
 

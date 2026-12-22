@@ -7,7 +7,9 @@ from datetime import datetime
 from typing import Any, Mapping
 
 from pydantic_core import to_jsonable_python
-from sqlalchemy import or_, select
+from sqlalchemy import insert, or_, select
+from sqlalchemy.dialects.mysql import insert as mysql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from model.schemas import AnalysisRuleCreate, ExtractionFieldCreate
@@ -416,39 +418,79 @@ async def delete_config_version(
     await session.commit()
 
 
+_BACKFILL_BATCH_SIZE = 200
+
+
+def _session_dialect_name(session: AsyncSession) -> str:
+    """获取当前会话方言名（兼容同步 SQLite 测试适配器）。"""
+    bind = getattr(session, "bind", None)
+    if bind is None:
+        inner = getattr(session, "session", None)
+        bind = getattr(inner, "bind", None) if inner is not None else None
+    if bind is None and hasattr(session, "get_bind"):
+        try:
+            bind = session.get_bind()
+        except Exception:
+            bind = None
+    return getattr(getattr(bind, "dialect", None), "name", "")
+
+
+def _build_insert_ignore_stmt(model: type, rows: list[dict[str, Any]], dialect: str):
+    if dialect == "mysql":
+        return mysql_insert(model).values(rows).prefix_with("IGNORE")
+    if dialect == "sqlite":
+        return sqlite_insert(model).values(rows).prefix_with("OR IGNORE")
+    return insert(model).values(rows)
+
+
 async def backfill_config_versions(session: AsyncSession) -> None:
-    """将没有版本快照的旧配置初始化为当前版本。"""
+    """将没有版本快照的旧配置幂等初始化为当前版本（INSERT IGNORE 防并发 1062）。"""
+    dialect = _session_dialect_name(session)
+
     fields = (await session.execute(select(ExtractionField))).scalars().all()
     field_versions = (await session.execute(
         select(ExtractionFieldVersion.field_id, ExtractionFieldVersion.version)
     )).all()
     field_keys = set(field_versions)
+    field_rows: list[dict[str, Any]] = []
     for row in fields:
         version = max(1, int(row.latest_version or 1))
         if (row.field_id, version) not in field_keys:
-            session.add(ExtractionFieldVersion(
-                field_id=row.field_id,
-                version=version,
-                type_id=row.type_id or "default",
-                name=None,
-                config=config_from_row(row, ExtractionFieldCreate, version),
-            ))
+            field_rows.append({
+                "field_id": row.field_id,
+                "version": version,
+                "type_id": row.type_id or "default",
+                "name": None,
+                "config": config_from_row(row, ExtractionFieldCreate, version),
+            })
+    for start in range(0, len(field_rows), _BACKFILL_BATCH_SIZE):
+        batch = field_rows[start:start + _BACKFILL_BATCH_SIZE]
+        await session.execute(
+            _build_insert_ignore_stmt(ExtractionFieldVersion, batch, dialect)
+        )
 
     rules = (await session.execute(select(AnalysisRule))).scalars().all()
     rule_versions = (await session.execute(
         select(AnalysisRuleVersion.rule_id, AnalysisRuleVersion.version)
     )).all()
     rule_keys = set(rule_versions)
+    rule_rows: list[dict[str, Any]] = []
     for row in rules:
         version = max(1, int(row.latest_version or 1))
         if (row.rule_id, version) not in rule_keys:
-            session.add(AnalysisRuleVersion(
-                rule_id=row.rule_id,
-                version=version,
-                type_id=row.type_id or "default",
-                name=None,
-                config=config_from_row(row, AnalysisRuleCreate, version),
-            ))
+            rule_rows.append({
+                "rule_id": row.rule_id,
+                "version": version,
+                "type_id": row.type_id or "default",
+                "name": None,
+                "config": config_from_row(row, AnalysisRuleCreate, version),
+            })
+    for start in range(0, len(rule_rows), _BACKFILL_BATCH_SIZE):
+        batch = rule_rows[start:start + _BACKFILL_BATCH_SIZE]
+        await session.execute(
+            _build_insert_ignore_stmt(AnalysisRuleVersion, batch, dialect)
+        )
+
     await session.commit()
 
 
