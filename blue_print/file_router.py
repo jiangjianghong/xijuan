@@ -1820,6 +1820,8 @@ async def retry_file(
     {"file_id": "...", "status": "parsing/tableing/chunking/embedding/extracting/analyzing/complete"}
     callback_mode=simple 时，抽取/分析阶段不发 field_done / rule_done，只发一次 stage_done。
     """
+    # 兼容 Python 直调 retry_file() 时默认值为 FastAPI Query(False) 对象（非 bool 且不可 JSON 序列化）
+    force_reparse = force_reparse if isinstance(force_reparse, bool) else False
     try:
         request_model_config = validate_model_config(model_config_body)
     except ValueError as exc:
