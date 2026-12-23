@@ -8,13 +8,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 import uuid
-from typing import List, Optional, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from loguru import logger
 from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy.dialects.mysql import insert as mysql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from model.database import get_db
@@ -69,6 +73,28 @@ def _new_id(prefix: str = "") -> str:
     return (prefix + raw)[:32] if prefix else raw[:32]
 
 
+def _mysql_errno(exc: BaseException) -> int | None:
+    orig = getattr(exc, "orig", None)
+    args = getattr(orig, "args", None) or ()
+    if args and isinstance(args[0], int):
+        return args[0]
+    return None
+
+
+def _is_retryable_db_conflict(exc: BaseException) -> bool:
+    if isinstance(exc, IntegrityError):
+        return True
+    return _mysql_errno(exc) in (1213, 1205)
+
+
+def _build_copy_id(base_id: str, suffix: str, max_len: int = 100) -> str:
+    """拼接副本 ID 并截断基础 ID，确保总长度严格 <= max_len。"""
+    if max_len <= 0:
+        return ""
+    safe_suffix = suffix[:max_len]
+    return f"{base_id[: max_len - len(safe_suffix)]}{safe_suffix}"
+
+
 def _copy_id_base(source_id: str, max_length: int = 100) -> str:
     base = source_id
     head, sep, suffix = source_id.rpartition("_")
@@ -83,12 +109,108 @@ def _copy_id(source_id: str, existing_ids: set[str], max_length: int = 100) -> s
 
     index = 2
     while True:
-        copy_suffix = f"_{index:04d}"
-        candidate = f"{base[: max_length - len(copy_suffix)]}{copy_suffix}"
+        candidate = _build_copy_id(base, f"_{index:04d}", max_len=max_length)
         if candidate not in existing_ids:
             existing_ids.add(candidate)
             return candidate
         index += 1
+
+
+async def _bulk_upsert_type_params(
+    db: AsyncSession,
+    target_type_id: str,
+    params: Sequence,
+) -> int:
+    """批量 IN 预读 + 原子 upsert TypeParam，消除 N+1 与并发撞主键。"""
+    if not params:
+        return 0
+    deduped = {p.param_key: p for p in params}
+    keys = list(deduped.keys())
+    await db.execute(
+        select(TypeParam.param_key).where(
+            TypeParam.type_id == target_type_id,
+            TypeParam.param_key.in_(keys),
+        )
+    )
+    rows = [
+        {
+            "type_id": target_type_id,
+            "param_key": p.param_key,
+            "param_name": p.param_name,
+            "description": p.description,
+            "default_value": p.default_value,
+            "required": p.required or 0,
+            "priority": p.priority or 0,
+        }
+        for p in deduped.values()
+    ]
+    dialect_name = db.bind.dialect.name if db.bind is not None else ""
+    if dialect_name == "sqlite":
+        stmt = sqlite_insert(TypeParam).values(rows)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=[TypeParam.type_id, TypeParam.param_key],
+            set_={
+                "param_name": stmt.excluded.param_name,
+                "description": stmt.excluded.description,
+                "default_value": stmt.excluded.default_value,
+                "required": stmt.excluded.required,
+                "priority": stmt.excluded.priority,
+            },
+        )
+    else:
+        stmt = mysql_insert(TypeParam).values(rows)
+        stmt = stmt.on_duplicate_key_update(
+            param_name=stmt.inserted.param_name,
+            description=stmt.inserted.description,
+            default_value=stmt.inserted.default_value,
+            required=stmt.inserted.required,
+            priority=stmt.inserted.priority,
+        )
+    await db.execute(stmt)
+    return len(rows)
+
+
+async def find_field_v1_depend_diffs(
+    db: AsyncSession,
+    type_id: Optional[str] = None,
+) -> List[dict]:
+    """只读排查存量进阶字段当前版与 V1 快照的依赖差异（绝不自动覆写历史）。"""
+    stmt = select(ExtractionField).where(ExtractionField.is_advanced == 1)
+    if type_id:
+        stmt = stmt.where(ExtractionField.type_id == type_id)
+    fields = (await db.execute(stmt)).scalars().all()
+    if not fields:
+        return []
+    field_ids = [f.field_id for f in fields]
+    v1_rows = (await db.execute(
+        select(ExtractionFieldVersion.field_id, ExtractionFieldVersion.config).where(
+            ExtractionFieldVersion.field_id.in_(field_ids),
+            ExtractionFieldVersion.version == 1,
+        )
+    )).all()
+    v1_map = {fid: cfg for fid, cfg in v1_rows if isinstance(cfg, dict)}
+
+    diffs: List[dict] = []
+    for field in fields:
+        v1_cfg = v1_map.get(field.field_id)
+        if v1_cfg is None:
+            continue
+        cur_deps = list(field.depend_fields or [])
+        v1_deps = list(v1_cfg.get("depend_fields") or [])
+        cur_page_src = (field.search_config or {}).get("page_source_field") if isinstance(field.search_config, dict) else None
+        v1_sc = v1_cfg.get("search_config")
+        v1_page_src = v1_sc.get("page_source_field") if isinstance(v1_sc, dict) else None
+        if cur_deps != v1_deps or cur_page_src != v1_page_src:
+            diffs.append({
+                "type_id": field.type_id,
+                "field_id": field.field_id,
+                "field_name": field.field_name,
+                "current_depend_fields": cur_deps,
+                "v1_depend_fields": v1_deps,
+                "current_page_source_field": cur_page_src,
+                "v1_page_source_field": v1_page_src,
+            })
+    return diffs
 
 
 def _has_copy_id(source_id: str, existing_ids: set[str], max_length: int = 100) -> bool:
@@ -244,7 +366,13 @@ async def upsert_doctype(payload: DocTypeCreate, db: AsyncSession = Depends(get_
         project_id=payload.project_id,
     )
     db.add(new_t)
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=409, detail=f"type_id={payload.type_id} 已存在或冲突"
+        ) from exc
     return ResponseWrapper(message="类型已创建", data={"type_id": payload.type_id})
 
 
@@ -259,7 +387,9 @@ async def update_doctype(
         raise HTTPException(status_code=400, detail="原 type_id 不能为空")
 
     existing = (
-        await db.execute(select(DocType).where(DocType.type_id == old_type_id))
+        await db.execute(
+            select(DocType).where(DocType.type_id == old_type_id).with_for_update()
+        )
     ).scalar_one_or_none()
     if not existing:
         raise HTTPException(status_code=404, detail="类型不存在")
@@ -274,64 +404,87 @@ async def update_doctype(
         if target:
             raise HTTPException(status_code=409, detail=f"type_id={new_type_id} 已存在")
 
-    file_count = field_count = rule_count = child_count = 0
-    if renamed:
-        file_res = await db.execute(
-            update(FileModel)
-            .where(FileModel.type_id == old_type_id)
-            .values(type_id=new_type_id)
-        )
-        field_res = await db.execute(
-            update(ExtractionField)
-            .where(ExtractionField.type_id == old_type_id)
-            .values(type_id=new_type_id)
-        )
-        rule_res = await db.execute(
-            update(AnalysisRule)
-            .where(AnalysisRule.type_id == old_type_id)
-            .values(type_id=new_type_id)
-        )
-        field_version_rows = (await db.execute(
-            select(ExtractionFieldVersion).where(
-                ExtractionFieldVersion.type_id == old_type_id
+    file_count = field_count = rule_count = param_count = child_count = 0
+    try:
+        if renamed:
+            file_res = await db.execute(
+                update(FileModel)
+                .where(FileModel.type_id == old_type_id)
+                .values(type_id=new_type_id)
             )
-        )).scalars().all()
-        for version_row in field_version_rows:
-            version_row.type_id = new_type_id
-            version_row.config = {**(version_row.config or {}), "type_id": new_type_id}
+            field_res = await db.execute(
+                update(ExtractionField)
+                .where(ExtractionField.type_id == old_type_id)
+                .values(type_id=new_type_id)
+            )
+            rule_res = await db.execute(
+                update(AnalysisRule)
+                .where(AnalysisRule.type_id == old_type_id)
+                .values(type_id=new_type_id)
+            )
+            # 批更新 SQL 原地改写 type_id 列与 JSON $.type_id，避免拉取全部历史大 JSON 进内存
+            dialect_name = db.bind.dialect.name if db.bind is not None else ""
+            empty_json = "{}" if dialect_name == "sqlite" else func.json_object()
+            await db.execute(
+                update(ExtractionFieldVersion)
+                .where(ExtractionFieldVersion.type_id == old_type_id)
+                .values(
+                    type_id=new_type_id,
+                    config=func.json_set(
+                        func.coalesce(ExtractionFieldVersion.config, empty_json),
+                        "$.type_id",
+                        new_type_id,
+                    ),
+                )
+            )
+            await db.execute(
+                update(AnalysisRuleVersion)
+                .where(AnalysisRuleVersion.type_id == old_type_id)
+                .values(
+                    type_id=new_type_id,
+                    config=func.json_set(
+                        func.coalesce(AnalysisRuleVersion.config, empty_json),
+                        "$.type_id",
+                        new_type_id,
+                    ),
+                )
+            )
+            # 同事务迁移类型入参，防止改名后原 TypeParam 沦为孤儿
+            param_res = await db.execute(
+                update(TypeParam)
+                .where(TypeParam.type_id == old_type_id)
+                .values(type_id=new_type_id)
+            )
+            child_res = await db.execute(
+                update(DocType)
+                .where(DocType.parent_type_id == old_type_id)
+                .values(parent_type_id=new_type_id)
+            )
+            file_count = file_res.rowcount or 0
+            field_count = field_res.rowcount or 0
+            rule_count = rule_res.rowcount or 0
+            param_count = param_res.rowcount or 0
+            child_count = child_res.rowcount or 0
 
-        rule_version_rows = (await db.execute(
-            select(AnalysisRuleVersion).where(
-                AnalysisRuleVersion.type_id == old_type_id
-            )
-        )).scalars().all()
-        for version_row in rule_version_rows:
-            version_row.type_id = new_type_id
-            version_row.config = {**(version_row.config or {}), "type_id": new_type_id}
-        child_res = await db.execute(
+        await db.execute(
             update(DocType)
-            .where(DocType.parent_type_id == old_type_id)
-            .values(parent_type_id=new_type_id)
+            .where(DocType.type_id == old_type_id)
+            .values(
+                type_id=new_type_id,
+                type_name=payload.type_name,
+                description=payload.description,
+                max_parse_pages=payload.max_parse_pages,
+                default_parser=payload.default_parser,
+                enable_embedding=payload.enable_embedding,
+                enabled=payload.enabled,
+            )
         )
-        file_count = file_res.rowcount or 0
-        field_count = field_res.rowcount or 0
-        rule_count = rule_res.rowcount or 0
-        child_count = child_res.rowcount or 0
-
-    await db.execute(
-        update(DocType)
-        .where(DocType.type_id == old_type_id)
-        .values(
-            type_id=new_type_id,
-            type_name=payload.type_name,
-            description=payload.description,
-            max_parse_pages=payload.max_parse_pages,
-            default_parser=payload.default_parser,
-            enable_embedding=payload.enable_embedding,
-            enabled=payload.enabled,
-        )
-    )
-    await db.commit()
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=409, detail=f"type_id={new_type_id} 已存在或冲突"
+        ) from exc
 
     return ResponseWrapper(
         message="类型已更新",
@@ -342,6 +495,7 @@ async def update_doctype(
             "updated_files": file_count,
             "updated_fields": field_count,
             "updated_rules": rule_count,
+            "updated_params": param_count,
             "updated_children": child_count,
         },
     )
@@ -730,203 +884,184 @@ async def copy_configs(
     if type_id == req.source_type_id:
         raise HTTPException(status_code=400, detail="源类型与目标类型不能相同")
 
-    target = (await db.execute(select(DocType).where(DocType.type_id == type_id))).scalar_one_or_none()
-    source = (await db.execute(select(DocType).where(DocType.type_id == req.source_type_id))).scalar_one_or_none()
-    if not target:
-        raise HTTPException(status_code=404, detail="目标类型不存在")
-    if not source:
-        raise HTTPException(status_code=404, detail="源类型不存在")
-
     on_conflict = req.on_conflict or "rename"
-    resp = CopyConfigsResponse()
+    max_retries = 3
+    resp: CopyConfigsResponse | None = None
 
-    # ── 1. 复制字段 ──
-    field_stmt = select(ExtractionField).where(ExtractionField.type_id == req.source_type_id)
-    if req.field_ids is not None:
-        field_stmt = field_stmt.where(ExtractionField.field_id.in_(req.field_ids))
-    src_fields = (await db.execute(field_stmt)).scalars().all()
+    for attempt in range(max_retries):
+        try:
+            target = (await db.execute(select(DocType).where(DocType.type_id == type_id))).scalar_one_or_none()
+            source = (await db.execute(select(DocType).where(DocType.type_id == req.source_type_id))).scalar_one_or_none()
+            if not target:
+                raise HTTPException(status_code=404, detail="目标类型不存在")
+            if not source:
+                raise HTTPException(status_code=404, detail="源类型不存在")
 
-    existing_field_ids = set(
-        row[0]
-        for row in (
-            await db.execute(
-                select(ExtractionField.field_id)
+            resp = CopyConfigsResponse()
+
+            # ── 1. 复制字段 ──
+            field_stmt = select(ExtractionField).where(ExtractionField.type_id == req.source_type_id)
+            if req.field_ids is not None:
+                field_stmt = field_stmt.where(ExtractionField.field_id.in_(req.field_ids))
+            src_fields = (await db.execute(field_stmt)).scalars().all()
+
+            existing_field_ids = set(
+                row[0]
+                for row in (await db.execute(select(ExtractionField.field_id))).fetchall()
             )
-        ).fetchall()
-    )
-    target_field_ids = set(
-        row[0]
-        for row in (
-            await db.execute(
-                select(ExtractionField.field_id).where(ExtractionField.type_id == type_id)
-            )
-        ).fetchall()
-    )
-
-    # 源 field_id -> 新 field_id 映射，用于规则的 depend_fields 重映射
-    source_to_new_field_id: dict = {}
-    # 进阶字段待重映射（映射需全部字段复制完才完整）：[(新字段对象, 源字段)]
-    advanced_to_remap: list = []
-
-    for src in src_fields:
-        if on_conflict == "skip" and _has_copy_id(src.field_id, target_field_ids):
-            resp.skipped_fields += 1
-            continue
-
-        new_field_id = _copy_id(src.field_id, existing_field_ids)
-        new_field = ExtractionField(
-            field_id=new_field_id,
-            type_id=type_id,
-            field_name=src.field_name,
-            source_type=src.source_type,
-            enabled=src.enabled,
-            priority=src.priority,
-            use_llm=getattr(src, "use_llm", 1) if getattr(src, "use_llm", 1) is not None else 1,
-            empty_retry_enabled=bool(getattr(src, "empty_retry_enabled", False)),
-            empty_retry_count=getattr(src, "empty_retry_count", None) or 2,
-            table_name_pattern=src.table_name_pattern,
-            table_match_type=src.table_match_type,
-            table_match_keywords=src.table_match_keywords,
-            table_match_max_results=src.table_match_max_results,
-            table_system_prompt=src.table_system_prompt,
-            table_match_prompt=src.table_match_prompt,
-            table_extract_prompt=src.table_extract_prompt,
-            search_type=src.search_type,
-            search_config=src.search_config,
-            text_system_prompt=src.text_system_prompt,
-            text_extract_prompt=src.text_extract_prompt,
-            vl_method=src.vl_method,
-            vl_config=src.vl_config,
-            vl_system_prompt=src.vl_system_prompt,
-            vl_extract_prompt=src.vl_extract_prompt,
-            is_advanced=getattr(src, "is_advanced", 0) or 0,
-            depend_fields=getattr(src, "depend_fields", None),
-            extra_params=getattr(src, "extra_params", None),
-        )
-        db.add(new_field)
-        target_field_ids.add(new_field_id)
-        source_to_new_field_id[src.field_id] = new_field_id
-        if getattr(src, "is_advanced", 0):
-            advanced_to_remap.append((new_field, src))
-        resp.copied_fields += 1
-
-    # 全部字段复制完，映射表才完整：回填进阶字段内的引用占位符与 page_source_field
-    # 引用的普通字段没被一起复制时，占位符原样保留并记入 missing_dependencies
-    advanced_missing_deps: List[str] = []
-    for new_obj, src in advanced_to_remap:
-        attrs, missing = _remap_advanced_field_config(src, source_to_new_field_id)
-        for k, v in attrs.items():
-            setattr(new_obj, k, v)
-        advanced_missing_deps.extend(f"{src.field_name}::{fid}" for fid in missing)
-    if advanced_to_remap:
-        await db.flush()
-
-    # ── 2. 复制规则 ──
-    rule_stmt = select(AnalysisRule).where(AnalysisRule.type_id == req.source_type_id)
-    if req.rule_ids is not None:
-        rule_stmt = rule_stmt.where(AnalysisRule.rule_id.in_(req.rule_ids))
-    src_rules = (await db.execute(rule_stmt)).scalars().all()
-
-    existing_rule_ids = set(
-        row[0]
-        for row in (
-            await db.execute(
-                select(AnalysisRule.rule_id)
-            )
-        ).fetchall()
-    )
-    target_rule_ids = set(
-        row[0]
-        for row in (
-            await db.execute(
-                select(AnalysisRule.rule_id).where(AnalysisRule.type_id == type_id)
-            )
-        ).fetchall()
-    )
-
-    missing_deps: List[str] = list(advanced_missing_deps)
-
-    for src in src_rules:
-        if on_conflict == "skip" and _has_copy_id(src.rule_id, target_rule_ids):
-            resp.skipped_rules += 1
-            continue
-
-        # 重映射 depend_fields：源 field_id -> 本次复制生成的新 field_id
-        new_depend_fields: List[str] = []
-        for src_fid in (src.depend_fields or []):
-            if src_fid in source_to_new_field_id:
-                new_depend_fields.append(source_to_new_field_id[src_fid])
-            else:
-                missing_deps.append(f"{src.rule_name}::{src_fid}")
-
-        # 重映射 expression / web_search.query 中的占位符（与 depend_fields 同步）
-        new_expression = _remap_field_placeholders(src.expression, source_to_new_field_id)
-        new_web_search = src.web_search
-        if new_web_search and new_web_search.get("query"):
-            new_web_search = dict(new_web_search)
-            new_web_search["query"] = _remap_field_placeholders(
-                new_web_search["query"], source_to_new_field_id
+            target_field_ids = set(
+                row[0]
+                for row in (
+                    await db.execute(
+                        select(ExtractionField.field_id).where(ExtractionField.type_id == type_id)
+                    )
+                ).fetchall()
             )
 
-        new_rule = AnalysisRule(
-            rule_id=_copy_id(src.rule_id, existing_rule_ids),
-            type_id=type_id,
-            rule_name=src.rule_name,
-            rule_type=src.rule_type,
-            expression=new_expression,
-            system_prompt=src.system_prompt,
-            web_search=new_web_search,
-            extra_params=getattr(src, "extra_params", None),
-            is_formatted=getattr(src, "is_formatted", 0) or 0,
-            output_schema=getattr(src, "output_schema", None),
-            depend_fields=new_depend_fields if new_depend_fields else None,
-            enabled=src.enabled,
-            priority=src.priority,
-        )
-        db.add(new_rule)
-        target_rule_ids.add(new_rule.rule_id)
-        resp.copied_rules += 1
+            source_to_new_field_id: dict = {}
+            advanced_to_remap: list = []
+            advanced_missing_deps: List[str] = []
 
-    # 入参整表复制：param_key 不变，故被复制字段/规则里的 <param> 占位符天然继续
-    # 有效，无需像 field_id 那样重映射
-    src_params = (await db.execute(
-        select(TypeParam).where(TypeParam.type_id == req.source_type_id)
-    )).scalars().all()
-    for src_param in src_params:
-        existing_param = (await db.execute(
-            select(TypeParam).where(
-                TypeParam.type_id == type_id,
-                TypeParam.param_key == src_param.param_key,
+            # 全程抑制 autoflush，确保进阶字段完成重映射后再触发 V1 快照
+            with db.no_autoflush:
+                for src in src_fields:
+                    if on_conflict == "skip" and _has_copy_id(src.field_id, target_field_ids):
+                        resp.skipped_fields += 1
+                        continue
+
+                    new_field_id = _copy_id(src.field_id, existing_field_ids)
+                    new_field = ExtractionField(
+                        field_id=new_field_id,
+                        type_id=type_id,
+                        field_name=src.field_name,
+                        source_type=src.source_type,
+                        enabled=src.enabled,
+                        priority=src.priority,
+                        use_llm=getattr(src, "use_llm", 1) if getattr(src, "use_llm", 1) is not None else 1,
+                        empty_retry_enabled=bool(getattr(src, "empty_retry_enabled", False)),
+                        empty_retry_count=getattr(src, "empty_retry_count", None) or 2,
+                        table_name_pattern=src.table_name_pattern,
+                        table_match_type=src.table_match_type,
+                        table_match_keywords=src.table_match_keywords,
+                        table_match_max_results=src.table_match_max_results,
+                        table_system_prompt=src.table_system_prompt,
+                        table_match_prompt=src.table_match_prompt,
+                        table_extract_prompt=src.table_extract_prompt,
+                        search_type=src.search_type,
+                        search_config=src.search_config,
+                        text_system_prompt=src.text_system_prompt,
+                        text_extract_prompt=src.text_extract_prompt,
+                        vl_method=src.vl_method,
+                        vl_config=src.vl_config,
+                        vl_system_prompt=src.vl_system_prompt,
+                        vl_extract_prompt=src.vl_extract_prompt,
+                        is_advanced=getattr(src, "is_advanced", 0) or 0,
+                        depend_fields=getattr(src, "depend_fields", None),
+                        extra_params=getattr(src, "extra_params", None),
+                    )
+                    db.add(new_field)
+                    target_field_ids.add(new_field_id)
+                    source_to_new_field_id[src.field_id] = new_field_id
+                    if getattr(src, "is_advanced", 0):
+                        advanced_to_remap.append((new_field, src))
+                    resp.copied_fields += 1
+
+                for new_obj, src in advanced_to_remap:
+                    attrs, missing = _remap_advanced_field_config(src, source_to_new_field_id)
+                    for k, v in attrs.items():
+                        setattr(new_obj, k, v)
+                    advanced_missing_deps.extend(f"{src.field_name}::{fid}" for fid in missing)
+
+            await db.flush()
+
+            # ── 2. 复制规则 ──
+            rule_stmt = select(AnalysisRule).where(AnalysisRule.type_id == req.source_type_id)
+            if req.rule_ids is not None:
+                rule_stmt = rule_stmt.where(AnalysisRule.rule_id.in_(req.rule_ids))
+            src_rules = (await db.execute(rule_stmt)).scalars().all()
+
+            existing_rule_ids = set(
+                row[0]
+                for row in (await db.execute(select(AnalysisRule.rule_id))).fetchall()
             )
-        )).scalar_one_or_none()
-        if existing_param:
-            existing_param.param_name = src_param.param_name
-            existing_param.description = src_param.description
-            existing_param.default_value = src_param.default_value
-            existing_param.required = src_param.required
-            existing_param.priority = src_param.priority
-        else:
-            db.add(TypeParam(
-                type_id=type_id,
-                param_key=src_param.param_key,
-                param_name=src_param.param_name,
-                description=src_param.description,
-                default_value=src_param.default_value,
-                required=src_param.required,
-                priority=src_param.priority,
-            ))
-        resp.copied_params += 1
+            target_rule_ids = set(
+                row[0]
+                for row in (
+                    await db.execute(
+                        select(AnalysisRule.rule_id).where(AnalysisRule.type_id == type_id)
+                    )
+                ).fetchall()
+            )
 
-    resp.missing_dependencies = missing_deps
+            missing_deps: List[str] = list(advanced_missing_deps)
 
-    # 记录血缘：目标由源复制而来（默认类型不 reparent）
-    if target.is_default != 1:
-        target.parent_type_id = req.source_type_id
-        # 目标未分组时继承源项目；已分组不覆盖（模板的副本自动进同一项目）
-        if target.project_id is None and source.project_id is not None:
-            target.project_id = source.project_id
+            for src in src_rules:
+                if on_conflict == "skip" and _has_copy_id(src.rule_id, target_rule_ids):
+                    resp.skipped_rules += 1
+                    continue
 
-    await db.commit()
+                new_depend_fields: List[str] = []
+                for src_fid in (src.depend_fields or []):
+                    if src_fid in source_to_new_field_id:
+                        new_depend_fields.append(source_to_new_field_id[src_fid])
+                    else:
+                        missing_deps.append(f"{src.rule_name}::{src_fid}")
+
+                new_expression = _remap_field_placeholders(src.expression, source_to_new_field_id)
+                new_web_search = src.web_search
+                if new_web_search and new_web_search.get("query"):
+                    new_web_search = dict(new_web_search)
+                    new_web_search["query"] = _remap_field_placeholders(
+                        new_web_search["query"], source_to_new_field_id
+                    )
+
+                new_rule = AnalysisRule(
+                    rule_id=_copy_id(src.rule_id, existing_rule_ids),
+                    type_id=type_id,
+                    rule_name=src.rule_name,
+                    rule_type=src.rule_type,
+                    expression=new_expression,
+                    system_prompt=src.system_prompt,
+                    web_search=new_web_search,
+                    extra_params=getattr(src, "extra_params", None),
+                    is_formatted=getattr(src, "is_formatted", 0) or 0,
+                    output_schema=getattr(src, "output_schema", None),
+                    depend_fields=new_depend_fields if new_depend_fields else None,
+                    enabled=src.enabled,
+                    priority=src.priority,
+                )
+                db.add(new_rule)
+                target_rule_ids.add(new_rule.rule_id)
+                resp.copied_rules += 1
+
+            # 入参批量 IN 预读 + 原子 upsert
+            src_params = (await db.execute(
+                select(TypeParam).where(TypeParam.type_id == req.source_type_id)
+            )).scalars().all()
+            resp.copied_params = await _bulk_upsert_type_params(db, type_id, src_params)
+
+            resp.missing_dependencies = missing_deps
+
+            if target.is_default != 1:
+                target.parent_type_id = req.source_type_id
+                if target.project_id is None and source.project_id is not None:
+                    target.project_id = source.project_id
+
+            await db.commit()
+            break
+        except (IntegrityError, OperationalError) as exc:
+            await db.rollback()
+            if not _is_retryable_db_conflict(exc):
+                raise
+            if attempt >= max_retries - 1:
+                raise HTTPException(
+                    status_code=409, detail="并发复制配置冲突，请重试"
+                ) from exc
+            logger.warning(
+                "copy_from 并发冲突，准备重试: source={}, target={}, attempt={}/{}, errno={}",
+                req.source_type_id, type_id, attempt + 1, max_retries, _mysql_errno(exc),
+            )
+            await asyncio.sleep(0.02 * (attempt + 1))
 
     return ResponseWrapper(message="配置复制完成", data=resp.model_dump())
 
@@ -1098,62 +1233,8 @@ async def import_configs(req: ImportConfigsRequest, db: AsyncSession = Depends(g
     if not target_type_id:
         raise HTTPException(status_code=400, detail="target_type_id 不能为空")
 
-    on_conflict = req.on_conflict or "rename"
-    resp = ImportConfigsResponse(target_type_id=target_type_id)
-
-    # 1. 处理目标类型
-    target = (await db.execute(select(DocType).where(DocType.type_id == target_type_id))).scalar_one_or_none()
-    if not target:
-        if not req.create_type_if_missing:
-            raise HTTPException(status_code=404, detail=f"目标类型 {target_type_id} 不存在")
-        new_t = DocType(
-            type_id=target_type_id,
-            type_name=payload.type_name or target_type_id,
-            description=payload.description,
-            max_parse_pages=payload.max_parse_pages,
-            default_parser=payload.default_parser,
-            enable_embedding=payload.enable_embedding,
-            is_default=0,
-            enabled=1,
-        )
-        db.add(new_t)
-        await db.flush()
-        resp.created_type = True
-
-    # 2. 复制字段（默认保留源 field_id，全局冲突时加 _copy 后缀）
-    target_field_names = set(
-        row[0]
-        for row in (
-            await db.execute(
-                select(ExtractionField.field_name).where(ExtractionField.type_id == target_type_id)
-            )
-        ).fetchall()
-    )
-    # 查询全局已有 field_id，用于冲突检测
-    existing_field_ids = set(
-        row[0]
-        for row in (
-            await db.execute(select(ExtractionField.field_id))
-        ).fetchall()
-    )
-
-    name_to_new_field_id: dict = {}
-    source_to_new_field_id: dict = {}
-    # 进阶字段待重映射（映射需全部字段建完 + 同名回退补全后才完整）
-    advanced_to_remap: list = []
-
+    # 纯静态占位符校验提前到重试循环外
     for src in payload.fields:
-        new_name = src.field_name
-        if new_name in target_field_names:
-            if on_conflict == "skip":
-                resp.skipped_fields += 1
-                continue
-            new_name = f"{new_name} (副本)"
-            suffix = 2
-            while new_name in target_field_names:
-                new_name = f"{src.field_name} (副本{suffix})"
-                suffix += 1
-
         if src.source_type == "table":
             prompt = (src.table_extract_prompt or "").strip()
             if getattr(src, "use_llm", 1) != 0 and (
@@ -1173,181 +1254,236 @@ async def import_configs(req: ImportConfigsRequest, db: AsyncSession = Depends(g
                     detail=f"字段 {src.field_name} 的 text_extract_prompt 必须包含 <search_result>标签</search_result> 占位符",
                 )
 
-        # 默认用源 field_id，全局冲突时加 _copy 后缀
-        new_field_id = src.field_id
-        if new_field_id in existing_field_ids:
-            new_field_id = f"{src.field_id}_copy"
-            suffix = 2
-            while new_field_id in existing_field_ids:
-                new_field_id = f"{src.field_id}_copy_{suffix}"
-                suffix += 1
-        existing_field_ids.add(new_field_id)
-        new_field = ExtractionField(
-            field_id=new_field_id,
-            type_id=target_type_id,
-            field_name=new_name,
-            source_type=src.source_type,
-            enabled=src.enabled,
-            priority=src.priority,
-            use_llm=getattr(src, "use_llm", 1) if getattr(src, "use_llm", 1) is not None else 1,
-            empty_retry_enabled=bool(getattr(src, "empty_retry_enabled", False)),
-            empty_retry_count=getattr(src, "empty_retry_count", None) or 2,
-            table_name_pattern=src.table_name_pattern,
-            table_match_type=src.table_match_type,
-            table_match_keywords=src.table_match_keywords,
-            table_match_max_results=src.table_match_max_results,
-            table_system_prompt=src.table_system_prompt,
-            table_match_prompt=src.table_match_prompt,
-            table_extract_prompt=src.table_extract_prompt,
-            search_type=src.search_type,
-            search_config=src.search_config,
-            text_system_prompt=src.text_system_prompt,
-            text_extract_prompt=src.text_extract_prompt,
-            vl_method=src.vl_method,
-            vl_config=src.vl_config,
-            vl_system_prompt=src.vl_system_prompt,
-            vl_extract_prompt=src.vl_extract_prompt,
-            is_advanced=getattr(src, "is_advanced", 0) or 0,
-            depend_fields=getattr(src, "depend_fields", None),
-            extra_params=src.extra_params,
-        )
-        db.add(new_field)
-        target_field_names.add(new_name)
-        # 用源字段名做映射键（导出时已是源端原名）
-        name_to_new_field_id[src.field_name] = new_field_id
-        source_to_new_field_id[src.field_id] = new_field_id
-        if getattr(src, "is_advanced", 0):
-            advanced_to_remap.append((new_field, src))
-        resp.copied_fields += 1
+    on_conflict = req.on_conflict or "rename"
+    max_retries = 3
+    resp: ImportConfigsResponse | None = None
 
-    # 把目标类型已存在的同名字段也纳入映射（用于规则依赖回退）
-    target_existing = (
-        await db.execute(
-            select(ExtractionField.field_id, ExtractionField.field_name)
-            .where(ExtractionField.type_id == target_type_id)
-        )
-    ).fetchall()
-    name_to_target_field_id = {r[1]: r[0] for r in target_existing}
-    name_to_target_field_id.update(name_to_new_field_id)
-    for src in payload.fields:
-        if src.field_id not in source_to_new_field_id and src.field_name in name_to_target_field_id:
-            source_to_new_field_id[src.field_id] = name_to_target_field_id[src.field_name]
+    for attempt in range(max_retries):
+        resp = ImportConfigsResponse(target_type_id=target_type_id)
+        try:
+            # 1. 处理目标类型（并发建类型撞主键时回滚并重读复用）
+            target = (
+                await db.execute(select(DocType).where(DocType.type_id == target_type_id))
+            ).scalar_one_or_none()
+            if not target:
+                if not req.create_type_if_missing:
+                    raise HTTPException(status_code=404, detail=f"目标类型 {target_type_id} 不存在")
+                new_t = DocType(
+                    type_id=target_type_id,
+                    type_name=payload.type_name or target_type_id,
+                    description=payload.description,
+                    max_parse_pages=payload.max_parse_pages,
+                    default_parser=payload.default_parser,
+                    enable_embedding=payload.enable_embedding,
+                    is_default=0,
+                    enabled=1,
+                )
+                db.add(new_t)
+                try:
+                    await db.flush()
+                    resp.created_type = True
+                except IntegrityError:
+                    await db.rollback()
+                    target = (
+                        await db.execute(select(DocType).where(DocType.type_id == target_type_id))
+                    ).scalar_one_or_none()
+                    if not target:
+                        raise
+                    resp.created_type = False
 
-    # 映射（含同名回退）完整后，回填进阶字段内的引用占位符与 page_source_field
-    # 源 payload 缺了被引用的普通字段时，占位符原样保留并记入 missing_dependencies
-    advanced_missing_deps: List[str] = []
-    for new_obj, src in advanced_to_remap:
-        attrs, missing = _remap_advanced_field_config(src, source_to_new_field_id)
-        for k, v in attrs.items():
-            setattr(new_obj, k, v)
-        advanced_missing_deps.extend(f"{src.field_name}::{fid}" for fid in missing)
-    if advanced_to_remap:
-        await db.flush()
+            # 2. 字段构造、ID 分配、同名回退查询与进阶依赖/占位符重映射全程抑制 autoflush
+            #    防止 before_flush 钩子把未重映射的旧依赖提前固化进 V1 快照
+            name_to_target_field_id: dict = {}
+            source_to_new_field_id: dict = {}
+            advanced_missing_deps: List[str] = []
+            with db.no_autoflush:
+                target_field_names = set(
+                    row[0]
+                    for row in (
+                        await db.execute(
+                            select(ExtractionField.field_name).where(ExtractionField.type_id == target_type_id)
+                        )
+                    ).fetchall()
+                )
+                existing_field_ids = set(
+                    row[0]
+                    for row in (await db.execute(select(ExtractionField.field_id))).fetchall()
+                )
 
-    # 3. 复制规则
-    target_rule_names = set(
-        row[0]
-        for row in (
-            await db.execute(
-                select(AnalysisRule.rule_name).where(AnalysisRule.type_id == target_type_id)
+                name_to_new_field_id: dict = {}
+                advanced_to_remap: list = []
+
+                for src in payload.fields:
+                    new_name = src.field_name
+                    if new_name in target_field_names:
+                        if on_conflict == "skip":
+                            resp.skipped_fields += 1
+                            continue
+                        new_name = f"{new_name} (副本)"
+                        suffix = 2
+                        while new_name in target_field_names:
+                            new_name = f"{src.field_name} (副本{suffix})"
+                            suffix += 1
+
+                    # 默认保留源 field_id（截断至 100 字符），冲突时按 _build_copy_id 截断并加后缀
+                    new_field_id = src.field_id[:100]
+                    if new_field_id in existing_field_ids:
+                        new_field_id = _build_copy_id(src.field_id, "_copy", max_len=100)
+                        suffix = 2
+                        while new_field_id in existing_field_ids:
+                            new_field_id = _build_copy_id(src.field_id, f"_copy_{suffix}", max_len=100)
+                            suffix += 1
+                    existing_field_ids.add(new_field_id)
+
+                    new_field = ExtractionField(
+                        field_id=new_field_id,
+                        type_id=target_type_id,
+                        field_name=new_name,
+                        source_type=src.source_type,
+                        enabled=src.enabled,
+                        priority=src.priority,
+                        use_llm=getattr(src, "use_llm", 1) if getattr(src, "use_llm", 1) is not None else 1,
+                        empty_retry_enabled=bool(getattr(src, "empty_retry_enabled", False)),
+                        empty_retry_count=getattr(src, "empty_retry_count", None) or 2,
+                        table_name_pattern=src.table_name_pattern,
+                        table_match_type=src.table_match_type,
+                        table_match_keywords=src.table_match_keywords,
+                        table_match_max_results=src.table_match_max_results,
+                        table_system_prompt=src.table_system_prompt,
+                        table_match_prompt=src.table_match_prompt,
+                        table_extract_prompt=src.table_extract_prompt,
+                        search_type=src.search_type,
+                        search_config=src.search_config,
+                        text_system_prompt=src.text_system_prompt,
+                        text_extract_prompt=src.text_extract_prompt,
+                        vl_method=src.vl_method,
+                        vl_config=src.vl_config,
+                        vl_system_prompt=src.vl_system_prompt,
+                        vl_extract_prompt=src.vl_extract_prompt,
+                        is_advanced=getattr(src, "is_advanced", 0) or 0,
+                        depend_fields=getattr(src, "depend_fields", None),
+                        extra_params=src.extra_params,
+                    )
+                    db.add(new_field)
+                    target_field_names.add(new_name)
+                    name_to_new_field_id[src.field_name] = new_field_id
+                    source_to_new_field_id[src.field_id] = new_field_id
+                    if getattr(src, "is_advanced", 0):
+                        advanced_to_remap.append((new_field, src))
+                    resp.copied_fields += 1
+
+                # 把目标类型已存在的同名字段也纳入映射（用于规则依赖回退）
+                target_existing = (
+                    await db.execute(
+                        select(ExtractionField.field_id, ExtractionField.field_name)
+                        .where(ExtractionField.type_id == target_type_id)
+                    )
+                ).fetchall()
+                name_to_target_field_id = {r[1]: r[0] for r in target_existing}
+                name_to_target_field_id.update(name_to_new_field_id)
+                for src in payload.fields:
+                    if src.field_id not in source_to_new_field_id and src.field_name in name_to_target_field_id:
+                        source_to_new_field_id[src.field_id] = name_to_target_field_id[src.field_name]
+
+                for new_obj, src in advanced_to_remap:
+                    attrs, missing = _remap_advanced_field_config(src, source_to_new_field_id)
+                    for k, v in attrs.items():
+                        setattr(new_obj, k, v)
+                    advanced_missing_deps.extend(f"{src.field_name}::{fid}" for fid in missing)
+
+            # 所有字段映射完成后再统一 flush，触发干净的 V1 快照
+            await db.flush()
+
+            # 3. 复制规则
+            target_rule_names = set(
+                row[0]
+                for row in (
+                    await db.execute(
+                        select(AnalysisRule.rule_name).where(AnalysisRule.type_id == target_type_id)
+                    )
+                ).fetchall()
             )
-        ).fetchall()
-    )
 
-    missing_deps: List[str] = list(advanced_missing_deps)
-    # 查询全局已有 rule_id，用于冲突检测
-    existing_rule_ids = set(
-        row[0]
-        for row in (
-            await db.execute(select(AnalysisRule.rule_id))
-        ).fetchall()
-    )
-
-    for src in payload.rules:
-        new_name = src.rule_name
-        if new_name in target_rule_names:
-            if on_conflict == "skip":
-                resp.skipped_rules += 1
-                continue
-            new_name = f"{new_name} (副本)"
-            suffix = 2
-            while new_name in target_rule_names:
-                new_name = f"{src.rule_name} (副本{suffix})"
-                suffix += 1
-
-        new_depend_fields: List[str] = []
-        for fname in (src.depend_field_names or []):
-            if fname in name_to_target_field_id:
-                new_depend_fields.append(name_to_target_field_id[fname])
-            else:
-                missing_deps.append(f"{src.rule_name}::{fname}")
-
-        new_expression = _remap_field_placeholders(src.expression, source_to_new_field_id)
-        new_web_search = src.web_search
-        if new_web_search and new_web_search.get("query"):
-            new_web_search = dict(new_web_search)
-            new_web_search["query"] = _remap_field_placeholders(
-                new_web_search["query"], source_to_new_field_id
+            missing_deps: List[str] = list(advanced_missing_deps)
+            existing_rule_ids = set(
+                row[0]
+                for row in (await db.execute(select(AnalysisRule.rule_id))).fetchall()
             )
 
-        # 默认用源 rule_id，全局冲突时加 _copy 后缀
-        new_rule_id = src.rule_id
-        if new_rule_id in existing_rule_ids:
-            new_rule_id = f"{src.rule_id}_copy"
-            suffix = 2
-            while new_rule_id in existing_rule_ids:
-                new_rule_id = f"{src.rule_id}_copy_{suffix}"
-                suffix += 1
-        existing_rule_ids.add(new_rule_id)
+            for src in payload.rules:
+                new_name = src.rule_name
+                if new_name in target_rule_names:
+                    if on_conflict == "skip":
+                        resp.skipped_rules += 1
+                        continue
+                    new_name = f"{new_name} (副本)"
+                    suffix = 2
+                    while new_name in target_rule_names:
+                        new_name = f"{src.rule_name} (副本{suffix})"
+                        suffix += 1
 
-        new_rule = AnalysisRule(
-            rule_id=new_rule_id,
-            type_id=target_type_id,
-            rule_name=new_name,
-            rule_type=src.rule_type,
-            expression=new_expression,
-            system_prompt=src.system_prompt,
-            web_search=new_web_search,
-            extra_params=src.extra_params,
-            is_formatted=getattr(src, "is_formatted", 0) or 0,
-            output_schema=getattr(src, "output_schema", None),
-            depend_fields=new_depend_fields if new_depend_fields else None,
-            enabled=src.enabled,
-            priority=src.priority,
-        )
-        db.add(new_rule)
-        target_rule_names.add(new_name)
-        resp.copied_rules += 1
+                new_depend_fields: List[str] = []
+                for fname in (src.depend_field_names or []):
+                    if fname in name_to_target_field_id:
+                        new_depend_fields.append(name_to_target_field_id[fname])
+                    else:
+                        missing_deps.append(f"{src.rule_name}::{fname}")
 
-    # 入参按 param_key upsert：param_key 是稳定标识，无需像 field_id 那样重映射，
-    # 故字段与规则里的 <param> 占位符导入后天然继续有效。也不参与 on_conflict 的
-    # rename —— 改名会让所有 <param> 占位符失效，同名一律覆盖。
-    for param in payload.params:
-        existing_param = (await db.execute(
-            select(TypeParam).where(
-                TypeParam.type_id == target_type_id,
-                TypeParam.param_key == param.param_key,
+                new_expression = _remap_field_placeholders(src.expression, source_to_new_field_id)
+                new_web_search = src.web_search
+                if new_web_search and new_web_search.get("query"):
+                    new_web_search = dict(new_web_search)
+                    new_web_search["query"] = _remap_field_placeholders(
+                        new_web_search["query"], source_to_new_field_id
+                    )
+
+                new_rule_id = src.rule_id[:100]
+                if new_rule_id in existing_rule_ids:
+                    new_rule_id = _build_copy_id(src.rule_id, "_copy", max_len=100)
+                    suffix = 2
+                    while new_rule_id in existing_rule_ids:
+                        new_rule_id = _build_copy_id(src.rule_id, f"_copy_{suffix}", max_len=100)
+                        suffix += 1
+                existing_rule_ids.add(new_rule_id)
+
+                new_rule = AnalysisRule(
+                    rule_id=new_rule_id,
+                    type_id=target_type_id,
+                    rule_name=new_name,
+                    rule_type=src.rule_type,
+                    expression=new_expression,
+                    system_prompt=src.system_prompt,
+                    web_search=new_web_search,
+                    extra_params=src.extra_params,
+                    is_formatted=getattr(src, "is_formatted", 0) or 0,
+                    output_schema=getattr(src, "output_schema", None),
+                    depend_fields=new_depend_fields if new_depend_fields else None,
+                    enabled=src.enabled,
+                    priority=src.priority,
+                )
+                db.add(new_rule)
+                target_rule_names.add(new_name)
+                resp.copied_rules += 1
+
+            # 入参批量 IN 预读 + 原子 upsert
+            await _bulk_upsert_type_params(db, target_type_id, payload.params)
+
+            resp.missing_dependencies = missing_deps
+            await db.commit()
+            break
+        except (IntegrityError, OperationalError) as exc:
+            await db.rollback()
+            if not _is_retryable_db_conflict(exc):
+                raise
+            if attempt >= max_retries - 1:
+                raise HTTPException(
+                    status_code=409, detail="并发导入配置冲突，请重试"
+                ) from exc
+            logger.warning(
+                "import 并发冲突，准备重试: target={}, attempt={}/{}, errno={}",
+                target_type_id, attempt + 1, max_retries, _mysql_errno(exc),
             )
-        )).scalar_one_or_none()
-        if existing_param:
-            existing_param.param_name = param.param_name
-            existing_param.description = param.description
-            existing_param.default_value = param.default_value
-            existing_param.required = param.required
-            existing_param.priority = param.priority
-        else:
-            db.add(TypeParam(
-                type_id=target_type_id,
-                param_key=param.param_key,
-                param_name=param.param_name,
-                description=param.description,
-                default_value=param.default_value,
-                required=param.required,
-                priority=param.priority,
-            ))
-
-    resp.missing_dependencies = missing_deps
-    await db.commit()
+            await asyncio.sleep(0.02 * (attempt + 1))
 
     return ResponseWrapper(message="配置导入完成", data=resp.model_dump())
 

@@ -19,7 +19,7 @@ from utils.token_usage import token_usage_scope, with_token_usage_response
 from utils.config import merge_extra_params
 from loguru import logger
 from sqlalchemy import delete, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from model.database import get_db, release_read_transaction
@@ -234,6 +234,22 @@ def _describe_fields(fields: List[ExtractionField]) -> str:
     return "、".join(f"{f.field_name}({f.field_id})" for f in fields)
 
 
+def _mysql_errno(exc: BaseException) -> int | None:
+    orig = getattr(exc, "orig", None)
+    args = getattr(orig, "args", None) or ()
+    if args and isinstance(args[0], int):
+        return args[0]
+    return None
+
+
+def _timestamps_equal(actual: datetime | None, expected: datetime) -> bool:
+    if actual is None:
+        return False
+    a = actual.replace(tzinfo=None) if actual.tzinfo else actual
+    e = expected.replace(tzinfo=None) if expected.tzinfo else expected
+    return a == e
+
+
 @router.post("/fields", response_model=ResponseWrapper)
 async def upsert_field(
     field: ExtractionFieldCreate, db: AsyncSession = Depends(get_db)
@@ -241,142 +257,169 @@ async def upsert_field(
     """新增/更新字段提取配置（根据 field_id 判断 upsert）。
 
     field_id 全局唯一；若已存在记录归属于其他 type_id，返回 409。
+    支持 expected_updated_at 乐观锁与 MySQL 1213/1205 有限退避重试（最多 2 次）。
     """
-    stmt = select(ExtractionField).where(ExtractionField.field_id == field.field_id).with_for_update()
-    result = await db.execute(stmt)
-    existing = result.scalar_one_or_none()
+    max_retries = 2
+    for attempt in range(max_retries + 1):
+        try:
+            stmt = select(ExtractionField).where(ExtractionField.field_id == field.field_id).with_for_update()
+            result = await db.execute(stmt)
+            existing = result.scalar_one_or_none()
 
-    target_type_id = field.type_id or "default"
-    if field.version is not None and existing is None:
-        raise HTTPException(404, f"指标 {field.field_id} 不存在，无法修改版本 V{field.version}")
+            target_type_id = field.type_id or "default"
+            if field.version is not None and existing is None:
+                raise HTTPException(404, f"指标 {field.field_id} 不存在，无法修改版本 V{field.version}")
 
-    # 进阶字段：扫描实际配置算出依赖，并校验引用必须是同类型的普通字段
-    computed_depend: List[str] = []
-    if field.is_advanced:
-        computed_depend = collect_depend_fields(field)
-        if computed_depend:
-            rows = (await db.execute(
-                select(ExtractionField.field_id, ExtractionField.is_advanced)
-                .where(
-                    ExtractionField.type_id == target_type_id,
-                    ExtractionField.field_id.in_(computed_depend),
+            if (
+                existing is not None
+                and field.expected_updated_at is not None
+                and not _timestamps_equal(existing.updated_at, field.expected_updated_at)
+            ):
+                await db.rollback()
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"指标 {field.field_id} 已被他人修改，请刷新后重试",
                 )
-            )).all()
-            found = {fid: adv for fid, adv in rows}
-            for dep in computed_depend:
-                if dep not in found:
+
+            # 进阶字段：扫描实际配置算出依赖，并校验引用必须是同类型的普通字段
+            computed_depend: List[str] = []
+            if field.is_advanced:
+                computed_depend = collect_depend_fields(field)
+                if computed_depend:
+                    rows = (await db.execute(
+                        select(ExtractionField.field_id, ExtractionField.is_advanced)
+                        .where(
+                            ExtractionField.type_id == target_type_id,
+                            ExtractionField.field_id.in_(computed_depend),
+                        )
+                    )).all()
+                    found = {fid: adv for fid, adv in rows}
+                    for dep in computed_depend:
+                        if dep not in found:
+                            raise HTTPException(
+                                status_code=400,
+                                detail=f"引用的字段 {dep} 不存在于类型 {target_type_id}",
+                            )
+                        if found[dep]:
+                            raise HTTPException(
+                                status_code=400,
+                                detail=f"进阶字段只能引用普通字段，{dep} 也是进阶字段",
+                            )
+
+            # 反向保护：已被进阶字段引用的普通字段，不能改成进阶字段
+            # （否则「进阶只能引用普通」的不变量被绕过，且两者同阶段执行，引用方拿不到值）
+            warn_msg = ""
+            if existing and field.is_advanced and not (existing.is_advanced or 0):
+                referrers = await _referencing_advanced_fields(db, target_type_id, field.field_id)
+                if referrers:
                     raise HTTPException(
                         status_code=400,
-                        detail=f"引用的字段 {dep} 不存在于类型 {target_type_id}",
+                        detail=(
+                            f"字段 {field.field_id} 正被进阶字段 {_describe_fields(referrers)} 引用，"
+                            "不能改为进阶字段；请先解除引用"
+                        ),
                     )
-                if found[dep]:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"进阶字段只能引用普通字段，{dep} 也是进阶字段",
+            # 禁用被引用的普通字段不拦截（可能是临时操作），但要让调用方知道后果
+            if existing and not field.enabled and not field.is_advanced:
+                referrers = await _referencing_advanced_fields(db, target_type_id, field.field_id)
+                if referrers:
+                    warn_msg = (
+                        f"；注意：进阶字段 {_describe_fields(referrers)} 引用了该字段，"
+                        "禁用后它们的引用会解析为空"
+                    )
+                    logger.warning(
+                        "禁用了被引用的普通字段 {}，引用方: {}", field.field_id, _describe_fields(referrers)
                     )
 
-    # 反向保护：已被进阶字段引用的普通字段，不能改成进阶字段
-    # （否则「进阶只能引用普通」的不变量被绕过，且两者同阶段执行，引用方拿不到值）
-    warn_msg = ""
-    if existing and field.is_advanced and not (existing.is_advanced or 0):
-        referrers = await _referencing_advanced_fields(db, target_type_id, field.field_id)
-        if referrers:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    f"字段 {field.field_id} 正被进阶字段 {_describe_fields(referrers)} 引用，"
-                    "不能改为进阶字段；请先解除引用"
-                ),
-            )
-    # 禁用被引用的普通字段不拦截（可能是临时操作），但要让调用方知道后果
-    if existing and not field.enabled and not field.is_advanced:
-        referrers = await _referencing_advanced_fields(db, target_type_id, field.field_id)
-        if referrers:
-            warn_msg = (
-                f"；注意：进阶字段 {_describe_fields(referrers)} 引用了该字段，"
-                "禁用后它们的引用会解析为空"
-            )
-            logger.warning(
-                "禁用了被引用的普通字段 {}，引用方: {}", field.field_id, _describe_fields(referrers)
-            )
-
-    if existing and (existing.type_id or "default") != target_type_id:
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                f"field_id={field.field_id} 已被 type_id={existing.type_id} 占用，"
-                "请换一个 field_id 或先删除原记录"
-            ),
-        )
-
-    config = config_from_request(field, depend_fields=computed_depend)
-    created = existing is None or field.version is None
-    if existing is None:
-        version = 1
-        existing = ExtractionField(
-            field_id=field.field_id, type_id=target_type_id, latest_version=version
-        )
-        apply_config_to_row(existing, config, ExtractionFieldCreate)
-        db.add(existing)
-        db.add(ExtractionFieldVersion(
-            field_id=field.field_id,
-            version=version,
-            name=field.version_name,
-            type_id=target_type_id,
-            config=config,
-        ))
-    else:
-        latest = max(1, int(existing.latest_version or 1))
-        version = field.version if field.version is not None else latest + 1
-        version_row = (await db.execute(
-            select(ExtractionFieldVersion).where(
-                ExtractionFieldVersion.field_id == field.field_id,
-                ExtractionFieldVersion.version == version,
-            ).with_for_update()
-        )).scalar_one_or_none()
-        if field.version is not None and version_row is None and version != latest:
-            raise HTTPException(404, f"指标 {field.field_id} 的版本 V{version} 不存在")
-        if version_row is None and version > latest:
-            latest_row = (await db.execute(
-                select(ExtractionFieldVersion).where(
-                    ExtractionFieldVersion.field_id == field.field_id,
-                    ExtractionFieldVersion.version == latest,
+            if existing and (existing.type_id or "default") != target_type_id:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"field_id={field.field_id} 已被 type_id={existing.type_id} 占用，"
+                        "请换一个 field_id 或先删除原记录"
+                    ),
                 )
-            )).scalar_one_or_none()
-            if latest_row is None:
+
+            config = config_from_request(field, depend_fields=computed_depend)
+            created = existing is None or field.version is None
+            if existing is None:
+                version = 1
+                existing = ExtractionField(
+                    field_id=field.field_id, type_id=target_type_id, latest_version=version
+                )
+                apply_config_to_row(existing, config, ExtractionFieldCreate)
+                db.add(existing)
                 db.add(ExtractionFieldVersion(
                     field_id=field.field_id,
-                    version=latest,
-                    name=None,
+                    version=version,
+                    name=field.version_name,
                     type_id=target_type_id,
-                    config=config_from_row(existing, ExtractionFieldCreate, latest),
+                    config=config,
                 ))
-        if version_row is None:
-            version_row = ExtractionFieldVersion(
-                field_id=field.field_id,
-                version=version,
-                name=field.version_name,
-                type_id=target_type_id,
-                config=config,
-            )
-            db.add(version_row)
-        else:
-            version_row.config = config
-            version_row.type_id = target_type_id
-            if "version_name" in field.model_fields_set:
-                version_row.name = field.version_name
-        if version == latest or field.version is None:
-            apply_config_to_row(existing, config, ExtractionFieldCreate)
-            existing.latest_version = version
-        # 启用状态是全局开关，保存历史版本时也同步更新主配置。
-        existing.enabled = field.enabled
-        existing.updated_at = datetime.now()
+            else:
+                latest = max(1, int(existing.latest_version or 1))
+                version = field.version if field.version is not None else latest + 1
+                version_row = (await db.execute(
+                    select(ExtractionFieldVersion).where(
+                        ExtractionFieldVersion.field_id == field.field_id,
+                        ExtractionFieldVersion.version == version,
+                    ).with_for_update()
+                )).scalar_one_or_none()
+                if field.version is not None and version_row is None and version != latest:
+                    raise HTTPException(404, f"指标 {field.field_id} 的版本 V{version} 不存在")
+                if version_row is None and version > latest:
+                    latest_row = (await db.execute(
+                        select(ExtractionFieldVersion).where(
+                            ExtractionFieldVersion.field_id == field.field_id,
+                            ExtractionFieldVersion.version == latest,
+                        )
+                    )).scalar_one_or_none()
+                    if latest_row is None:
+                        db.add(ExtractionFieldVersion(
+                            field_id=field.field_id,
+                            version=latest,
+                            name=None,
+                            type_id=target_type_id,
+                            config=config_from_row(existing, ExtractionFieldCreate, latest),
+                        ))
+                if version_row is None:
+                    version_row = ExtractionFieldVersion(
+                        field_id=field.field_id,
+                        version=version,
+                        name=field.version_name,
+                        type_id=target_type_id,
+                        config=config,
+                    )
+                    db.add(version_row)
+                else:
+                    version_row.config = config
+                    version_row.type_id = target_type_id
+                    if "version_name" in field.model_fields_set:
+                        version_row.name = field.version_name
+                if version == latest or field.version is None:
+                    apply_config_to_row(existing, config, ExtractionFieldCreate)
+                    existing.latest_version = version
+                # 启用状态是全局开关，保存历史版本时也同步更新主配置。
+                existing.enabled = field.enabled
+                existing.updated_at = datetime.now()
 
-    try:
-        await db.commit()
-    except IntegrityError as exc:
-        await db.rollback()
-        raise HTTPException(409, f"指标 {field.field_id} 版本冲突，请重新提交") from exc
+            await db.commit()
+            break
+        except IntegrityError as exc:
+            await db.rollback()
+            raise HTTPException(409, f"指标 {field.field_id} 版本冲突，请重新提交") from exc
+        except OperationalError as exc:
+            await db.rollback()
+            if _mysql_errno(exc) in (1213, 1205) and attempt < max_retries:
+                logger.warning(
+                    "保存指标遇锁冲突，退避重试: field_id={}, errno={}, attempt={}/{}",
+                    field.field_id, _mysql_errno(exc), attempt + 1, max_retries,
+                )
+                await asyncio.sleep(0.05 * (attempt + 1))
+                continue
+            if _mysql_errno(exc) in (1213, 1205):
+                raise HTTPException(409, f"指标 {field.field_id} 并发更新冲突，请重试") from exc
+            raise
 
     action = "新增" if created else "修改"
     message = f"指标 {field.field_name}{action}版本 V{version} 成功{warn_msg}"
@@ -531,7 +574,12 @@ async def delete_field(
     若该字段正被同类型的进阶字段引用，默认返回 **409**（避免留下悬空引用——
     运行时会静默解析为空串）；确实要删可加 `force=true`。
     """
-    stmt = select(ExtractionField).where(ExtractionField.field_id == field_id)
+    # 统一先父后子锁序：先 FOR UPDATE 锁父行，同锁内校验无引用（消除 TOCTOU），再删子表与父行
+    stmt = (
+        select(ExtractionField)
+        .where(ExtractionField.field_id == field_id)
+        .with_for_update()
+    )
     result = await db.execute(stmt)
     existing = result.scalar_one_or_none()
 

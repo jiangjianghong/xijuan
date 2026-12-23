@@ -16,7 +16,7 @@ from utils.token_usage import token_usage_scope, with_token_usage_response
 from utils.config import merge_extra_params
 from loguru import logger
 from sqlalchemy import delete, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from model.database import get_db, get_session_factory, release_read_transaction
@@ -112,6 +112,22 @@ async def list_rules(type_id: str = "", db: AsyncSession = Depends(get_db)):
     )
 
 
+def _mysql_errno(exc: BaseException) -> int | None:
+    orig = getattr(exc, "orig", None)
+    args = getattr(orig, "args", None) or ()
+    if args and isinstance(args[0], int):
+        return args[0]
+    return None
+
+
+def _timestamps_equal(actual: datetime | None, expected: datetime) -> bool:
+    if actual is None:
+        return False
+    a = actual.replace(tzinfo=None) if actual.tzinfo else actual
+    e = expected.replace(tzinfo=None) if expected.tzinfo else expected
+    return a == e
+
+
 @router.post("/rules", response_model=ResponseWrapper)
 async def upsert_rule(
     rule: AnalysisRuleCreate, db: AsyncSession = Depends(get_db)
@@ -119,81 +135,108 @@ async def upsert_rule(
     """新增/更新逻辑分析配置（根据 rule_id 判断 upsert）。
 
     rule_id 全局唯一；若已存在记录归属于其他 type_id，返回 409。
+    支持 expected_updated_at 乐观锁与 MySQL 1213/1205 有限退避重试（最多 2 次）。
     """
-    stmt = select(AnalysisRule).where(AnalysisRule.rule_id == rule.rule_id).with_for_update()
-    result = await db.execute(stmt)
-    existing = result.scalar_one_or_none()
+    max_retries = 2
+    for attempt in range(max_retries + 1):
+        try:
+            stmt = select(AnalysisRule).where(AnalysisRule.rule_id == rule.rule_id).with_for_update()
+            result = await db.execute(stmt)
+            existing = result.scalar_one_or_none()
 
-    target_type_id = rule.type_id or "default"
+            target_type_id = rule.type_id or "default"
 
-    if rule.version is not None and existing is None:
-        raise HTTPException(404, f"规则 {rule.rule_id} 不存在，无法修改版本 V{rule.version}")
+            if rule.version is not None and existing is None:
+                raise HTTPException(404, f"规则 {rule.rule_id} 不存在，无法修改版本 V{rule.version}")
 
-    if existing and (existing.type_id or "default") != target_type_id:
-        raise HTTPException(
-            409,
-            f"rule_id={rule.rule_id} 已被 type_id={existing.type_id} 占用，请换一个 rule_id 或先删除原记录",
-        )
-
-    config = config_from_request(rule)
-    created = existing is None or rule.version is None
-    if existing is None:
-        version = 1
-        existing = AnalysisRule(rule_id=rule.rule_id, type_id=target_type_id, latest_version=version)
-        apply_config_to_row(existing, config, AnalysisRuleCreate)
-        db.add(existing)
-        db.add(AnalysisRuleVersion(
-            rule_id=rule.rule_id, version=version, name=rule.version_name,
-            type_id=target_type_id, config=config
-        ))
-    else:
-        latest = max(1, int(existing.latest_version or 1))
-        version = rule.version if rule.version is not None else latest + 1
-        version_row = (await db.execute(
-            select(AnalysisRuleVersion).where(
-                AnalysisRuleVersion.rule_id == rule.rule_id,
-                AnalysisRuleVersion.version == version,
-            ).with_for_update()
-        )).scalar_one_or_none()
-        if rule.version is not None and version_row is None and version != latest:
-            raise HTTPException(404, f"规则 {rule.rule_id} 的版本 V{version} 不存在")
-        if version_row is None and version > latest:
-            latest_row = (await db.execute(
-                select(AnalysisRuleVersion).where(
-                    AnalysisRuleVersion.rule_id == rule.rule_id,
-                    AnalysisRuleVersion.version == latest,
+            if (
+                existing is not None
+                and rule.expected_updated_at is not None
+                and not _timestamps_equal(existing.updated_at, rule.expected_updated_at)
+            ):
+                await db.rollback()
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"规则 {rule.rule_id} 已被他人修改，请刷新后重试",
                 )
-            )).scalar_one_or_none()
-            if latest_row is None:
-                db.add(AnalysisRuleVersion(
-                    rule_id=rule.rule_id,
-                    version=latest,
-                    name=None,
-                    type_id=target_type_id,
-                    config=config_from_row(existing, AnalysisRuleCreate, latest),
-                ))
-        if version_row is None:
-            db.add(AnalysisRuleVersion(
-                rule_id=rule.rule_id, version=version, name=rule.version_name,
-                type_id=target_type_id, config=config
-            ))
-        else:
-            version_row.type_id = target_type_id
-            version_row.config = config
-            if "version_name" in rule.model_fields_set:
-                version_row.name = rule.version_name
-        if version == latest or rule.version is None:
-            apply_config_to_row(existing, config, AnalysisRuleCreate)
-            existing.latest_version = version
-        # 启用状态是全局开关，保存历史版本时也同步更新主配置。
-        existing.enabled = rule.enabled
-        existing.updated_at = datetime.now()
 
-    try:
-        await db.commit()
-    except IntegrityError as exc:
-        await db.rollback()
-        raise HTTPException(409, f"规则 {rule.rule_id} 版本冲突，请重新提交") from exc
+            if existing and (existing.type_id or "default") != target_type_id:
+                raise HTTPException(
+                    409,
+                    f"rule_id={rule.rule_id} 已被 type_id={existing.type_id} 占用，请换一个 rule_id 或先删除原记录",
+                )
+
+            config = config_from_request(rule)
+            created = existing is None or rule.version is None
+            if existing is None:
+                version = 1
+                existing = AnalysisRule(rule_id=rule.rule_id, type_id=target_type_id, latest_version=version)
+                apply_config_to_row(existing, config, AnalysisRuleCreate)
+                db.add(existing)
+                db.add(AnalysisRuleVersion(
+                    rule_id=rule.rule_id, version=version, name=rule.version_name,
+                    type_id=target_type_id, config=config
+                ))
+            else:
+                latest = max(1, int(existing.latest_version or 1))
+                version = rule.version if rule.version is not None else latest + 1
+                version_row = (await db.execute(
+                    select(AnalysisRuleVersion).where(
+                        AnalysisRuleVersion.rule_id == rule.rule_id,
+                        AnalysisRuleVersion.version == version,
+                    ).with_for_update()
+                )).scalar_one_or_none()
+                if rule.version is not None and version_row is None and version != latest:
+                    raise HTTPException(404, f"规则 {rule.rule_id} 的版本 V{version} 不存在")
+                if version_row is None and version > latest:
+                    latest_row = (await db.execute(
+                        select(AnalysisRuleVersion).where(
+                            AnalysisRuleVersion.rule_id == rule.rule_id,
+                            AnalysisRuleVersion.version == latest,
+                        )
+                    )).scalar_one_or_none()
+                    if latest_row is None:
+                        db.add(AnalysisRuleVersion(
+                            rule_id=rule.rule_id,
+                            version=latest,
+                            name=None,
+                            type_id=target_type_id,
+                            config=config_from_row(existing, AnalysisRuleCreate, latest),
+                        ))
+                if version_row is None:
+                    db.add(AnalysisRuleVersion(
+                        rule_id=rule.rule_id, version=version, name=rule.version_name,
+                        type_id=target_type_id, config=config
+                    ))
+                else:
+                    version_row.type_id = target_type_id
+                    version_row.config = config
+                    if "version_name" in rule.model_fields_set:
+                        version_row.name = rule.version_name
+                if version == latest or rule.version is None:
+                    apply_config_to_row(existing, config, AnalysisRuleCreate)
+                    existing.latest_version = version
+                # 启用状态是全局开关，保存历史版本时也同步更新主配置。
+                existing.enabled = rule.enabled
+                existing.updated_at = datetime.now()
+
+            await db.commit()
+            break
+        except IntegrityError as exc:
+            await db.rollback()
+            raise HTTPException(409, f"规则 {rule.rule_id} 版本冲突，请重新提交") from exc
+        except OperationalError as exc:
+            await db.rollback()
+            if _mysql_errno(exc) in (1213, 1205) and attempt < max_retries:
+                logger.warning(
+                    "保存规则遇锁冲突，退避重试: rule_id={}, errno={}, attempt={}/{}",
+                    rule.rule_id, _mysql_errno(exc), attempt + 1, max_retries,
+                )
+                await asyncio.sleep(0.05 * (attempt + 1))
+                continue
+            if _mysql_errno(exc) in (1213, 1205):
+                raise HTTPException(409, f"规则 {rule.rule_id} 并发更新冲突，请重试") from exc
+            raise
 
     action = "新增" if created else "修改"
     return ResponseWrapper(
@@ -326,7 +369,12 @@ async def delete_rule_version(
 @router.delete("/rules/{rule_id}", response_model=ResponseWrapper)
 async def delete_rule(rule_id: str, db: AsyncSession = Depends(get_db)):
     """删除逻辑分析配置。"""
-    stmt = select(AnalysisRule).where(AnalysisRule.rule_id == rule_id)
+    # 统一先父后子锁序：先 FOR UPDATE 锁父行，再删子表版本与父行
+    stmt = (
+        select(AnalysisRule)
+        .where(AnalysisRule.rule_id == rule_id)
+        .with_for_update()
+    )
     result = await db.execute(stmt)
     existing = result.scalar_one_or_none()
 

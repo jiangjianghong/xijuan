@@ -491,6 +491,9 @@ class ExtractionFieldCreate(BaseModel):
         None, description="缺省时新增下一版本；指定时更新该版本"
     )
     version_name: Optional[str] = Field(None, max_length=200, exclude=True)
+    expected_updated_at: Optional[datetime] = Field(
+        None, exclude=True, description="可选乐观锁：仅当当前配置 updated_at 一致时允许更新"
+    )
     field_name: str = Field(..., max_length=200)
     source_type: SourceTypeEnum
     enabled: int = 1
@@ -820,6 +823,9 @@ class AnalysisRuleCreate(BaseModel):
         None, description="缺省时新增下一版本；指定时更新该版本"
     )
     version_name: Optional[str] = Field(None, max_length=200, exclude=True)
+    expected_updated_at: Optional[datetime] = Field(
+        None, exclude=True, description="可选乐观锁：仅当当前配置 updated_at 一致时允许更新"
+    )
     rule_name: str = Field(..., max_length=200)
     rule_type: RuleTypeEnum
     expression: str
