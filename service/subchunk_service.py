@@ -11,6 +11,7 @@ Milvus）是向量匹配单元。两者解耦的原因：512 字块压成一个�
 
 from __future__ import annotations
 
+import asyncio
 from typing import Dict, List
 
 from service.chunk_service import split_text_with_positions
@@ -75,8 +76,13 @@ def split_into_subchunks(
 
         parent_id = parent["chunk_id"]
 
+        # 优先使用 chunk_service 显式标注的 is_table，防止大表拆出的续片（不含 <table>）被误碎切
+        if "is_table" in parent and parent["is_table"] is not None:
+            is_table = bool(parent["is_table"])
+        else:
+            is_table = _is_table_chunk(text)
         text_size = count_tokens(text, encoding_name) if length_unit == "tokens" else len(text)
-        if _is_table_chunk(text) or text_size <= SUBCHUNK_SIZE:
+        if is_table or text_size <= SUBCHUNK_SIZE:
             pieces = [text]
         else:
             pieces = [
@@ -106,3 +112,18 @@ def split_into_subchunks(
             })
 
     return subs
+
+
+async def split_into_subchunks_async(
+    parent_chunks: List[Dict],
+    *,
+    length_unit: str = "characters",
+    encoding_name: str | None = None,
+) -> List[Dict]:
+    """split_into_subchunks 的异步封装：将 CPU 密集切分移入工作线程。"""
+    return await asyncio.to_thread(
+        split_into_subchunks,
+        parent_chunks,
+        length_unit=length_unit,
+        encoding_name=encoding_name,
+    )

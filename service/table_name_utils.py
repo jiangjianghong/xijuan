@@ -9,7 +9,42 @@ from __future__ import annotations
 
 import re
 from html import unescape
-from typing import List, Sequence
+from typing import List, Sequence, Tuple
+
+_OPEN_TABLE_RE = re.compile(r"<table>", re.IGNORECASE)
+_CLOSE_TABLE_RE = re.compile(r"</table>", re.IGNORECASE)
+
+
+def _find_tables(content: str) -> List[Tuple[int, int]]:
+    """线性扫描 <table>...</table> 区间（忽略大小写，零整篇复制）。
+
+    遇到首个找不到闭合 </table> 的 <table> 时立即终止，
+    消除未闭合标签在 re.DOTALL .*? 正则下的二次退化。
+    """
+    if not content:
+        return []
+
+    positions: List[Tuple[int, int]] = []
+    pos = 0
+    length = len(content)
+    while pos < length:
+        open_match = _OPEN_TABLE_RE.search(content, pos)
+        if open_match is None:
+            break
+        close_match = _CLOSE_TABLE_RE.search(content, open_match.end())
+        if close_match is None:
+            break
+        end = close_match.end()
+        positions.append((open_match.start(), end))
+        pos = end
+    return positions
+
+
+def _span(item) -> Tuple[int, int]:
+    """兼容 re.Match 与 (start_pos, end_pos) 坐标元组。"""
+    if isinstance(item, tuple):
+        return item[0], item[1]
+    return item.start(), item.end()
 
 
 _UNKNOWN_TABLE_NAME_VALUES = {
@@ -82,17 +117,43 @@ def _extract_last_line(preceding_text: str) -> str:
         return ""
 
     nearest_line = ""
-    for line in reversed(text.splitlines()):
-        candidate = _clean_text_line(line)
-        if not candidate:
-            continue
-        if _looks_like_invalid_candidate(candidate):
-            continue
-        if not nearest_line:
-            nearest_line = candidate
-        if _contains_table_type_word(candidate):
-            return candidate
+    end = len(text)
+    while end > 0:
+        nl = text.rfind("\n", 0, end)
+        segment = text[nl + 1:end] if nl != -1 else text[:end]
+        end = nl if nl != -1 else 0
+        # 兼容极罕见的孤立 \r 换行符，正常 \n / \r\n 零列表分配早停
+        lines = segment.splitlines() if "\r" in segment and not segment.endswith("\r") else (segment.rstrip("\r"),)
+        for line in reversed(lines):
+            candidate = _clean_text_line(line)
+            if not candidate:
+                continue
+            if _looks_like_invalid_candidate(candidate):
+                continue
+            if not nearest_line:
+                nearest_line = candidate
+            if _contains_table_type_word(candidate):
+                return candidate
     return nearest_line
+
+
+def _last_n_lines(text: str, max_lines: int) -> str:
+    """从末尾提取最多 max_lines 行，避免对整段文本执行 splitlines。"""
+    if max_lines <= 0 or not text:
+        return ""
+    if "\r" in text and "\n" not in text:
+        return "".join(text.splitlines(keepends=True)[-max_lines:])
+    count = 0
+    pos = len(text)
+    while pos > 0:
+        nl = text.rfind("\n", 0, pos)
+        if nl == -1:
+            return text
+        count += 1
+        if count >= max_lines:
+            return text[nl + 1:]
+        pos = nl
+    return text
 
 
 def _build_llm_context_text(preceding_text: str, max_lines: int = 3) -> str:
@@ -106,13 +167,11 @@ def _build_llm_context_text(preceding_text: str, max_lines: int = 3) -> str:
     if not text:
         return ""
 
-    lines_with_breaks = text.splitlines(keepends=True)
-    recent_text = "".join(lines_with_breaks[-max_lines:])
-    recent_start = len(text) - len(recent_text)
-
-    prev_table_end = text.lower().rfind("</table>")
-    if prev_table_end != -1 and prev_table_end >= recent_start:
-        segment = text[prev_table_end + len("</table>"):]
+    recent_text = _last_n_lines(text, max_lines)
+    # 仅在最近 max_lines 行内检索 </table>，避免对整段前文执行 .lower() 复制
+    prev_table_end = recent_text.lower().rfind("</table>")
+    if prev_table_end != -1:
+        segment = recent_text[prev_table_end + len("</table>"):]
         return segment.strip()
 
     return recent_text.strip()
@@ -214,7 +273,9 @@ def _resolve_continuation_names(
         if i == 0:
             is_continuation = False
         else:
-            gap = content[matches[i - 1].end():m.start()]
+            prev_end = _span(matches[i - 1])[1]
+            cur_start = _span(m)[0]
+            gap = content[prev_end:cur_start]
             is_continuation = not _gap_has_title(gap)
             if is_continuation and i < len(page_nums):
                 # 同页紧邻的两张独立表不是跨页续表

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -32,9 +32,30 @@ from service.table_name_utils import (
     _extract_last_line,
     _extract_table_name,
     _extract_table_header_name,
+    _find_tables,
     _is_unknown_table_name,
     _resolve_continuation_names,
 )
+
+# 获取信号量后才按需截取的前文窗口上限（字符数），消除 O(T*L) 排队期前缀复制
+_PRECEDING_WINDOW_CHARS = 4096
+
+
+async def _cancel_and_drain(tasks: List[asyncio.Task]) -> None:
+    """取消未完成任务并等待全部子任务收尾，避免提前注销局部 limiter。"""
+    for task in tasks:
+        # 避免对已在取消收尾中的子任务重复发送 cancel，防止打断其异步清理
+        if not task.done() and task.cancelling() == 0:
+            task.cancel()
+    pending = [task for task in tasks if not task.done()]
+    while pending:
+        try:
+            # 使用 asyncio.wait 而非 gather：外层再次取消时不会把第二次 CancelledError 转发给正在收尾的子任务
+            _, pending_set = await asyncio.wait(pending)
+            pending = list(pending_set)
+        except asyncio.CancelledError:
+            # 收尾期间再次收到取消信号时继续等子任务真正退出
+            pending = [task for task in pending if not task.done()]
 
 
 def _extract_json_obj(text: str) -> Dict:
@@ -183,9 +204,8 @@ async def _extract_table_name_with_llm(
 
 async def parse_tables(content: str, file_id: str, page_mapping: Optional[List] = None) -> List[Dict]:
     """解析 Markdown 中的 HTML 表格。"""
-    table_pattern = re.compile(r"<table>.*?</table>", re.DOTALL | re.IGNORECASE)
-    matches = list(table_pattern.finditer(content))
-    total_table = len(matches)
+    spans: List[Tuple[int, int]] = _find_tables(content)
+    total_table = len(spans)
     logger.info("开始 AI 校验表格名称: file_id={}, 共 {} 个表格", file_id, total_table)
 
     if total_table == 0:
@@ -203,18 +223,23 @@ async def parse_tables(content: str, file_id: str, page_mapping: Optional[List] 
         app_cfg.concurrency.task_table_validation,
         {"file_id": file_id, "stage": "tableing"},
     ) as task_semaphore:
-        async def _process_single_table(table_index: int, match: re.Match[str]) -> Dict:
-            table_content = match.group(0)
-            start_pos = match.start()
-            preceding_text = content[:start_pos].rstrip()
-
-            fallback_name = _extract_table_name(preceding_text)
+        async def _process_single_table(
+            table_index: int,
+            prev_table_end: int,
+            start_pos: int,
+            end_pos: int,
+        ) -> Dict:
+            # 排队期间仅持有整数坐标；取得局部与全局双信号量后再截取有界窗口与表格内容
             context = {"file_id": file_id, "stage": "tableing", "index": table_index}
             # 标记本张表的等待起点：单文件闸的排队不在运行台展示，
             # 只有端到端指标能把它暴露出来
             with work_item():
                 async with task_semaphore.context(context):
                     async with global_semaphore.context(context):
+                        window_start = max(prev_table_end, start_pos - _PRECEDING_WINDOW_CHARS)
+                        preceding_text = content[window_start:start_pos].rstrip()
+                        table_content = content[start_pos:end_pos]
+                        fallback_name = _extract_table_name(preceding_text)
                         table_name = await _extract_table_name_with_llm(
                             preceding_text=preceding_text,
                             table_index=table_index,
@@ -230,22 +255,24 @@ async def parse_tables(content: str, file_id: str, page_mapping: Optional[List] 
                 "total_table": total_table,
                 "table_name": table_name,
                 "table_content": table_content,
-                "start_pos": match.start(),
-                "end_pos": match.end(),
-                "page_num": lookup_page_num(page_mapping or [], match.start(), match.end()),
+                "start_pos": start_pos,
+                "end_pos": end_pos,
+                "page_num": lookup_page_num(page_mapping or [], start_pos, end_pos),
             }
 
-        tasks = [
-            asyncio.create_task(_process_single_table(table_index, match))
-            for table_index, match in enumerate(matches, 1)
-        ]
+        tasks: List[asyncio.Task] = []
+        prev_end = 0
+        for table_index, (start_pos, end_pos) in enumerate(spans, 1):
+            tasks.append(
+                asyncio.create_task(
+                    _process_single_table(table_index, prev_end, start_pos, end_pos)
+                )
+            )
+            prev_end = end_pos
         try:
             tables: List[Dict] = await asyncio.gather(*tasks)
         except BaseException:
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            await _cancel_and_drain(tasks)
             raise
         tables.sort(key=lambda x: x["table_index"])
 
@@ -253,7 +280,7 @@ async def parse_tables(content: str, file_id: str, page_mapping: Optional[List] 
         resolved = _resolve_continuation_names(
             [t["table_name"] for t in tables],
             content,
-            matches,
+            spans,
             [t.get("page_num") or "" for t in tables],
         )
         for table_data, name in zip(tables, resolved):

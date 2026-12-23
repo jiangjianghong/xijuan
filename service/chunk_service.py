@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-import re
+import asyncio
+from bisect import bisect_left
+from itertools import accumulate
 from typing import Dict, List, Optional, Tuple
 
 from loguru import logger
@@ -10,10 +12,21 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from model.tables import FileChunk
 from service.stage_status import assert_run_active
+from service.table_name_utils import _find_tables
 from utils.config import get_config
 from utils.file_utils import generate_chunk_id
 from utils.page_mapping import lookup_page_num
-from utils.tokenizer import count_tokens, encoding_name_for, truncate_text_to_tokens
+from utils.tokenizer import (
+    active_encoding_name,
+    count_tokens,
+    encoding_name_for,
+    get_encoding,
+    truncate_text_to_tokens,
+)
+
+# 表格块 embedding token 与 MySQL FileChunk.chunk_content (Text 64KB) 安全上限
+MAX_TABLE_EMBEDDING_TOKENS = 8192
+MAX_TABLE_CHUNK_BYTES = 60000
 
 
 def _normalize_chunk_overlap(chunk_size: int, chunk_overlap: int) -> int:
@@ -45,6 +58,168 @@ def _suffix_text(text: str, max_size: int, length_unit: str, encoding_name: str 
     return text[-max_size:] if max_size else ""
 
 
+def _floor_utf8_boundary(raw_bytes: bytes, offset: int) -> int:
+    """将字节偏移向下对齐到完整 UTF-8 字符边界。"""
+    total = len(raw_bytes)
+    if offset <= 0:
+        return 0
+    if offset >= total:
+        return total
+    while offset > 0 and (raw_bytes[offset] & 0xC0) == 0x80:
+        offset -= 1
+    return offset
+
+
+def _ceil_utf8_boundary(raw_bytes: bytes, offset: int) -> int:
+    """将字节偏移向上对齐到完整 UTF-8 字符边界。"""
+    total = len(raw_bytes)
+    if offset <= 0:
+        return 0
+    if offset >= total:
+        return total
+    while offset < total and (raw_bytes[offset] & 0xC0) == 0x80:
+        offset += 1
+    return offset
+
+
+def _force_split_by_tokens_with_positions(
+    text: str,
+    chunk_size: int,
+    safe_overlap: int,
+    base_offset: int,
+    encoding_name: str | None,
+) -> List[Tuple[str, int, int]]:
+    """单次 encode_ordinary 完成 token 级无分隔长文本切分（O(N)）。"""
+    encoding = get_encoding(encoding_name or active_encoding_name())
+    token_ids = encoding.encode_ordinary(text)
+    n_tokens = len(token_ids)
+    if n_tokens <= chunk_size:
+        return [(text, base_offset, base_offset + len(text))]
+
+    token_bytes = encoding.decode_tokens_bytes(token_ids)
+    # C 级前缀字节偏移表：byte_ends[i] 为前 i 个 token 的累计字节数
+    byte_ends = list(accumulate(map(len, token_bytes), initial=0))
+
+    if text.isascii():
+        # 纯 ASCII 下字节偏移恒等于字符偏移，省去 UTF-8 编码与边界解码开销
+        chunks_with_pos: List[Tuple[str, int, int]] = []
+        step = max(1, chunk_size - safe_overlap)
+        tok_start = 0
+        while tok_start < n_tokens:
+            tok_end = min(n_tokens, tok_start + chunk_size)
+            char_start = byte_ends[tok_start]
+            char_end = byte_ends[tok_end]
+            chunks_with_pos.append((
+                text[char_start:char_end],
+                base_offset + char_start,
+                base_offset + char_end,
+            ))
+            if tok_end >= n_tokens:
+                break
+            tok_start += step
+        return chunks_with_pos
+
+    raw_bytes = text.encode("utf-8")
+    total_bytes = len(raw_bytes)
+
+    ptr_byte = 0
+    ptr_char = 0
+
+    def _byte_to_char(target_byte: int) -> int:
+        if target_byte == ptr_byte:
+            return ptr_char
+        if target_byte > ptr_byte:
+            return ptr_char + len(raw_bytes[ptr_byte:target_byte].decode("utf-8"))
+        return ptr_char - len(raw_bytes[target_byte:ptr_byte].decode("utf-8"))
+
+    chunks_with_pos: List[Tuple[str, int, int]] = []
+    step = max(1, chunk_size - safe_overlap)
+    tok_start = 0
+    start_byte = 0
+    char_start = 0
+
+    while start_byte < total_bytes and tok_start < n_tokens:
+        tok_end = min(n_tokens, tok_start + chunk_size)
+        if tok_end >= n_tokens:
+            end_byte = total_bytes
+        else:
+            end_byte = _floor_utf8_boundary(raw_bytes, byte_ends[tok_end])
+            if end_byte <= start_byte:
+                end_byte = _ceil_utf8_boundary(raw_bytes, byte_ends[tok_end])
+            if end_byte <= start_byte:
+                end_byte = _ceil_utf8_boundary(raw_bytes, start_byte + 1)
+
+        char_end = _byte_to_char(end_byte)
+        ptr_byte, ptr_char = end_byte, char_end
+        chunks_with_pos.append((
+            text[char_start:char_end],
+            base_offset + char_start,
+            base_offset + char_end,
+        ))
+
+        if end_byte >= total_bytes or tok_end >= n_tokens:
+            break
+
+        if safe_overlap > 0:
+            cand_tok_start = tok_start + step
+            cand_byte = (
+                _floor_utf8_boundary(raw_bytes, byte_ends[cand_tok_start])
+                if cand_tok_start < n_tokens
+                else end_byte
+            )
+            if cand_byte <= start_byte or cand_byte > end_byte:
+                cand_byte = end_byte
+                cand_tok_start = tok_end
+            if cand_tok_start < n_tokens and byte_ends[cand_tok_start] < cand_byte:
+                cand_tok_start = bisect_left(byte_ends, cand_byte, cand_tok_start, n_tokens)
+        else:
+            cand_byte = end_byte
+            cand_tok_start = tok_end
+            if cand_tok_start < n_tokens and byte_ends[cand_tok_start] < cand_byte:
+                cand_tok_start = bisect_left(byte_ends, cand_byte, cand_tok_start, n_tokens)
+
+        next_char_start = _byte_to_char(cand_byte)
+        if next_char_start <= char_start:
+            cand_byte = end_byte
+            next_char_start = char_end
+            cand_tok_start = tok_end
+
+        start_byte = cand_byte
+        char_start = next_char_start
+        tok_start = cand_tok_start
+
+    return chunks_with_pos
+
+
+def _split_text_by_max_bytes(
+    text: str,
+    base_offset: int,
+    max_bytes: int,
+) -> List[Tuple[str, int, int]]:
+    """按 UTF-8 字节上限安全切分文本，保留精确字符偏移。"""
+    if max_bytes <= 0 or not text:
+        return []
+    raw_bytes = text.encode("utf-8")
+    total_bytes = len(raw_bytes)
+    if total_bytes <= max_bytes:
+        return [(text, base_offset, base_offset + len(text))]
+
+    result: List[Tuple[str, int, int]] = []
+    start_byte = 0
+    char_start = 0
+    while start_byte < total_bytes:
+        target = min(total_bytes, start_byte + max_bytes)
+        end_byte = _floor_utf8_boundary(raw_bytes, target) if target < total_bytes else total_bytes
+        if end_byte <= start_byte:
+            end_byte = _ceil_utf8_boundary(raw_bytes, start_byte + 1)
+        piece = raw_bytes[start_byte:end_byte].decode("utf-8")
+        char_end = char_start + len(piece)
+        result.append((piece, base_offset + char_start, base_offset + char_end))
+        start_byte = end_byte
+        char_start = char_end
+    return result
+
+
 def split_text(
     text: str,
     chunk_size: int,
@@ -69,6 +244,16 @@ def split_text(
 
     if not text:
         return []
+
+    has_separator = any(sep in text for sep in separators)
+    if length_unit == "tokens" and not has_separator:
+        # 避免先 count_tokens 再进入强切分支导致整段重复 encode_ordinary 两次
+        return [
+            chunk_text
+            for chunk_text, _, _ in _force_split_by_tokens_with_positions(
+                text, chunk_size, safe_overlap, 0, encoding_name
+            )
+        ]
 
     if _text_size(text, length_unit, encoding_name) <= chunk_size:
         return [text]
@@ -116,10 +301,18 @@ def split_text(
             return chunks
 
     # 没有分隔符可用时，按当前长度单位寻找安全的字符边界。
+    if length_unit == "tokens":
+        return [
+            chunk_text
+            for chunk_text, _, _ in _force_split_by_tokens_with_positions(
+                text, chunk_size, safe_overlap, 0, encoding_name
+            )
+        ]
+
     chunks = []
     start = 0
     while start < len(text):
-        end = start + _prefix_char_count(text[start:], chunk_size, length_unit, encoding_name)
+        end = start + min(len(text) - start, chunk_size)
         chunks.append(text[start:end])
 
         # 到达尾部后立即结束，避免 end 固定在 len(text) 时死循环
@@ -127,8 +320,7 @@ def split_text(
             break
 
         if safe_overlap > 0:
-            overlap_text = _suffix_text(text[start:end], safe_overlap, length_unit, encoding_name)
-            next_start = end - len(overlap_text)
+            next_start = end - safe_overlap
             # 理论兜底：确保游标单调前进
             start = next_start if next_start > start else end
         else:
@@ -164,6 +356,13 @@ def split_text_with_positions(
 
     if not text:
         return []
+
+    has_separator = any(sep in text for sep in separators)
+    if length_unit == "tokens" and not has_separator:
+        # 避免先 count_tokens 再进入强切分支导致整段重复 encode_ordinary 两次
+        return _force_split_by_tokens_with_positions(
+            text, chunk_size, safe_overlap, base_offset, encoding_name
+        )
 
     if _text_size(text, length_unit, encoding_name) <= chunk_size:
         return [(text, base_offset, base_offset + len(text))]
@@ -228,21 +427,30 @@ def split_text_with_positions(
                 for j, (chunk_text, start, end) in enumerate(chunks_with_pos):
                     if j > 0:
                         prev_chunk, prev_start, prev_end = chunks_with_pos[j - 1]
-                        overlap_text = _suffix_text(prev_chunk, safe_overlap, length_unit, encoding_name)
-                        new_chunk = overlap_text + sep + chunk_text
-                        new_start = prev_end - len(overlap_text)
-                        overlapped.append((new_chunk, new_start, end))
+                        # 仅当相邻两块之间确为当前 sep 时叠加 overlap，避免超长子段递归切分后重复插 sep
+                        if prev_end + len(sep) == start:
+                            overlap_text = _suffix_text(prev_chunk, safe_overlap, length_unit, encoding_name)
+                            new_chunk = overlap_text + sep + chunk_text
+                            new_start = prev_end - len(overlap_text)
+                            overlapped.append((new_chunk, new_start, end))
+                        else:
+                            overlapped.append((chunk_text, start, end))
                     else:
                         overlapped.append((chunk_text, start, end))
                 return overlapped
 
             return chunks_with_pos
 
-    # 强制切分仍以字符索引定位，token 单位只决定每段的末端边界。
+    # 强制切分仍以字符索引定位，token 单位下整段只编码一次以保持 O(N)。
+    if length_unit == "tokens":
+        return _force_split_by_tokens_with_positions(
+            text, chunk_size, safe_overlap, base_offset, encoding_name
+        )
+
     chunks_with_pos: List[Tuple[str, int, int]] = []
     start = 0
     while start < len(text):
-        end = start + _prefix_char_count(text[start:], chunk_size, length_unit, encoding_name)
+        end = start + min(len(text) - start, chunk_size)
         chunk_text = text[start:end]
         chunks_with_pos.append((
             chunk_text,
@@ -255,8 +463,7 @@ def split_text_with_positions(
             break
 
         if safe_overlap > 0:
-            overlap_text = _suffix_text(text[start:end], safe_overlap, length_unit, encoding_name)
-            next_start = end - len(overlap_text)
+            next_start = end - safe_overlap
             # 理论兜底：确保游标单调前进
             start = next_start if next_start > start else end
         else:
@@ -266,61 +473,88 @@ def split_text_with_positions(
 
 
 def _find_table_positions(content: str) -> List[Tuple[int, int, str]]:
-    """找出所有表格的位置。
+    """找出所有表格的位置（线性扫描，消除未闭合标签退化）。
 
     Returns:
         列表，每项为 (start, end, table_content)。
     """
-    table_pattern = re.compile(r"<table>.*?</table>", re.DOTALL | re.IGNORECASE)
-    positions = []
-    for match in table_pattern.finditer(content):
-        positions.append((match.start(), match.end(), match.group(0)))
-    return positions
+    return [(start, end, content[start:end]) for start, end in _find_tables(content)]
 
 
-async def chunk_content(
+def _split_oversized_table(
+    table_content: str,
+    start: int,
+    table_name: str,
+    chunk_size: int,
+    chunk_overlap: int,
+    length_unit: str,
+    encoding_name: str | None,
+) -> List[Tuple[str, int, int, bool]]:
+    """对超长表格先切纯 HTML（保原文坐标精确），再按字节/token 兜底并前置表名。"""
+    prefix = f"{table_name}\n" if table_name else ""
+    prefix_bytes = len(prefix.encode("utf-8"))
+    prefix_tokens = count_tokens(prefix, encoding_name) if prefix else 0
+    max_body_bytes = max(1, MAX_TABLE_CHUNK_BYTES - prefix_bytes)
+    max_body_tokens = max(1, MAX_TABLE_EMBEDDING_TOKENS - prefix_tokens)
+
+    # 先对纯 table_content 切分，确保 start_pos/end_pos 严格对应原文切片
+    raw_sub_chunks = split_text_with_positions(
+        table_content,
+        chunk_size,
+        chunk_overlap,
+        ["</tr>", "</td>", "\n"],
+        base_offset=start,
+        length_unit=length_unit,
+        encoding_name=encoding_name,
+    )
+
+    result: List[Tuple[str, int, int, bool]] = []
+    for sub_text, sub_start, _sub_end in raw_sub_chunks:
+        byte_pieces = (
+            _split_text_by_max_bytes(sub_text, sub_start, max_body_bytes)
+            if len(sub_text.encode("utf-8")) > max_body_bytes
+            else [(sub_text, sub_start, _sub_end)]
+        )
+        for piece, p_start, p_end in byte_pieces:
+            if count_tokens(piece, encoding_name) > max_body_tokens:
+                tok_pieces = _force_split_by_tokens_with_positions(
+                    piece, max_body_tokens, 0, p_start, encoding_name
+                )
+            else:
+                tok_pieces = [(piece, p_start, p_end)]
+            for final_piece, f_start, f_end in tok_pieces:
+                result.append((f"{prefix}{final_piece}", f_start, f_end, True))
+    return result
+
+
+def _chunk_content_sync(
     file_id: str,
     content: str,
     tables: List[Dict],
-    session: AsyncSession,
-    page_mapping: Optional[List] = None,
+    page_mapping: Optional[List],
+    chunk_size: int,
+    chunk_overlap: int,
+    separators: List[str],
+    length_unit: str,
+    encoding_name: str | None,
 ) -> List[Dict]:
-    """将文档内容分块并存入数据库。
-
-    分块策略：
-    1. 识别所有 <table>...</table> 位置
-    2. 非表格文本按 chunk_size/overlap 分块
-    3. 表格作为独立块，保留完整标签
-    4. 表格块前拼接 table_name 作为上下文
-
-    Args:
-        file_id: 文件 ID。
-        content: 文档 Markdown 全文。
-        tables: 表格信息列表（含 table_name）。
-        session: 数据库会话。
-        page_mapping: 页码映射列表（可选）。
-
-    Returns:
-        分块列表，每项包含 file_id, chunk_id, chunk_index, total_chunks, chunk_content, start_pos, end_pos。
-    """
-    logger.info("开始分块: {}", file_id)
-
-    app_cfg = get_config()
-    cfg = app_cfg.chunking
-    chunk_size = cfg.chunk_size
-    chunk_overlap = cfg.chunk_overlap
-    separators = cfg.separators
-    length_unit = cfg.length_unit
-    encoding_name = encoding_name_for(app_cfg)
-
-    # 建立 table_content -> table_name 映射
-    table_name_map = {t["table_content"]: t["table_name"] for t in tables}
+    """同步分块核心逻辑，供 asyncio.to_thread 在工作线程执行。"""
+    # 优先以 (start_pos, end_pos) 作为键，避免同内容不同标题的表格互相覆盖；
+    # 仅对缺失坐标的历史/单测入参保留按 table_content 的兜底映射。
+    table_name_map: Dict[Tuple[int, int], str] = {}
+    table_name_fallback: Dict[str, str] = {}
+    for t in tables:
+        name = t.get("table_name", "")
+        if t.get("start_pos") is not None and t.get("end_pos") is not None:
+            table_name_map[(t["start_pos"], t["end_pos"])] = name
+        elif "table_content" in t:
+            table_name_fallback.setdefault(t["table_content"], name)
 
     # 找出所有表格位置
     table_positions = _find_table_positions(content)
 
-    # 存储 (chunk_text, start_pos, end_pos)
-    all_chunks: List[Tuple[str, int, int]] = []
+    # 存储 (chunk_text, start_pos, end_pos, is_table)
+    all_chunks: List[Tuple[str, int, int, bool]] = []
     last_end = 0
 
     for start, end, table_content in table_positions:
@@ -337,32 +571,38 @@ async def chunk_content(
                     base_offset=actual_start, length_unit=length_unit,
                     encoding_name=encoding_name,
                 )
-                all_chunks.extend(text_chunks)
+                all_chunks.extend((c, s, e, False) for c, s, e in text_chunks)
 
         # 处理表格（作为独立块，前面加上 table_name）
-        # chunk_content 包含 table_name 前缀，但 start_pos/end_pos 是原始表格位置
-        table_name = table_name_map.get(table_content, "")
-        if table_name:
-            table_chunk = f"{table_name}\n{table_content}"
+        if (start, end) in table_name_map:
+            table_name = table_name_map[(start, end)]
         else:
-            table_chunk = table_content
+            table_name = table_name_fallback.get(table_content, "")
+        table_chunk = f"{table_name}\n{table_content}" if table_name else table_content
 
-        # 超长表格需要分块，避免超出 embedding 模型输入长度限制
-        max_embedding_tokens = 8192
-        if count_tokens(table_chunk, encoding_name) > max_embedding_tokens:
-            table_sub_chunks = split_text_with_positions(
-                table_chunk, chunk_size, chunk_overlap,
-                ["</tr>", "</td>", "\n"],
-                base_offset=start, length_unit=length_unit,
-                encoding_name=encoding_name,
+        # 同时校验 token 与 UTF-8 字节上限（保护 embedding 输入与 FileChunk.chunk_content 64KB Text 列）
+        needs_split = (
+            len(table_chunk.encode("utf-8")) > MAX_TABLE_CHUNK_BYTES
+            or count_tokens(table_chunk, encoding_name) > MAX_TABLE_EMBEDDING_TOKENS
+        )
+        if needs_split:
+            all_chunks.extend(
+                _split_oversized_table(
+                    table_content=table_content,
+                    start=start,
+                    table_name=table_name,
+                    chunk_size=chunk_size,
+                    chunk_overlap=chunk_overlap,
+                    length_unit=length_unit,
+                    encoding_name=encoding_name,
+                )
             )
-            all_chunks.extend(table_sub_chunks)
         else:
-            all_chunks.append((table_chunk, start, end))
+            all_chunks.append((table_chunk, start, end, True))
 
         last_end = end
 
-    # 处理最后一个表格后的文本
+    # 处理最后一个表格后的文本（无表格时 last_end=0，自然只切分全文一次）
     if last_end < len(content):
         text_after_raw = content[last_end:]
         text_after = text_after_raw.strip()
@@ -374,22 +614,12 @@ async def chunk_content(
                 base_offset=actual_start, length_unit=length_unit,
                 encoding_name=encoding_name,
             )
-            all_chunks.extend(text_chunks)
-
-    # 如果没有表格，整个内容按规则分块
-    if not table_positions and content.strip():
-        text_stripped = content.strip()
-        strip_left = len(content) - len(content.lstrip())
-        all_chunks = split_text_with_positions(
-            text_stripped, chunk_size, chunk_overlap, separators,
-            base_offset=strip_left, length_unit=length_unit,
-            encoding_name=encoding_name,
-        )
+            all_chunks.extend((c, s, e, False) for c, s, e in text_chunks)
 
     # 构建返回结构
     total_chunks = len(all_chunks)
     result = []
-    for chunk_index, (chunk_text, start_pos, end_pos) in enumerate(all_chunks):
+    for chunk_index, (chunk_text, start_pos, end_pos, is_table) in enumerate(all_chunks):
         chunk_id = generate_chunk_id(file_id, chunk_index)
         result.append({
             "file_id": file_id,
@@ -400,9 +630,58 @@ async def chunk_content(
             "start_pos": start_pos,
             "end_pos": end_pos,
             "page_num": lookup_page_num(page_mapping or [], start_pos, end_pos),
+            "is_table": is_table,
         })
 
-    logger.info("分块完成: {}, 共 {} 个分块", file_id, total_chunks)
+    return result
+
+
+async def chunk_content(
+    file_id: str,
+    content: str,
+    tables: List[Dict],
+    session: AsyncSession,
+    page_mapping: Optional[List] = None,
+) -> List[Dict]:
+    """将文档内容分块（CPU 密集计算卸载到工作线程，避免阻塞事件循环）。
+
+    分块策略：
+    1. 识别所有 <table>...</table> 位置
+    2. 非表格文本按 chunk_size/overlap 分块
+    3. 表格作为独立块，保留完整标签；超长表格先切纯 HTML 再前置 table_name
+    4. 表格块前拼接 table_name 作为上下文，并标记 is_table=True
+
+    Args:
+        file_id: 文件 ID。
+        content: 文档 Markdown 全文。
+        tables: 表格信息列表（含 table_name、start_pos、end_pos）。
+        session: 数据库会话。
+        page_mapping: 页码映射列表（可选）。
+
+    Returns:
+        分块列表，每项包含 file_id, chunk_id, chunk_index, total_chunks,
+        chunk_content, start_pos, end_pos, page_num, is_table。
+    """
+    logger.info("开始分块: {}", file_id)
+
+    app_cfg = get_config()
+    cfg = app_cfg.chunking
+    encoding_name = encoding_name_for(app_cfg)
+
+    result = await asyncio.to_thread(
+        _chunk_content_sync,
+        file_id,
+        content,
+        tables,
+        page_mapping,
+        cfg.chunk_size,
+        cfg.chunk_overlap,
+        cfg.separators,
+        cfg.length_unit,
+        encoding_name,
+    )
+
+    logger.info("分块完成: {}, 共 {} 个分块", file_id, len(result))
     return result
 
 
