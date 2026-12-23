@@ -20,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from model.database import get_session_factory
 from model.tables import PendingCleanup
-from utils.milvus_client import get_milvus_client
+from utils.milvus_client import get_milvus_client, run_in_milvus_executor
 
 DEFAULT_CLEANUP_TARGETS: tuple[str, ...] = ("milvus", "pdf")
 DB_DELETE_BATCH_SIZE = 200
@@ -38,11 +38,8 @@ def _build_milvus_in_expr(file_ids: Sequence[str]) -> str:
     return f"file_id in [{values}]"
 
 
-def _delete_milvus_batch(file_ids: list[str]) -> None:
-    """同步删除一批文件的 Milvus 向量（供 asyncio.to_thread 调用）。"""
-    if not file_ids:
-        return
-    client = get_milvus_client()
+def _delete_milvus_batch_with_client(client: object, file_ids: list[str]) -> None:
+    """使用指定 Milvus 客户端同步批量删除向量（供专用线程池调用）。"""
     delete_batch = getattr(client, "delete_by_file_ids", None)
     if callable(delete_batch):
         delete_batch(file_ids)
@@ -54,6 +51,25 @@ def _delete_milvus_batch(file_ids: list[str]) -> None:
     # 兼容仅实现 delete_by_file_id 的旧替身
     for fid in file_ids:
         client.delete_by_file_id(fid)
+
+
+def _delete_milvus_batch(file_ids: list[str]) -> None:
+    """同步删除一批文件的 Milvus 向量（保留兼容入口）。"""
+    if not file_ids:
+        return
+    _delete_milvus_batch_with_client(get_milvus_client(), file_ids)
+
+
+async def _delete_milvus_batch_async(file_ids: list[str]) -> None:
+    """经由 Milvus 专用有界线程池批量删除向量，不阻塞事件循环或占用默认线程池。"""
+    if not file_ids:
+        return
+    client = await run_in_milvus_executor(get_milvus_client)
+    adelete_batch = getattr(client, "adelete_by_file_ids", None)
+    if callable(adelete_batch):
+        await adelete_batch(file_ids)
+        return
+    await run_in_milvus_executor(_delete_milvus_batch_with_client, client, file_ids)
 
 
 def _unlink_pdf_file(file_id: str) -> None:
@@ -169,7 +185,7 @@ async def cleanup_deleted_files_batch(
     if "milvus" in targets:
         for batch in _chunked(unique_ids, MILVUS_DELETE_BATCH_SIZE):
             try:
-                await asyncio.to_thread(_delete_milvus_batch, batch)
+                await _delete_milvus_batch_async(batch)
                 stats["milvus_ok"] += len(batch)
                 await _mark_target_done(file_ids=batch, target="milvus")
             except Exception as exc:
@@ -239,7 +255,7 @@ async def retry_pending_cleanups(limit: int = 200) -> dict[str, int]:
         row_ids = [rid for rid, _ in chunk]
         batch_fids = sorted({fid for _, fid in chunk})
         try:
-            await asyncio.to_thread(_delete_milvus_batch, batch_fids)
+            await _delete_milvus_batch_async(batch_fids)
             stats["milvus_ok"] += len(chunk)
             await _mark_target_done(row_ids=row_ids, target="milvus")
         except Exception as exc:

@@ -348,7 +348,7 @@ def test_all_milvus_rpcs_pass_tiered_timeouts(monkeypatch):
     assert recorded["create_index"] == 27.0
     assert recorded["load"] == 27.0
     assert recorded["insert"] == 73.0
-    assert recorded["flush"] == 84.0
+    assert "flush" not in recorded
     assert recorded["search"] == 27.0
     assert recorded["search_iterator"] == 27.0
     assert recorded["delete"] == 27.0

@@ -201,6 +201,9 @@ class MilvusConfig(BaseModel):
     flush_timeout: float = Field(60.0, ge=1.0, le=600.0)
     keep_alive_time_ms: int = Field(30000, ge=5000, le=300000)
     keep_alive_timeout_ms: int = Field(10000, ge=1000, le=60000)
+    # Bug 30 阶段 1：专用有界线程池上限（与 asyncio 默认共享线程池隔离）与检索一致性级别
+    thread_pool_size: int = Field(8, ge=1, le=64)
+    consistency_level: Literal["Strong", "Session", "Bounded", "Eventually"] = "Bounded"
 
 
 class MySQLConfig(BaseModel):

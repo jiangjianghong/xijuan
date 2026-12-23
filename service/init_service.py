@@ -20,7 +20,7 @@ from model.tables import (
     Base,
     File,
 )
-from utils.milvus_client import MilvusClient
+from utils.milvus_client import MilvusClient, get_milvus_client, run_in_milvus_executor
 
 
 # 数据库 schema 版本与初始化锁配置
@@ -709,12 +709,13 @@ async def run_init() -> None:
     """启动时执行完整初始化流程。"""
     await init_database()
 
-    # 确保 Milvus Collection 存在
+    # 确保 Milvus Collection 存在（复用单例并通过专用有界线程池异步初始化）
     milvus_client: Optional[MilvusClient] = None
     try:
-        client = MilvusClient()
-        client.connect()
-        client.ensure_collection()
+        client = await run_in_milvus_executor(get_milvus_client)
+        aensure = getattr(client, "aensure_collection", None)
+        if callable(aensure):
+            await aensure()
         milvus_client = client
         logger.info("Milvus collection 检查完成")
     except Exception as e:

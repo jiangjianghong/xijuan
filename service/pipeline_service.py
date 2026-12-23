@@ -47,7 +47,7 @@ from service.type_config_service import get_file_type_runtime_config, resolve_ef
 from utils.callback import notify_callback
 from utils.config import get_config
 from utils.errors import format_exception as _format_exception
-from utils.milvus_client import MilvusClient, get_milvus_client
+from utils.milvus_client import MilvusClient, get_milvus_client, run_in_milvus_executor
 from utils.page_mapping import build_page_mapping
 from utils.model_config import with_model_config
 
@@ -619,12 +619,34 @@ def _cleanup_milvus_sync(file_id: str) -> None:
     get_milvus_client().delete_by_file_id(file_id)
 
 
-async def _cleanup_milvus_after_prepare(file_id: str, stage: str) -> None:
-    """事务提交后异步清理 Milvus（仅在需要清理的阶段触发）。"""
+async def _cleanup_milvus_after_prepare(
+    file_id: str,
+    stage: str,
+    session: AsyncSession | None = None,
+) -> None:
+    """事务提交后异步清理 Milvus（仅在向量相关阶段且类型启用向量化时触发）。"""
     if stage not in _MILVUS_CLEANUP_STAGES:
         return
     try:
-        await asyncio.to_thread(_cleanup_milvus_sync, file_id)
+        if session is not None:
+            type_cfg = await get_file_type_runtime_config(file_id, session)
+            if not type_cfg.enable_embedding:
+                logger.debug(
+                    "跳过 Milvus 清理（文档类型未启用向量化）: file_id={}, type_id={}, stage={}",
+                    file_id,
+                    type_cfg.type_id,
+                    stage,
+                )
+                return
+        if MilvusClient is not _DEFAULT_MILVUS_CLS:
+            await run_in_milvus_executor(_cleanup_milvus_sync, file_id)
+            return
+        client = await run_in_milvus_executor(get_milvus_client)
+        adelete = getattr(client, "adelete_by_file_id", None)
+        if callable(adelete):
+            await adelete(file_id)
+        else:
+            await run_in_milvus_executor(client.delete_by_file_id, file_id)
     except Exception as exc:
         logger.warning(
             "Milvus 清理失败（重试 DB 事务已提交，继续执行）: file_id={}, stage={}, error={}",
@@ -1507,8 +1529,8 @@ async def run_from_stage_stream(
         )
         page_mapping = file_content.page_mapping if file_content else []
 
-        # 提交后再异步清理 Milvus（仅在需要清理的阶段）
-        await _cleanup_milvus_after_prepare(file_id, stage)
+        # 提交后再异步清理 Milvus（仅在需要清理的阶段且类型启用向量化）
+        await _cleanup_milvus_after_prepare(file_id, stage, session=session)
 
         current_stage = stage
 
@@ -1952,8 +1974,8 @@ async def run_from_stage(
         )
         page_mapping = file_content.page_mapping if file_content else []
 
-        # 提交后再异步清理 Milvus（仅在需要清理的阶段）
-        await _cleanup_milvus_after_prepare(file_id, stage)
+        # 提交后再异步清理 Milvus（仅在需要清理的阶段且类型启用向量化）
+        await _cleanup_milvus_after_prepare(file_id, stage, session=session)
 
         # 从指定阶段开始执行
         if stage in ("parsing",):

@@ -14,7 +14,7 @@ from service.subchunk_service import split_into_subchunks
 from utils.config import get_config
 from utils.model_config import resolve_model_config
 from utils.llm_client import get_embeddings
-from utils.milvus_client import get_milvus_client
+from utils.milvus_client import get_milvus_client, run_in_milvus_executor
 from utils.tokenizer import encoding_name_for
 
 
@@ -94,8 +94,12 @@ async def submit_to_milvus(
             "embedding": embedding,
         })
 
-    # 复用进程级单例：原先每次 MilvusClient()+connect()+ensure_collection()
-    # 会重建连接并重新 load()（backlog H6）
-    get_milvus_client().insert(data)
+    # 复用进程级单例并派发至 Milvus 专用有界线程池（零阻塞主事件循环、零挤占默认线程池）
+    client = await run_in_milvus_executor(get_milvus_client)
+    ainsert = getattr(client, "ainsert", None)
+    if callable(ainsert):
+        await ainsert(data)
+    else:
+        await run_in_milvus_executor(client.insert, data)
 
     logger.info("提交到 Milvus 完成，共 {} 条记录", len(data))

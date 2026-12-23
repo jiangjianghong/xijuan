@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional
 from loguru import logger
 
 from utils.llm_client import get_embeddings
-from utils.milvus_client import get_milvus_client
+from utils.milvus_client import get_milvus_client, run_in_milvus_executor
 
 
 async def search(
@@ -40,15 +40,24 @@ async def search(
 
     query_vector = embeddings[0]
 
-    # 复用进程级 Milvus 单例，避免重复覆盖全局 default 连接
-    milvus_client = get_milvus_client()
-
-    results = milvus_client.search(
-        query_vector=query_vector,
-        top_k=top_k,
-        file_id=file_id,
-        score_threshold=score_threshold,
-    )
+    # 复用进程级 Milvus 单例并派发至 Milvus 专用有界线程池，避免阻塞事件循环
+    milvus_client = await run_in_milvus_executor(get_milvus_client)
+    asearch = getattr(milvus_client, "asearch", None)
+    if callable(asearch):
+        results = await asearch(
+            query_vector=query_vector,
+            top_k=top_k,
+            file_id=file_id,
+            score_threshold=score_threshold,
+        )
+    else:
+        results = await run_in_milvus_executor(
+            milvus_client.search,
+            query_vector=query_vector,
+            top_k=top_k,
+            file_id=file_id,
+            score_threshold=score_threshold,
+        )
 
     logger.info("向量检索完成，返回 {} 条结果", len(results))
     return results

@@ -12,7 +12,6 @@ Milvus 因此在抽取链路退化成「按 file_id 取向量」的 KV 存储；
 
 from __future__ import annotations
 
-import asyncio
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -20,7 +19,7 @@ import numpy as np
 from loguru import logger
 
 from utils.config import get_config
-from utils.milvus_client import get_milvus_client
+from utils.milvus_client import get_milvus_client, run_in_milvus_executor
 
 # 全量拉取只要打分与映射需要的三个字段。**绝不能带 chunk_content**——
 # 子块存了完整文本，1.2 万子块的文本会让传输量雪崩；父块文本从快照取。
@@ -141,8 +140,8 @@ async def select_parent_hits_async(
     top_k: Optional[int],
     max_results: int,
 ) -> List[Tuple[str, float]]:
-    """在工作线程中执行单文件全量点积打分与父块去重，避免阻塞事件循环。"""
-    return await asyncio.to_thread(
+    """在 Milvus 专用有界线程池中执行单文件全量点积打分与父块去重，避免阻塞事件循环。"""
+    return await run_in_milvus_executor(
         select_parent_hits,
         index,
         query_vector,
@@ -276,4 +275,4 @@ async def load_file_vector_index(
     """
     parents = {p.chunk_id: p for p in parent_chunks}
     limit = _max_subchunks()
-    return await asyncio.to_thread(_load_and_build_sync, file_id, parents, limit)
+    return await run_in_milvus_executor(_load_and_build_sync, file_id, parents, limit)

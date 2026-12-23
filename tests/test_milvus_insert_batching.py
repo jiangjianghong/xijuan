@@ -131,12 +131,12 @@ def test_insert_sends_one_grpc_call_per_batch():
 
 
 def test_insert_flushes_once_across_all_batches():
-    """flush 很贵，分批不能把它放大成每批一次。"""
+    """Bug 30：移除 insert 末尾强制 flush()，避免写入风暴与长阻塞。"""
     collection = FakeCollection()
 
     _client(collection).insert(_rows(5982, [0.0] * DIM))
 
-    assert collection.flush_count == 1
+    assert collection.flush_count == 0
 
 
 def test_insert_preserves_every_row_across_batches():

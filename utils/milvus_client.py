@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import functools
+import inspect
 import json
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional, TypeVar
 
 from loguru import logger
@@ -36,6 +40,78 @@ SEARCH_CANDIDATE_FIELDS = ["parent_chunk_id"]
 # protobuf 每行还有字段标签、长度和列级元数据。这里按行额外预留空间，
 # 再配合默认 32 MiB 预算，共同保证实际请求明显低于 64 MiB 服务端上限。
 _INSERT_ROW_OVERHEAD_BYTES = 256
+# 批量删除单批 file_id 上限，避免表达式过长
+_DELETE_BATCH_SIZE = 100
+
+
+def _supports_kwarg(func: Any, name: str) -> bool:
+    """检查目标可调用对象是否显式接受指定关键字参数或 **kwargs。"""
+    try:
+        sig = inspect.signature(func)
+    except (TypeError, ValueError):
+        return True
+    for param in sig.parameters.values():
+        if param.kind is inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == name and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
+def _extract_single_file_id(data: List[Dict[str, Any]]) -> Optional[str]:
+    """从待插入行列表提取唯一非空 file_id；为空或跨多个文件时返回 None。"""
+    file_ids = {str(row.get("file_id") or "").strip() for row in data}
+    file_ids.discard("")
+    if len(file_ids) == 1:
+        return next(iter(file_ids))
+    return None
+
+
+# ── Milvus 专用有界线程池（与 asyncio 默认共享线程池隔离）──────────────────
+
+_executor: Optional[ThreadPoolExecutor] = None
+_executor_lock = threading.Lock()
+
+
+def _get_milvus_executor() -> ThreadPoolExecutor:
+    """懒初始化 Milvus 专用有界线程池（thread_name_prefix='milvus-io'）。"""
+    global _executor
+    if _executor is not None:
+        return _executor
+    with _executor_lock:
+        if _executor is not None:
+            return _executor
+        max_workers = max(1, int(get_config().milvus.thread_pool_size))
+        _executor = ThreadPoolExecutor(
+            max_workers=max_workers,
+            thread_name_prefix="milvus-io",
+        )
+        return _executor
+
+
+async def run_in_milvus_executor(
+    func: Callable[..., _T], *args: Any, **kwargs: Any
+) -> _T:
+    """在 Milvus 专用有界线程池中异步执行同步调用，避免阻塞主事件循环或耗尽默认线程池。"""
+    loop = asyncio.get_running_loop()
+    executor = _get_milvus_executor()
+    if kwargs:
+        call = functools.partial(func, *args, **kwargs)
+        return await loop.run_in_executor(executor, call)
+    return await loop.run_in_executor(executor, func, *args)
+
+
+def shutdown_milvus_executor() -> None:
+    """停机安全关闭 Milvus 专用线程池（不阻塞等待悬挂 RPC）。"""
+    global _executor
+    with _executor_lock:
+        executor = _executor
+        _executor = None
+    if executor is not None:
+        executor.shutdown(wait=False, cancel_futures=True)
 
 
 def estimate_row_bytes(row: Dict[str, Any]) -> int:
@@ -333,7 +409,7 @@ class MilvusClient:
             return operation(refreshed)
 
     def insert(self, data: List[Dict[str, Any]]) -> None:
-        """批量插入数据。
+        """批量插入数据（已移除末尾强制 flush()，多批失败时尽力回滚前序脏批）。
 
         Args:
             data: 待插入记录列表，每条记录包含 chunk_id, file_id, chunk_index,
@@ -350,27 +426,48 @@ class MilvusClient:
             len(data),
             cfg.max_insert_bytes // (1024 * 1024),
         )
-        for batch_index, batch in enumerate(batches, start=1):
-            # 行转列，列顺序严格按 INSERT_COLUMNS
-            columns: Dict[str, List[Any]] = {name: [] for name in INSERT_COLUMNS}
-            for row in batch:
-                for key in INSERT_COLUMNS:
-                    columns[key].append(row[key])
-            payload = [columns[name] for name in INSERT_COLUMNS]
-            insert_timeout = self._live_config().insert_timeout
-            self._run_with_collection(
-                lambda col, p=payload, t=insert_timeout: col.insert(p, timeout=t)
-            )
-            logger.info(
-                "Milvus 插入批次 {}/{} 完成，本批 {} 条",
-                batch_index,
-                len(batches),
-                len(batch),
-            )
+        inserted_batches = 0
+        try:
+            for batch_index, batch in enumerate(batches, start=1):
+                # 行转列，列顺序严格按 INSERT_COLUMNS
+                columns: Dict[str, List[Any]] = {name: [] for name in INSERT_COLUMNS}
+                for row in batch:
+                    for key in INSERT_COLUMNS:
+                        columns[key].append(row[key])
+                payload = [columns[name] for name in INSERT_COLUMNS]
+                insert_timeout = self._live_config().insert_timeout
+                self._run_with_collection(
+                    lambda col, p=payload, t=insert_timeout: col.insert(p, timeout=t)
+                )
+                inserted_batches += 1
+                logger.info(
+                    "Milvus 插入批次 {}/{} 完成，本批 {} 条",
+                    batch_index,
+                    len(batches),
+                    len(batch),
+                )
+        except Exception as exc:
+            if inserted_batches > 0:
+                rollback_file_id = _extract_single_file_id(data)
+                if rollback_file_id:
+                    try:
+                        logger.warning(
+                            "Milvus 第 {}/{} 批插入失败，尽力回滚前序脏批: file_id={}, error={}",
+                            inserted_batches + 1,
+                            len(batches),
+                            rollback_file_id,
+                            exc,
+                        )
+                        self.delete_by_file_id(rollback_file_id)
+                    except Exception as rollback_exc:
+                        logger.warning(
+                            "Milvus 脏批回滚失败: file_id={}, error={}",
+                            rollback_file_id,
+                            rollback_exc,
+                        )
+            raise
 
-        flush_timeout = self._live_config().flush_timeout
-        self._run_with_collection(lambda col, t=flush_timeout: col.flush(timeout=t))
-        logger.info("Milvus 插入 {} 条记录", len(data))
+        logger.info("Milvus 插入 {} 条记录（无强制 flush）", len(data))
 
     def search(
         self,
@@ -400,18 +497,23 @@ class MilvusClient:
         }
         expr = f'file_id == "{file_id}"' if file_id else None
         rpc_timeout = cfg.rpc_timeout
+        consistency_level = getattr(cfg, "consistency_level", "Bounded")
 
-        results = self._run_with_collection(
-            lambda col: col.search(
-                data=[query_vector],
-                anns_field="embedding",
-                param=search_params,
-                limit=top_k,
-                expr=expr,
-                output_fields=OUTPUT_FIELDS,
-                timeout=rpc_timeout,
-            )
-        )
+        def _do_search(col: Collection) -> Any:
+            kwargs: Dict[str, Any] = {
+                "data": [query_vector],
+                "anns_field": "embedding",
+                "param": search_params,
+                "limit": top_k,
+                "expr": expr,
+                "output_fields": OUTPUT_FIELDS,
+                "timeout": rpc_timeout,
+            }
+            if _supports_kwarg(col.search, "consistency_level"):
+                kwargs["consistency_level"] = consistency_level
+            return col.search(**kwargs)
+
+        results = self._run_with_collection(_do_search)
 
         hits = []
         for result in results:
@@ -438,22 +540,28 @@ class MilvusClient:
         effective_nprobe = max(1, int(nprobe if nprobe is not None else getattr(cfg, "ann_nprobe", 64)))
         expr = f'file_id == "{file_id}"' if file_id else None
         rpc_timeout = cfg.rpc_timeout
+        consistency_level = getattr(cfg, "consistency_level", "Bounded")
         param = {
             "metric_type": cfg.metric_type,
             "params": {"nprobe": effective_nprobe},
         }
-        iterator = self._run_with_collection(
-            lambda col: col.search_iterator(
-                data=[query_vector],
-                anns_field="embedding",
-                param=param,
-                batch_size=batch_size,
-                limit=-1,
-                expr=expr,
-                output_fields=SEARCH_CANDIDATE_FIELDS,
-                timeout=rpc_timeout,
-            )
-        )
+
+        def _open_iterator(col: Collection) -> Any:
+            kwargs: Dict[str, Any] = {
+                "data": [query_vector],
+                "anns_field": "embedding",
+                "param": param,
+                "batch_size": batch_size,
+                "limit": -1,
+                "expr": expr,
+                "output_fields": SEARCH_CANDIDATE_FIELDS,
+                "timeout": rpc_timeout,
+            }
+            if _supports_kwarg(col.search_iterator, "consistency_level"):
+                kwargs["consistency_level"] = consistency_level
+            return col.search_iterator(**kwargs)
+
+        iterator = self._run_with_collection(_open_iterator)
 
         hits: List[Dict[str, Any]] = []
         best_score: Optional[float] = None
@@ -503,19 +611,146 @@ class MilvusClient:
         self.delete_by_file_ids([file_id])
 
     def delete_by_file_ids(self, file_ids: List[str]) -> None:
-        """批量删除指定 file_id 列表的所有记录（使用 JSON 安全转义）。"""
+        """批量删除指定 file_id 列表的所有记录（每批 100 个，JSON 安全转义）。"""
         cleaned = [str(fid) for fid in file_ids if fid]
         if not cleaned:
             return
 
-        if len(cleaned) == 1:
-            expr = f"file_id == {json.dumps(cleaned[0])}"
-        else:
-            values = ", ".join(json.dumps(fid) for fid in cleaned)
-            expr = f"file_id in [{values}]"
         rpc_timeout = self._live_config().rpc_timeout
-        self._run_with_collection(lambda col: col.delete(expr, timeout=rpc_timeout))
+        for start in range(0, len(cleaned), _DELETE_BATCH_SIZE):
+            batch = cleaned[start : start + _DELETE_BATCH_SIZE]
+            if len(batch) == 1:
+                expr = f"file_id == {json.dumps(batch[0])}"
+            else:
+                values = ", ".join(json.dumps(fid) for fid in batch)
+                expr = f"file_id in [{values}]"
+            self._run_with_collection(lambda col, e=expr: col.delete(e, timeout=rpc_timeout))
         logger.info("Milvus 批量删除 {} 个文件的所有记录", len(cleaned))
+
+    def query_file_vectors(
+        self,
+        file_id: str,
+        output_fields: List[str],
+        *,
+        batch_size: int = 1000,
+        limit: Optional[int] = None,
+    ) -> tuple[List[Dict[str, Any]], bool]:
+        """按 file_id 迭代拉取子块向量，超 limit 时立即停拉并关闭迭代器。"""
+        collection = self.ensure_collection()
+        rpc_timeout = self._live_config().rpc_timeout
+        kwargs: Dict[str, Any] = {
+            "batch_size": batch_size,
+            "expr": f'file_id == {json.dumps(str(file_id))}',
+            "output_fields": output_fields,
+        }
+        if _supports_kwarg(collection.query_iterator, "timeout"):
+            kwargs["timeout"] = rpc_timeout
+        iterator = collection.query_iterator(**kwargs)
+        rows: List[Dict[str, Any]] = []
+        exceeded = False
+        try:
+            while True:
+                batch = iterator.next()
+                if not batch:
+                    break
+                if limit is not None and len(rows) + len(batch) > limit:
+                    rows.clear()
+                    exceeded = True
+                    break
+                rows.extend(batch)
+            return rows, exceeded
+        finally:
+            close = getattr(iterator, "close", None)
+            if close is not None:
+                close()
+
+    def close(self) -> None:
+        """断开底层 Milvus 连接并清空集合缓存。"""
+        with self._get_lock():
+            self._collection = None
+            self._connected_keepalive = None
+            self._needs_reconnect = False
+            try:
+                connections.disconnect("default")
+            except Exception as exc:
+                logger.warning("断开 Milvus 连接时出现异常: {}", exc)
+
+    # ── 异步接口（统一派发至有界专用线程池 milvus-io）──────────────────────
+
+    async def aconnect(self) -> None:
+        await run_in_milvus_executor(self.connect)
+
+    async def aensure_collection(
+        self,
+        embedding_dim: Optional[int] = None,
+        force_refresh: bool = False,
+    ) -> Collection:
+        return await run_in_milvus_executor(
+            self.ensure_collection,
+            embedding_dim=embedding_dim,
+            force_refresh=force_refresh,
+        )
+
+    async def ainsert(self, data: List[Dict[str, Any]]) -> None:
+        await run_in_milvus_executor(self.insert, data)
+
+    async def asearch(
+        self,
+        query_vector: List[float],
+        top_k: int = 10,
+        file_id: Optional[str] = None,
+        score_threshold: Optional[float] = None,
+        nprobe: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        return await run_in_milvus_executor(
+            self.search,
+            query_vector=query_vector,
+            top_k=top_k,
+            file_id=file_id,
+            score_threshold=score_threshold,
+            nprobe=nprobe,
+        )
+
+    async def asearch_candidates(
+        self,
+        query_vector: List[float],
+        file_id: Optional[str] = None,
+        score_threshold: Optional[float] = None,
+        score_ratio: float = 0.0,
+        batch_size: int = 1000,
+        nprobe: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        return await run_in_milvus_executor(
+            self.search_candidates,
+            query_vector=query_vector,
+            file_id=file_id,
+            score_threshold=score_threshold,
+            score_ratio=score_ratio,
+            batch_size=batch_size,
+            nprobe=nprobe,
+        )
+
+    async def adelete_by_file_id(self, file_id: str) -> None:
+        await run_in_milvus_executor(self.delete_by_file_id, file_id)
+
+    async def adelete_by_file_ids(self, file_ids: List[str]) -> None:
+        await run_in_milvus_executor(self.delete_by_file_ids, file_ids)
+
+    async def aquery_file_vectors(
+        self,
+        file_id: str,
+        output_fields: List[str],
+        *,
+        batch_size: int = 1000,
+        limit: Optional[int] = None,
+    ) -> tuple[List[Dict[str, Any]], bool]:
+        return await run_in_milvus_executor(
+            self.query_file_vectors,
+            file_id,
+            output_fields,
+            batch_size=batch_size,
+            limit=limit,
+        )
 
 
 _singleton: Optional["MilvusClient"] = None
@@ -575,3 +810,25 @@ def get_milvus_client() -> "MilvusClient":
         client.ensure_collection()
         _singleton = client
         return _singleton
+
+
+async def aget_milvus_client() -> "MilvusClient":
+    """异步获取进程级 Milvus 单例（冷启动建连与 ensure_collection 走专用线程池）。"""
+    if _singleton is not None:
+        return _singleton
+    return await run_in_milvus_executor(get_milvus_client)
+
+
+async def close_milvus_client() -> None:
+    """停机安全关闭 Milvus 单例连接与专用有界线程池（供 app.py lifespan 调用）。"""
+    global _singleton
+    with _singleton_lock:
+        client = _singleton
+        _singleton = None
+    try:
+        if client is not None:
+            client.close()
+    except Exception as exc:
+        logger.warning("关闭 Milvus 客户端连接失败: {}", exc)
+    finally:
+        shutdown_milvus_executor()

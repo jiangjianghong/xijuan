@@ -54,7 +54,7 @@ from utils.concurrency import (
 from utils.errors import format_exception
 from utils.llm_client import chat_completion, chat_completion_stream_events, get_embeddings
 from utils.empty_retry import retry_empty, retry_empty_stream, mark_retry_failure, retry_failure_boundary
-from utils.milvus_client import get_milvus_client
+from utils.milvus_client import get_milvus_client, run_in_milvus_executor
 from utils.rerank_client import RerankNotConfiguredError, rerank_indices
 from utils.page_mapping import (
     build_page_projection,
@@ -2056,19 +2056,30 @@ async def _search_vector_db_ann(
     ann_nprobe = max(64, int(getattr(milvus_cfg, "ann_nprobe", 64)))
     parent_map = parents if parents is not None else (index.parents if index is not None else {})
 
-    client = get_milvus_client()
-    search_accepts_nprobe = _supports_kwarg(client.search, "nprobe")
+    client = await run_in_milvus_executor(get_milvus_client)
+    asearch = getattr(client, "asearch", None)
+    asearch_candidates = getattr(client, "asearch_candidates", None)
+    search_target = asearch if callable(asearch) else client.search
+    search_accepts_nprobe = _supports_kwarg(search_target, "nprobe")
 
     results: List[Dict[str, Any]] = []
     for keyword, vector in zip(query_texts, vectors):
         if candidate_only:
-            raw_hits = await asyncio.to_thread(
-                client.search_candidates,
-                query_vector=vector,
-                file_id=file_id,
-                score_threshold=score_threshold,
-                score_ratio=score_ratio,
-            )
+            if callable(asearch_candidates):
+                raw_hits = await asearch_candidates(
+                    query_vector=vector,
+                    file_id=file_id,
+                    score_threshold=score_threshold,
+                    score_ratio=score_ratio,
+                )
+            else:
+                raw_hits = await run_in_milvus_executor(
+                    client.search_candidates,
+                    query_vector=vector,
+                    file_id=file_id,
+                    score_threshold=score_threshold,
+                    score_ratio=score_ratio,
+                )
             ranked = _rank_ann_parent_hits(
                 raw_hits,
                 parent_map,
@@ -2085,7 +2096,10 @@ async def _search_vector_db_ann(
             }
             if search_accepts_nprobe:
                 search_kwargs["nprobe"] = ann_nprobe
-            raw_hits = await asyncio.to_thread(client.search, **search_kwargs)
+            if callable(asearch):
+                raw_hits = await asearch(**search_kwargs)
+            else:
+                raw_hits = await run_in_milvus_executor(client.search, **search_kwargs)
             ranked = _rank_ann_parent_hits(
                 raw_hits,
                 parent_map,
