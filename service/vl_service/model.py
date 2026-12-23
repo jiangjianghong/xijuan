@@ -10,6 +10,11 @@ from service.vl_service._common import (
     build_image_messages,
     parse_vl_json_response,
 )
+from utils.empty_retry import (
+    MAX_VL_EMPTY_RETRY_COUNT,
+    mark_retry_failure,
+    run_with_empty_retry,
+)
 from utils.pdf_process_pool import (
     resolve_pdf_path,
     run_pdf_task,
@@ -28,6 +33,7 @@ async def vl_model_extract(
     max_pages: int | None = None,
     max_pixels: int = 4_000_000,
     capture_final_prompt: bool = False,
+    empty_retry_count: int = 0,
 ) -> tuple[str, str, dict[str, Any]]:
     """VL 全量抽取：渲染 page_range 页 → 一次调 VL → 先产出 reason 再产出 value。
 
@@ -81,10 +87,23 @@ async def vl_model_extract(
         system_prompt=vl_system_prompt,
     )
 
-    resp = await vl_chat(messages)
-    raw = (resp.get("choices", [{}])[0].get("message", {}).get("content") or "").strip()
-    usage = resp.get("usage") or {}
-    refs["vl_total_tokens"] = usage.get("total_tokens", 0)
+    # 仅对最终 VL 推理及 JSON 解析做空值重试，不重跑 PDF 页图渲染。
+    async def _infer_once() -> tuple[str, str]:
+        try:
+            resp = await vl_chat(messages)
+        except Exception:
+            mark_retry_failure()
+            raise
+        raw = (resp.get("choices", [{}])[0].get("message", {}).get("content") or "").strip()
+        usage = resp.get("usage") or {}
+        refs["vl_total_tokens"] += usage.get("total_tokens", 0)
+        return parse_vl_json_response(raw)
 
-    value, reason = parse_vl_json_response(raw)
+    value, reason = await run_with_empty_retry(
+        None,
+        _infer_once,
+        budget_override=empty_retry_count,
+        max_retries=MAX_VL_EMPTY_RETRY_COUNT,
+        timeout_fallback=lambda: ("", "VL 空值重试超过总超时预算"),
+    )
     return value, reason, refs

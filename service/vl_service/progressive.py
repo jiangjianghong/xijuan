@@ -11,6 +11,11 @@ from service.vl_service._common import (
     parse_vl_json_response,
 )
 from service.vl_service._defaults import DEFAULT_BATCH_PROMPT
+from utils.empty_retry import (
+    MAX_VL_EMPTY_RETRY_COUNT,
+    mark_retry_failure,
+    run_with_empty_retry,
+)
 from utils.pdf_process_pool import (
     resolve_pdf_path,
     run_pdf_task,
@@ -50,6 +55,7 @@ async def vl_progressive_extract(
     batch_prompt_template: str | None = None,
     progress_cb: Callable[[dict], Awaitable[None]] | None = None,
     capture_final_prompt: bool = False,
+    empty_retry_count: int = 0,
 ) -> tuple[str, str, dict[str, Any]]:
     """VL 逐批扫描 + 最后一次文本聚合。
 
@@ -161,10 +167,23 @@ async def vl_progressive_extract(
     final_messages = build_image_messages(
         prompt=final_prompt, b64_images=[], system_prompt=vl_system_prompt
     )
-    resp = await vl_chat(final_messages)
-    raw = (resp.get("choices", [{}])[0].get("message", {}).get("content") or "").strip()
-    usage = resp.get("usage") or {}
-    refs["vl_total_tokens"] += usage.get("total_tokens", 0)
+    # 仅对最终文本聚合推理做空值重试，不重跑逐批页面扫描与渲染。
+    async def _infer_once() -> tuple[str, str]:
+        try:
+            resp = await vl_chat(final_messages)
+        except Exception:
+            mark_retry_failure()
+            raise
+        raw = (resp.get("choices", [{}])[0].get("message", {}).get("content") or "").strip()
+        usage = resp.get("usage") or {}
+        refs["vl_total_tokens"] += usage.get("total_tokens", 0)
+        return parse_vl_json_response(raw)
 
-    value, reason = parse_vl_json_response(raw)
+    value, reason = await run_with_empty_retry(
+        None,
+        _infer_once,
+        budget_override=empty_retry_count,
+        max_retries=MAX_VL_EMPTY_RETRY_COUNT,
+        timeout_fallback=lambda: ("", "VL 空值重试超过总超时预算"),
+    )
     return value, reason, refs

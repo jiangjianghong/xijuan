@@ -53,7 +53,18 @@ from utils.concurrency import (
 )
 from utils.errors import format_exception
 from utils.llm_client import chat_completion, chat_completion_stream_events, get_embeddings
-from utils.empty_retry import retry_empty, retry_empty_stream, mark_retry_failure, retry_failure_boundary
+from utils.empty_retry import (
+    DEFAULT_EMPTY_RETRY_BACKOFF_BASE,
+    DEFAULT_EMPTY_RETRY_TOTAL_TIMEOUT_SECONDS,
+    MAX_VL_EMPTY_RETRY_COUNT,
+    empty_retry_scope,
+    is_empty_value,
+    mark_retry_failure,
+    retry_backoff_delay,
+    retry_budget,
+    retry_failure_boundary,
+    run_with_empty_retry,
+)
 from utils.milvus_client import get_milvus_client, run_in_milvus_executor
 from utils.rerank_client import RerankNotConfiguredError, rerank_indices
 from utils.page_mapping import (
@@ -2297,16 +2308,19 @@ async def _extract_page_field(
     page_range_raw = (search_config or {}).get("page_range", "")
     parsed = _parse_page_range(page_range_raw)
     if not parsed:
+        mark_retry_failure(reason="deterministic_empty")
         return "", f"page_range 配置非法：{page_range_raw!r}", None, []
     start_page, end_page = parsed
 
     max_length = (search_config or {}).get("max_length", _DEFAULT_PAGE_MAX_LENGTH)
     if not isinstance(max_length, int) or max_length <= 0:
+        mark_retry_failure(reason="deterministic_empty")
         return "", f"max_length 配置非法：{max_length!r}", None, []
 
     if page_projection is not None:
         projected_pages = select_page_projection(page_projection, start_page, end_page)
         if not projected_pages:
+            mark_retry_failure(reason="deterministic_empty")
             return "", f"页码区间 {start_page}-{end_page} 无可提取文本", None, []
 
         page_refs: List[Dict[str, Any]] = []
@@ -2391,6 +2405,7 @@ async def _extract_page_field(
         else:
             # 无 page_mapping 或未知前导区：回退整片切法（不逐页标注）。
             if not legacy_sliced["ok"]:
+                mark_retry_failure(reason="deterministic_empty")
                 return "", legacy_sliced["reason"], None, []
             legacy_ref: Dict[str, Any] = {
                 "type": "page",
@@ -2417,6 +2432,7 @@ async def _extract_page_field(
     prompt_template = field.text_extract_prompt or ""
     if not validate_prompt_has_placeholder(prompt_template):
         logger.warning("字段 {} 的 text_extract_prompt 缺少占位符", field.field_id)
+        mark_retry_failure(reason="deterministic_empty")
         return "", "", None, []
 
     system_prompt = (field.text_system_prompt or "").strip()
@@ -2434,21 +2450,51 @@ async def _extract_page_field(
     llm_input = replace_search_result_placeholders(prompt_template, results_text_by_label)
     llm_input += JSON_OUTPUT_INSTRUCTION
 
-    try:
-        if system_prompt:
-            messages = [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": llm_input},
-            ]
-            response = await chat_completion("", messages=messages)
-        else:
-            response = await chat_completion(llm_input)
-        value, reason, model_pages = parse_llm_json_response(response)
-        return value, reason, source_refs, model_pages
-    except Exception as e:
-        logger.error("LLM 文本提取失败 (page): {}", e)
-        mark_retry_failure()
-        return "", "", None, []
+    return await _invoke_text_llm_with_empty_retry(
+        field,
+        llm_input=llm_input,
+        system_prompt=system_prompt,
+        source_refs=source_refs,
+        error_label="LLM 文本提取失败 (page)",
+    )
+
+
+async def _invoke_text_llm_with_empty_retry(
+    field: ExtractionField,
+    *,
+    llm_input: str,
+    system_prompt: str,
+    source_refs: Dict[str, Any],
+    error_label: str,
+) -> Tuple[str, str, Optional[Dict], List[int]]:
+    """仅对最终 LLM 推理及 JSON 解析执行空值重试，不重跑前置检索/匹配/渲染。"""
+    messages = (
+        [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": llm_input},
+        ]
+        if system_prompt
+        else None
+    )
+
+    async def _call_once() -> Tuple[str, str, Optional[Dict], List[int]]:
+        try:
+            if messages:
+                response = await chat_completion("", messages=messages)
+            else:
+                response = await chat_completion(llm_input)
+            value, reason, model_pages = parse_llm_json_response(response)
+            return value, reason, source_refs, model_pages
+        except Exception as e:
+            logger.error("{}: {}", error_label, e)
+            mark_retry_failure()
+            return "", "", None, []
+
+    return await run_with_empty_retry(
+        field,
+        _call_once,
+        timeout_fallback=lambda: ("", f"{error_label}: 空值重试超过总超时预算", None, []),
+    )
 
 
 def _build_table_source_refs(
@@ -2628,7 +2674,6 @@ async def _rerank_text_candidates(
 
 
 @with_field_extra_params("extraction")
-@retry_empty
 async def extract_table_field(
     file_id: str, field: ExtractionField, snapshot: "FileExtractionSnapshot"
 ) -> Tuple[str, str, Optional[Dict], List[int]]:
@@ -2646,6 +2691,7 @@ async def extract_table_field(
     tables = snapshot.tables
 
     if not tables:
+        mark_retry_failure(reason="deterministic_empty")
         return "", "", None, []
 
     # 4 种表格匹配方式，使用 table_match_keywords 做匹配
@@ -2711,6 +2757,7 @@ async def extract_table_field(
     )
 
     if not matched_tables:
+        mark_retry_failure(reason="deterministic_empty")
         return "", "", None, []
 
     # 使用用户指定的表名作为统一 label
@@ -2731,6 +2778,7 @@ async def extract_table_field(
     prompt_template = field.table_extract_prompt or ""
     if not validate_prompt_has_placeholder(prompt_template):
         logger.warning("字段 {} 的 table_extract_prompt 缺少占位符", field.field_id)
+        mark_retry_failure(reason="deterministic_empty")
         return "", "", None, []
 
     system_prompt = (field.table_system_prompt or "").strip()
@@ -2748,22 +2796,14 @@ async def extract_table_field(
     llm_input = replace_search_result_placeholders(prompt_template, results_text_by_label)
     llm_input += JSON_OUTPUT_INSTRUCTION
 
-    # 调用 LLM 提取
-    try:
-        if system_prompt:
-            messages = [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": llm_input},
-            ]
-            response = await chat_completion("", messages=messages)
-        else:
-            response = await chat_completion(llm_input)
-        value, reason, model_pages = parse_llm_json_response(response)
-        return value, reason, source_refs, model_pages
-    except Exception as e:
-        logger.error("LLM 表格提取失败: {}", e)
-        mark_retry_failure()
-        return "", "", None, []
+    # 仅对最终 LLM 推理及 JSON 解析做空值重试，不重跑表格匹配与重排。
+    return await _invoke_text_llm_with_empty_retry(
+        field,
+        llm_input=llm_input,
+        system_prompt=system_prompt,
+        source_refs=source_refs,
+        error_label="LLM 表格提取失败",
+    )
 
 
 # 各检索类型结果中"原文片段"的字段名
@@ -2861,7 +2901,6 @@ def _build_text_source_refs(
 
 
 @with_field_extra_params("extraction")
-@retry_empty
 async def extract_text_field(
     file_id: str, field: ExtractionField, snapshot: "FileExtractionSnapshot"
 ) -> Tuple[str, str, Optional[Dict], List[int]]:
@@ -2878,6 +2917,7 @@ async def extract_text_field(
     """
     content = snapshot.content
     if not content:
+        mark_retry_failure(reason="deterministic_empty")
         return "", "", None, []
 
     page_mapping = snapshot.page_mapping
@@ -2932,6 +2972,7 @@ async def extract_text_field(
     )
 
     if not search_results:
+        mark_retry_failure(reason="deterministic_empty")
         return "", "", None, []
 
     source_refs, results_text_by_label = _build_text_source_refs(
@@ -2946,6 +2987,7 @@ async def extract_text_field(
     prompt_template = field.text_extract_prompt or ""
     if not validate_prompt_has_placeholder(prompt_template):
         logger.warning("字段 {} 的 text_extract_prompt 缺少占位符", field.field_id)
+        mark_retry_failure(reason="deterministic_empty")
         return "", "", None, []
 
     system_prompt = (field.text_system_prompt or "").strip()
@@ -2963,26 +3005,17 @@ async def extract_text_field(
     llm_input = replace_search_result_placeholders(prompt_template, results_text_by_label)
     llm_input += JSON_OUTPUT_INSTRUCTION
 
-    # 调用 LLM 提取
-    try:
-        if system_prompt:
-            messages = [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": llm_input},
-            ]
-            response = await chat_completion("", messages=messages)
-        else:
-            response = await chat_completion(llm_input)
-        value, reason, model_pages = parse_llm_json_response(response)
-        return value, reason, source_refs, model_pages
-    except Exception as e:
-        logger.error("LLM 文本提取失败: {}", e)
-        mark_retry_failure()
-        return "", "", None, []
+    # 仅对最终 LLM 推理及 JSON 解析做空值重试，不重跑 Embedding/ANN/BM25/Rerank。
+    return await _invoke_text_llm_with_empty_retry(
+        field,
+        llm_input=llm_input,
+        system_prompt=system_prompt,
+        source_refs=source_refs,
+        error_label="LLM 文本提取失败",
+    )
 
 
 @with_field_extra_params("extraction")
-@retry_empty
 async def extract_vl_field(
     file_id: str,
     field: ExtractionField,
@@ -2998,14 +3031,14 @@ async def extract_vl_field(
     """
     pdf_file = vl_client.pdf_path(file_id)
     if not pdf_file.exists():
+        mark_retry_failure()
         return "", "PDF 原始文件不存在，无法 VL 抽取", None, []
-
-
 
     cfg = field.vl_config or {}
     fixed_vl_prompt = append_reason_first_output_instruction(field.vl_extract_prompt or "")
     method = field.vl_method
     default_max_pixels = resolve_model_config(get_config()).vl_model.default_max_pixels
+    vl_retry_count = retry_budget(field, max_retries=MAX_VL_EMPTY_RETRY_COUNT)
 
     try:
         page_range = cfg.get("page_range", "all")
@@ -3019,6 +3052,7 @@ async def extract_vl_field(
                 max_pages=max_pages,
                 max_pixels=cfg.get("max_pixels", default_max_pixels),
                 capture_final_prompt=capture_final_prompt,
+                empty_retry_count=vl_retry_count,
             )
         elif method == "vl_progressive":
             value, reason, refs = await vl_service.vl_progressive_extract(
@@ -3032,6 +3066,7 @@ async def extract_vl_field(
                 max_pixels=cfg.get("max_pixels", default_max_pixels),
                 batch_prompt_template=cfg.get("batch_prompt_template"),
                 capture_final_prompt=capture_final_prompt,
+                empty_retry_count=vl_retry_count,
             )
         elif method == "vl_locate":
             value, reason, refs = await vl_service.vl_locate_extract(
@@ -3050,8 +3085,10 @@ async def extract_vl_field(
                 max_pixels=cfg.get("max_pixels", default_max_pixels),
                 locate_prompt_template=cfg.get("locate_prompt_template"),
                 capture_final_prompt=capture_final_prompt,
+                empty_retry_count=vl_retry_count,
             )
         else:
+            mark_retry_failure()
             return "", f"未知 vl_method={method}", None, []
     except Exception as e:
         logger.error("VL 抽取失败 file_id={} method={} error={}", file_id, method, e)
@@ -3077,15 +3114,18 @@ async def _vl_field_extraction_stream(
 
     pdf_file = vl_client.pdf_path(file_id)
     if not pdf_file.exists():
+        mark_retry_failure()
         yield {"event": "error", "data": {"step": "pdf_load", "message": "PDF 原始文件不存在"}}
         return
 
     try:
         total_pages = await run_pdf_task(worker_get_page_count, str(pdf_file))
     except OSError as e:
+        mark_retry_failure()
         yield {"event": "error", "data": {"step": "pdf_load", "message": f"PDF 读取失败: {e}"}}
         return
     except Exception as e:
+        mark_retry_failure()
         yield {"event": "error", "data": {"step": "pdf_load", "message": f"PDF 打开失败: {e}"}}
         return
 
@@ -3093,6 +3133,7 @@ async def _vl_field_extraction_stream(
     fixed_vl_prompt = append_reason_first_output_instruction(field.vl_extract_prompt or "")
     default_max_pixels = resolve_model_config(get_config()).vl_model.default_max_pixels
     method = field.vl_method
+    vl_retry_count = retry_budget(field, max_retries=MAX_VL_EMPTY_RETRY_COUNT)
     page_range = cfg.get("page_range", "all")
     max_pages = cfg.get("max_pages")
     target_pages_0idx, pages_capped = vl_client.resolve_target_pages(
@@ -3129,6 +3170,7 @@ async def _vl_field_extraction_stream(
                     max_pages=max_pages,
                     max_pixels=cfg.get("max_pixels", default_max_pixels),
                     capture_final_prompt=True,
+                    empty_retry_count=vl_retry_count,
                 )
             elif method == "vl_progressive":
                 return await vl_service.vl_progressive_extract(
@@ -3143,6 +3185,7 @@ async def _vl_field_extraction_stream(
                     batch_prompt_template=cfg.get("batch_prompt_template"),
                     progress_cb=progress_cb,
                     capture_final_prompt=True,
+                    empty_retry_count=vl_retry_count,
                 )
             elif method == "vl_locate":
                 return await vl_service.vl_locate_extract(
@@ -3162,6 +3205,7 @@ async def _vl_field_extraction_stream(
                     locate_prompt_template=cfg.get("locate_prompt_template"),
                     progress_cb=progress_cb,
                     capture_final_prompt=True,
+                    empty_retry_count=vl_retry_count,
                 )
             else:
                 raise ValueError(f"未知 vl_method={method}")
@@ -3394,7 +3438,6 @@ async def _hybrid_run_search_item(
 
 
 @with_field_extra_params("extraction")
-@retry_empty
 async def extract_hybrid_field(
     file_id: str, field: ExtractionField, snapshot: "FileExtractionSnapshot",
     *, debug_events: Optional[List[Dict[str, Any]]] = None,
@@ -3439,6 +3482,8 @@ async def _hybrid_extract_evidence(
 ) -> AsyncIterator[Dict[str, Any]]:
     """统一证据注入和模型请求，事件中的提示词就是实际请求内容。"""
     if not evidence or _is_llm_disabled(field):
+        if not evidence:
+            mark_retry_failure(reason="deterministic_empty")
         refs["_texts"] = {"混合检索结果": evidence} if evidence else {}
         yield _hybrid_search_event(refs)
         yield _hybrid_result_event(evidence, NO_LLM_REASON if evidence else "", refs, [])
@@ -3459,40 +3504,117 @@ async def _hybrid_extract_evidence(
     yield _hybrid_search_event(refs)
     user_prompt = replace_search_result_placeholders(prompt, refs["_texts"]) + JSON_OUTPUT_INSTRUCTION
     yield {"event": "prompt", "data": {"system_prompt": system_prompt, "user_prompt": user_prompt}}
-    try:
-        parts = []
-        if system_prompt:
-            messages = [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ]
-        else:
-            messages = None
-        if capture_debug:
-            async with aclosing(
-                chat_completion_stream_events(
+    messages = (
+        [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+        if system_prompt
+        else None
+    )
+
+    # 仅对最终 LLM 推理及 JSON 解析执行空值重试，不重跑前置检索/VL 通道。
+    budget = retry_budget(field)
+    loop = asyncio.get_running_loop()
+    deadline = (
+        loop.time() + DEFAULT_EMPTY_RETRY_TOTAL_TIMEOUT_SECONDS
+        if budget
+        else None
+    )
+    last_value, last_reason, last_pages = "", "", []
+    has_result = False
+    timed_out = False
+
+    for attempt in range(budget + 1):
+        state = {"failed": False, "stop_retry": False}
+        try:
+            if capture_debug:
+                parts: List[str] = []
+                stream = chat_completion_stream_events(
                     "" if messages else user_prompt, messages=messages
                 )
-            ) as stream:
-                async for part in stream:
-                    if part["type"] == "reasoning":
-                        yield {"event": "llm_reasoning_delta", "data": {"content": part["content"]}}
+                async with aclosing(stream):
+                    while True:
+                        try:
+                            with empty_retry_scope(attempt, state):
+                                if deadline is not None:
+                                    async with asyncio.timeout_at(deadline):
+                                        part = await anext(stream)
+                                else:
+                                    part = await anext(stream)
+                        except StopAsyncIteration:
+                            break
+                        if part["type"] == "reasoning":
+                            yield {"event": "llm_reasoning_delta", "data": {"content": part["content"]}}
+                        else:
+                            parts.append(part["content"])
+                            yield {"event": "llm_delta", "data": {"content": part["content"]}}
+                response = "".join(parts)
+            else:
+                with empty_retry_scope(attempt, state):
+                    if deadline is not None:
+                        async with asyncio.timeout_at(deadline):
+                            if messages:
+                                response = await chat_completion("", messages=messages)
+                            else:
+                                response = await chat_completion(user_prompt)
+                    elif messages:
+                        response = await chat_completion("", messages=messages)
                     else:
-                        parts.append(part["content"])
-                        yield {"event": "llm_delta", "data": {"content": part["content"]}}
-            response = "".join(parts)
-        elif messages:
-            response = await chat_completion("", messages=messages)
-        else:
-            response = await chat_completion(user_prompt)
-        yield {"event": "llm_response", "data": {"raw_response": response}}
-        value, reason, pages = parse_llm_json_response(response)
-    except Exception as exc:
-        logger.error("混合检索 LLM 提取失败: {}", exc)
-        mark_retry_failure()
-        # 模型请求失败必须让字段失败，不能保留真实引用后伪装成有效空结果。
-        raise
-    yield _hybrid_result_event(value, reason, refs, pages)
+                        response = await chat_completion(user_prompt)
+            yield {"event": "llm_response", "data": {"raw_response": response}}
+            value, reason, pages = parse_llm_json_response(response)
+            last_value, last_reason, last_pages = value, reason, pages
+            has_result = True
+        except TimeoutError:
+            if has_result:
+                timed_out = True
+                break
+            logger.error("混合检索 LLM 提取超过总超时预算: {}s", DEFAULT_EMPTY_RETRY_TOTAL_TIMEOUT_SECONDS)
+            mark_retry_failure()
+            raise
+        except Exception as exc:
+            logger.error("混合检索 LLM 提取失败: {}", exc)
+            mark_retry_failure()
+            # 模型请求失败必须让字段失败，不能保留真实引用后伪装成有效空结果。
+            raise
+
+        if (
+            state["failed"]
+            or state.get("stop_retry")
+            or not is_empty_value(value)
+            or attempt >= budget
+        ):
+            break
+
+        if deadline is not None and loop.time() >= deadline:
+            timed_out = True
+            break
+
+        delay = retry_backoff_delay(attempt + 1, DEFAULT_EMPTY_RETRY_BACKOFF_BASE)
+        logger.info(
+            "字段空值重试(hybrid): field_id={}, retry={}/{}, backoff={:.3f}s",
+            getattr(field, "field_id", None), attempt + 1, budget, delay,
+        )
+        if capture_debug:
+            yield {"event": "retry", "data": {"attempt": attempt + 1, "total": budget}}
+        if delay > 0:
+            try:
+                if deadline is not None:
+                    async with asyncio.timeout_at(deadline):
+                        await asyncio.sleep(delay)
+                else:
+                    await asyncio.sleep(delay)
+            except TimeoutError:
+                timed_out = True
+                break
+
+    if timed_out:
+        logger.warning(
+            "混合检索空值重试超过总超时预算: field_id={}, timeout={}s",
+            getattr(field, "field_id", None), DEFAULT_EMPTY_RETRY_TOTAL_TIMEOUT_SECONDS,
+        )
+    yield _hybrid_result_event(last_value, last_reason, refs, last_pages)
 
 
 async def _iter_hybrid_extraction(
@@ -4333,7 +4455,6 @@ async def run_extraction_stream(
 
 
 @with_field_extra_params("extraction")
-@retry_empty_stream
 @with_model_config
 async def test_field_extraction_stream(
     file_id: str, field: ExtractionField, session: AsyncSession
@@ -4734,43 +4855,123 @@ async def test_field_extraction_stream(
             yield {"event": "error", "data": {"message": f"提示词构建失败: {str(e)}"}}
             return
 
-        # ── Step 3: 调用 LLM ──────────────────────────────────
-        try:
-            parts = []
-            if system_prompt:
-                messages = [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ]
-            else:
-                messages = None
-            async with aclosing(
-                chat_completion_stream_events(
+        # ── Step 3 & 4: 调用 LLM + 解析结果（空值重试仅下沉到此层） ──
+        no_hit = (source_type == "table" and not matched_tables) or (
+            source_type != "table" and not results_by_label
+        )
+        if no_hit:
+            mark_retry_failure(reason="deterministic_empty")
+        budget = 0 if no_hit else retry_budget(field)
+        loop = asyncio.get_running_loop()
+        deadline = (
+            loop.time() + DEFAULT_EMPTY_RETRY_TOTAL_TIMEOUT_SECONDS
+            if budget
+            else None
+        )
+        messages = (
+            [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ]
+            if system_prompt
+            else None
+        )
+        last_result: Optional[Tuple[str, str, List[int]]] = None
+
+        for attempt in range(budget + 1):
+            state = {"failed": False, "stop_retry": False}
+            try:
+                parts: List[str] = []
+                stream = chat_completion_stream_events(
                     "" if messages else user_prompt, messages=messages
                 )
-            ) as stream:
-                async for part in stream:
-                    if part["type"] == "reasoning":
-                        yield {"event": "llm_reasoning_delta", "data": {"content": part["content"]}}
+                async with aclosing(stream):
+                    while True:
+                        # 不跨 yield 持有 ContextVar 或 timeout。
+                        try:
+                            with empty_retry_scope(attempt, state):
+                                if deadline is not None:
+                                    async with asyncio.timeout_at(deadline):
+                                        part = await anext(stream)
+                                else:
+                                    part = await anext(stream)
+                        except StopAsyncIteration:
+                            break
+                        if part["type"] == "reasoning":
+                            yield {"event": "llm_reasoning_delta", "data": {"content": part["content"]}}
+                        else:
+                            parts.append(part["content"])
+                            yield {"event": "llm_delta", "data": {"content": part["content"]}}
+                raw_response = "".join(parts)
+
+                yield {
+                    "event": "llm_response",
+                    "data": {"raw_response": raw_response},
+                }
+
+            except TimeoutError:
+                if last_result is not None:
+                    logger.warning(
+                        "调试流空值重试超过总超时预算: field_id={}, timeout={}s",
+                        getattr(field, "field_id", None),
+                        DEFAULT_EMPTY_RETRY_TOTAL_TIMEOUT_SECONDS,
+                    )
+                    break
+                logger.error("调试 LLM 调用超时: {}s", DEFAULT_EMPTY_RETRY_TOTAL_TIMEOUT_SECONDS)
+                yield {"event": "error", "data": {"message": "LLM 调用超时"}}
+                return
+            except Exception as e:
+                logger.error("调试 LLM 调用失败: {}", e)
+                yield {"event": "error", "data": {"message": f"LLM 调用失败: {str(e)}"}}
+                return
+
+            try:
+                value, reason, pages = parse_llm_json_response(raw_response)
+                last_result = (value, reason, pages)
+            except Exception as e:
+                logger.error("调试结果解析失败: {}", e)
+                yield {"event": "error", "data": {"message": f"结果解析失败: {str(e)}"}}
+                return
+
+            if (
+                state["failed"]
+                or state.get("stop_retry")
+                or not is_empty_value(value)
+                or attempt >= budget
+            ):
+                break
+
+            if deadline is not None and loop.time() >= deadline:
+                logger.warning(
+                    "调试流空值重试已达总超时预算: field_id={}, timeout={}s",
+                    getattr(field, "field_id", None),
+                    DEFAULT_EMPTY_RETRY_TOTAL_TIMEOUT_SECONDS,
+                )
+                break
+
+            delay = retry_backoff_delay(attempt + 1, DEFAULT_EMPTY_RETRY_BACKOFF_BASE)
+            logger.info(
+                "字段空值重试(debug_stream): field_id={}, retry={}/{}, backoff={:.3f}s",
+                getattr(field, "field_id", None), attempt + 1, budget, delay,
+            )
+            yield {"event": "retry", "data": {"attempt": attempt + 1, "total": budget}}
+            if delay > 0:
+                try:
+                    if deadline is not None:
+                        async with asyncio.timeout_at(deadline):
+                            await asyncio.sleep(delay)
                     else:
-                        parts.append(part["content"])
-                        yield {"event": "llm_delta", "data": {"content": part["content"]}}
-            raw_response = "".join(parts)
+                        await asyncio.sleep(delay)
+                except TimeoutError:
+                    logger.warning(
+                        "调试流空值重试退避期间超过总超时预算: field_id={}, timeout={}s",
+                        getattr(field, "field_id", None),
+                        DEFAULT_EMPTY_RETRY_TOTAL_TIMEOUT_SECONDS,
+                    )
+                    break
 
-            yield {
-                "event": "llm_response",
-                "data": {"raw_response": raw_response},
-            }
-
-        except Exception as e:
-            logger.error("调试 LLM 调用失败: {}", e)
-            yield {"event": "error", "data": {"message": f"LLM 调用失败: {str(e)}"}}
-            return
-
-        # ── Step 4: 解析结果 ──────────────────────────────────
-        try:
-            value, reason, pages = parse_llm_json_response(raw_response)
-
+        if last_result is not None:
+            value, reason, pages = last_result
             yield {
                 "event": "result",
                 "data": {
@@ -4779,11 +4980,6 @@ async def test_field_extraction_stream(
                     "pages": pages,
                 },
             }
-
-        except Exception as e:
-            logger.error("调试结果解析失败: {}", e)
-            yield {"event": "error", "data": {"message": f"结果解析失败: {str(e)}"}}
-            return
 
         # ── 完成 ──────────────────────────────────────────────
         yield {"event": "done", "data": {}}

@@ -16,6 +16,11 @@ from service.vl_service._common import (
     strip_think_tags,
 )
 from service.vl_service._defaults import DEFAULT_LOCATE_PROMPT
+from utils.empty_retry import (
+    MAX_VL_EMPTY_RETRY_COUNT,
+    mark_retry_failure,
+    run_with_empty_retry,
+)
 from utils.pdf_process_pool import (
     resolve_pdf_path,
     run_pdf_task,
@@ -44,6 +49,7 @@ async def vl_locate_extract(
     locate_prompt_template: str | None = None,
     progress_cb: Callable[[dict], Awaitable[None]] | None = None,
     capture_final_prompt: bool = False,
+    empty_retry_count: int = 0,
 ) -> tuple[str, str, dict[str, Any]]:
     """两轮 VL 抽取：缩略图网格并行定位 → 关键页高清提取。
 
@@ -180,11 +186,24 @@ async def vl_locate_extract(
         b64_images=b64_hires,
         system_prompt=vl_system_prompt,
     )
-    resp = await vl_chat(extract_messages)
-    raw = (resp.get("choices", [{}])[0].get("message", {}).get("content") or "").strip()
-    raw = strip_think_tags(raw)
-    usage = resp.get("usage") or {}
-    refs["vl_total_tokens"] += usage.get("total_tokens", 0)
+    # 仅对最终关键页 VL 推理做空值重试，不重跑缩略图网格定位与高清渲染。
+    async def _infer_once() -> tuple[str, str]:
+        try:
+            resp = await vl_chat(extract_messages)
+        except Exception:
+            mark_retry_failure()
+            raise
+        raw = (resp.get("choices", [{}])[0].get("message", {}).get("content") or "").strip()
+        raw = strip_think_tags(raw)
+        usage = resp.get("usage") or {}
+        refs["vl_total_tokens"] += usage.get("total_tokens", 0)
+        return parse_vl_json_response(raw)
 
-    value, reason = parse_vl_json_response(raw)
+    value, reason = await run_with_empty_retry(
+        None,
+        _infer_once,
+        budget_override=empty_retry_count,
+        max_retries=MAX_VL_EMPTY_RETRY_COUNT,
+        timeout_fallback=lambda: ("", "VL 空值重试超过总超时预算"),
+    )
     return value, reason, refs

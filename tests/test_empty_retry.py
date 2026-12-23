@@ -125,7 +125,7 @@ def test_json_null_is_empty_but_zero_and_false_are_not():
     assert parse_vl_json_response('{"value": null}')[0] == ""
 
 
-@pytest.mark.parametrize("count", [0, -1, 11, 1.5])
+@pytest.mark.parametrize("count", [0, -1, 6, 11, 1.5])
 def test_configuration_rejects_invalid_counts(count):
     from pydantic import ValidationError
     from model.schemas import ExtractionFieldCreate, ExportFieldItem
