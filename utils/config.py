@@ -101,6 +101,7 @@ class MineruConfig(BaseModel):
     submit_concurrency: int = Field(1, ge=1)
     coordinator_poll_seconds: float = Field(3.0, ge=1.0, le=30.0)
     pymupdf_queue_width: int = Field(4, ge=1)
+    fast_parse_fallback_action: Literal["warn_keep", "auto_mineru", "fail"] = "warn_keep"
     pdf_task_timeout: int = Field(180, ge=10)
     pdf_max_tasks_per_child: int = Field(50, ge=5)
     parse_timeout: int = Field(300, ge=1)

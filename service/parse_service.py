@@ -28,7 +28,10 @@ from service.mineru_client import (
     compute_mineru_task_fingerprint,
     parse_pdf,
 )
-from service.fast_parse_service import parse_pdf_fast_for_pipeline
+from service.fast_parse_service import (
+    FastParseFallbackRequiredError,
+    parse_pdf_fast_for_pipeline,
+)
 from service.stage_status import StaleRunError, assert_run_active, mark_file_failed
 from service.type_config_service import get_file_type_runtime_config, resolve_effective_parser
 from utils.config import get_config
@@ -36,6 +39,34 @@ from utils.concurrency import get_limiter
 from utils.pdf_process_pool import resolve_pdf_path, run_pdf_task, worker_fast_parse
 
 _ORIG_PARSE_PDF_FAST_FOR_PIPELINE = parse_pdf_fast_for_pipeline
+
+
+def _supports_kwarg(fn: Any, name: str) -> bool:
+    """检测目标函数是否接受指定关键字参数（兼容轻量测试替身）。"""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return name in sig.parameters or any(
+        param.kind == inspect.Parameter.VAR_KEYWORD
+        for param in sig.parameters.values()
+    )
+
+
+def _unpack_fast_parse_result(
+    result: tuple[Any, ...],
+) -> tuple[str, str, dict[str, Any], Optional[List[dict[str, Any]]]]:
+    """兼容旧三元组 (content, middle_json, gate) 与新四元组 (..., page_mapping)。"""
+    if len(result) == 4:
+        content, middle_json_str, gate, page_mapping = result
+        clean_mapping = (
+            page_mapping
+            if isinstance(page_mapping, list) and len(page_mapping) > 0
+            else None
+        )
+        return content, middle_json_str, gate, clean_mapping
+    content, middle_json_str, gate = result
+    return content, middle_json_str, gate, None
 
 
 # 连接在大字段写入期间断开时，客户端无法判断服务端是否已经提交。
@@ -359,14 +390,23 @@ async def parse_file(
     pdf_path: Optional[Path] = None,
     force_reparse: bool = False,
     return_parsed_middle: bool = False,
+    return_page_mapping: bool = False,
     defer_remote_polling: bool = False,
-) -> Tuple[str, str] | Tuple[str, str, Optional[dict]] | DeferredRemoteParsing:
+) -> (
+    Tuple[str, str]
+    | Tuple[str, str, Optional[dict]]
+    | Tuple[str, str, Optional[dict], Optional[List[dict[str, Any]]]]
+    | DeferredRemoteParsing
+):
     """调用 MinerU 或 PyMuPDF 解析文件，返回 Markdown 内容和 middle_json。
 
     支持传入 `pdf_path`（或直接把 `Path` 作为第二个参数传入）进行流式读盘解析，
     同时兼容旧调用方直接传入 `bytes`。
     当 `return_parsed_middle=True` 时，返回 `(content, middle_json_str, middle_json_obj)`
     以消除下游构建页码映射时的二次 `json.loads`。
+    当 `return_page_mapping=True` 时，返回四元组
+    `(content, middle_json_str, middle_json_obj, precomputed_page_mapping)`，
+    使快速解析产出的页码映射可直接被下游管线复用。
     """
     logger.info("开始解析文件: {}", file_id)
 
@@ -454,36 +494,113 @@ async def parse_file(
             )
 
         middle_json_obj: Optional[dict] = None
+        precomputed_page_mapping: Optional[List[dict[str, Any]]] = None
+        fallback_reason: Optional[str] = None
         if effective_parser == "pymupdf":
             pymupdf_cfg = get_config().mineru
+            fallback_action = (
+                getattr(pymupdf_cfg, "fast_parse_fallback_action", "warn_keep")
+                or "warn_keep"
+            )
             limiter = get_limiter("pymupdf_parse", pymupdf_cfg.pymupdf_queue_width)
             fast_source: bytes | Path = (
                 actual_pdf_path if actual_pdf_path is not None else (actual_bytes or b"")
             )
-            async with limiter.context({"file_id": file_id, "stage": "parsing"}):
-                if parse_pdf_fast_for_pipeline is not _ORIG_PARSE_PDF_FAST_FOR_PIPELINE:
-                    # 兼容单元测试直接 monkeypatch parse_service.parse_pdf_fast_for_pipeline
-                    content, middle_json_str, gate = await asyncio.to_thread(
-                        parse_pdf_fast_for_pipeline,
-                        fast_source,
-                        max_parse_pages=type_cfg.max_parse_pages,
-                    )
-                else:
-                    with resolve_pdf_path(fast_source) as fast_pdf_path:
-                        content, middle_json_str, gate = await run_pdf_task(
-                            worker_fast_parse,
-                            fast_pdf_path,
-                            {"max_parse_pages": type_cfg.max_parse_pages},
-                            timeout=pymupdf_cfg.pdf_task_timeout,
+            try:
+                async with limiter.context({"file_id": file_id, "stage": "parsing"}):
+                    if parse_pdf_fast_for_pipeline is not _ORIG_PARSE_PDF_FAST_FOR_PIPELINE:
+                        # 兼容单元测试直接 monkeypatch parse_service.parse_pdf_fast_for_pipeline
+                        fast_kwargs: dict[str, Any] = {
+                            "max_parse_pages": type_cfg.max_parse_pages,
+                        }
+                        if _supports_kwarg(parse_pdf_fast_for_pipeline, "fallback_action"):
+                            fast_kwargs["fallback_action"] = fallback_action
+                        if return_page_mapping and _supports_kwarg(
+                            parse_pdf_fast_for_pipeline, "return_page_mapping"
+                        ):
+                            fast_kwargs["return_page_mapping"] = True
+                        fast_res = await asyncio.to_thread(
+                            parse_pdf_fast_for_pipeline,
+                            fast_source,
+                            **fast_kwargs,
                         )
-            if gate.get("decision") in ("warn_mixed_image_tables", "fallback_mineru"):
-                logger.warning(
-                    "PyMuPDF 快速解析门控提示: file_id={}, decision={}, reason={}",
-                    file_id,
-                    gate.get("decision"),
-                    gate.get("reason"),
+                    else:
+                        with resolve_pdf_path(fast_source) as fast_pdf_path:
+                            fast_res = await run_pdf_task(
+                                worker_fast_parse,
+                                fast_pdf_path,
+                                {
+                                    "max_parse_pages": type_cfg.max_parse_pages,
+                                    "fallback_action": fallback_action,
+                                    "return_page_mapping": return_page_mapping,
+                                },
+                                timeout=pymupdf_cfg.pdf_task_timeout,
+                            )
+            except FastParseFallbackRequiredError as fb_exc:
+                # 此时已退出 pymupdf_parse async with 上下文，槽位必然已释放，避免双持槽位。
+                if fb_exc.action == "auto_mineru":
+                    fallback_reason = fb_exc.reason
+                else:
+                    raise
+            else:
+                content, middle_json_str, gate, precomputed_page_mapping = (
+                    _unpack_fast_parse_result(fast_res)
                 )
-        elif is_mineru_async and defer_remote_polling:
+                if gate.get("decision") == "warn_mixed_image_tables":
+                    logger.warning(
+                        "PyMuPDF 快速解析门控提示: file_id={}, decision={}, reason={}",
+                        file_id,
+                        gate.get("decision"),
+                        gate.get("reason"),
+                    )
+                elif gate.get("decision") == "fallback_mineru":
+                    # 兼容 monkeypatch 直接返回 fallback_mineru 的旧测试替身或 warn_keep 策略。
+                    if fallback_action == "auto_mineru":
+                        fallback_reason = str(gate.get("reason") or "门控判定回退 MinerU")
+                    elif fallback_action == "fail":
+                        raise FastParseFallbackRequiredError(
+                            str(gate.get("reason") or "门控判定回退 MinerU"),
+                            gate=gate,
+                            action="fail",
+                        )
+                    else:
+                        logger.warning(
+                            "PyMuPDF 快速解析门控提示 (warn_keep): file_id={}, decision={}, reason={}",
+                            file_id,
+                            gate.get("decision"),
+                            gate.get("reason"),
+                        )
+
+            if fallback_reason is not None:
+                effective_parser = "mineru"
+                is_mineru_async = (
+                    (getattr(cfg, "request_mode", "sync") or "sync").strip().lower() == "async"
+                )
+                precomputed_page_mapping = None
+                logger.warning(
+                    "PyMuPDF 快速解析门控触发 auto_mineru，已释放 pymupdf_parse 槽位并切换统一 MinerU 入口: "
+                    "file_id={}, reason={}",
+                    file_id,
+                    fallback_reason,
+                )
+                switch_conditions = [File.file_id == file_id]
+                if run_version is not None:
+                    switch_conditions.append(File.run_version == int(run_version))
+                switch_values: dict[str, Any] = {"parser": "mineru"}
+                if not is_mineru_async:
+                    switch_values["mineru_task_id"] = None
+                    switch_values["mineru_task_fingerprint"] = None
+                    switch_values["parsing_substage"] = None
+                elif not defer_remote_polling:
+                    switch_values["parsing_substage"] = None
+                sw_res = await session.execute(
+                    update(File).where(*switch_conditions).values(**switch_values)
+                )
+                if run_version is not None and (getattr(sw_res, "rowcount", None) == 0):
+                    await assert_run_active(session, file_id, run_version)
+                await session.commit()
+
+        if effective_parser != "pymupdf" and is_mineru_async and defer_remote_polling:
             # 阶段 1 解耦：受 max_remote_inflight（默认严格继承 queue_width）限制，
             # 仅在 mineru_submit 短槽位内完成探测/上传与任务 ID 落库，随后立即返回
             # DeferredRemoteParsing 释放 global_pipeline 槽位，由后台 mineru_poller 统一轮询。
@@ -596,7 +713,7 @@ async def parse_file(
                     except Exception:
                         pass
                 raise
-        elif is_mineru_async:
+        elif effective_parser != "pymupdf" and is_mineru_async:
             # 解析请求独立限流；排队、提交与轮询期间均不占用数据库连接，取回结果后释放令牌。
             limiter = get_limiter("mineru_parse", get_config().mineru.queue_width)
             async with limiter.context({"file_id": file_id, "stage": "parsing"}):
@@ -674,7 +791,7 @@ async def parse_file(
             middle_json_str = result["middle_json"]
             raw_obj = result.get("middle_json_obj")
             middle_json_obj = raw_obj if isinstance(raw_obj, dict) else None
-        else:
+        elif effective_parser != "pymupdf":
             # 解析请求独立限流；排队与请求期间不占用数据库连接，响应后即释放令牌。
             limiter = get_limiter("mineru_parse", get_config().mineru.queue_width)
             async with limiter.context({"file_id": file_id, "stage": "parsing"}):
@@ -720,6 +837,13 @@ async def parse_file(
             file_id,
             len(content),
         )
+        if return_page_mapping:
+            return (
+                content,
+                middle_json_str,
+                middle_json_obj if return_parsed_middle else None,
+                precomputed_page_mapping,
+            )
         if return_parsed_middle:
             return content, middle_json_str, middle_json_obj
         return content, middle_json_str

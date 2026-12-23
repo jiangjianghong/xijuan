@@ -13,12 +13,13 @@ from __future__ import annotations
 
 import html as html_lib
 import json
+import math
 import re
 import time
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 import fitz
 from loguru import logger
@@ -57,6 +58,50 @@ _TABLE_CAPTION_RE = re.compile(
 )
 _BARE_TABLE_RE = re.compile(r"<table>.*?</table>", re.DOTALL | re.IGNORECASE)
 _PARA_END_PUNCT = ("。", "！", "？", "；", ".", "!", "?")
+
+# 去图提取标志：跳过嵌入图片二进制解码与拷贝，仅提取文本与排版信息。
+TEXT_FLAGS_NO_IMAGES = fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES
+# 畸形 PDF 网格/投影启发式分配安全上限，防止恶意 MediaBox 或超密网格触发 MemoryError。
+MAX_GRID_WIDTH = 4096
+MAX_TABLE_CELL_PRODUCT = 50_000
+
+
+def _rebuild_fallback_error(
+    reason: str,
+    gate: Optional[Dict[str, Any]],
+    action: str,
+    stats: Optional[Dict[str, Any]],
+) -> "FastParseFallbackRequiredError":
+    return FastParseFallbackRequiredError(
+        reason,
+        gate=gate,
+        action=action,
+        stats=stats,
+    )
+
+
+class FastParseFallbackRequiredError(RuntimeError):
+    """快速解析门控判定需回退 MinerU（auto_mineru 或 fail 模式早退抛出）。"""
+
+    def __init__(
+        self,
+        reason: str,
+        *,
+        gate: Optional[Dict[str, Any]] = None,
+        action: str = "fail",
+        stats: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        self.reason = reason
+        self.gate = dict(gate) if isinstance(gate, dict) else {}
+        self.action = action
+        self.stats = dict(stats) if isinstance(stats, dict) else {}
+        super().__init__(f"快速解析门控要求回退 MinerU（action={action}）: {reason}")
+
+    def __reduce__(self):
+        return (
+            _rebuild_fallback_error,
+            (self.reason, self.gate, self.action, self.stats),
+        )
 
 
 def _norm_digits(text: str) -> str:
@@ -219,6 +264,15 @@ def _cells_to_bare_html(
     n_rows = len(ys) - 1
     if n_cols < 2 or n_rows < 2:
         return None
+    if n_cols * n_rows > MAX_TABLE_CELL_PRODUCT:
+        logger.warning(
+            "检测到畸形超大表格网格 ({}x{}={}>{}), 跳过网格启发式计算并降级文本提取",
+            n_rows,
+            n_cols,
+            n_rows * n_cols,
+            MAX_TABLE_CELL_PRODUCT,
+        )
+        return None
 
     grid_cells: Dict[Tuple[int, int], Tuple[int, int, str]] = {}
     occupied = [[False] * n_cols for _ in range(n_rows)]
@@ -300,7 +354,27 @@ def _extract_region_as_column_table(
     page: fitz.Page, region: fitz.Rect
 ) -> Optional[str]:
     """针对三线表 / 斑马纹无框表：按行聚类文本 span，再投影 X 间隙切列，产出裸 <table>。"""
-    d = page.get_text("dict", clip=region)
+    if not (math.isfinite(region.x0) and math.isfinite(region.x1)):
+        logger.warning(
+            "检测到非有限区域边界 (x0={}, x1={}), 跳过列投影启发式计算并降级文本提取",
+            region.x0,
+            region.x1,
+        )
+        return None
+    x_min = int(region.x0)
+    x_max = int(region.x1) + 1
+    width = x_max - x_min
+    if width <= 10:
+        return None
+    if width > MAX_GRID_WIDTH:
+        logger.warning(
+            "检测到畸形超大区域宽度 (width={}>{}), 跳过列投影启发式计算并降级文本提取",
+            width,
+            MAX_GRID_WIDTH,
+        )
+        return None
+
+    d = page.get_text("dict", clip=region, flags=TEXT_FLAGS_NO_IMAGES)
     items: List[Tuple[float, float, float, float, str]] = []
     for b in d.get("blocks", []):
         if b.get("type") != 0:
@@ -344,11 +418,6 @@ def _extract_region_as_column_table(
                 merged.append([x0, x1, txt])
         row_tokens.append([(m[0], m[1], m[2]) for m in merged])
 
-    x_min = int(region.x0)
-    x_max = int(region.x1) + 1
-    width = x_max - x_min
-    if width <= 10:
-        return None
     occ = [0] * width
     for rtoks in row_tokens:
         for x0, x1, _ in rtoks:
@@ -581,7 +650,10 @@ def _sort_reading_order(blocks: List[_RawBlock], page_width: float) -> List[_Raw
     mid = page_width / 2.0
     left_blocks = [b for b in blocks if b.bbox[2] <= mid + 12.0]
     right_blocks = [b for b in blocks if b.bbox[0] >= mid - 12.0]
-    span_blocks = [b for b in blocks if b not in left_blocks and b not in right_blocks]
+    # 可变 _RawBlock 不可哈希，按对象身份 id(b) 建集合将 O(N^2) 去重降至 O(N)。
+    left_ids = {id(b) for b in left_blocks}
+    right_ids = {id(b) for b in right_blocks}
+    span_blocks = [b for b in blocks if id(b) not in left_ids and id(b) not in right_ids]
 
     if len(left_blocks) >= 2 and len(right_blocks) >= 2:
         l_min, l_max = min(b.bbox[1] for b in left_blocks), max(b.bbox[3] for b in left_blocks)
@@ -686,11 +758,16 @@ def parse_pdf_bytes_fast(
     detect_three_line: bool = True,
     detect_borderless: bool = True,
     include_preview_extras: bool = True,
+    fallback_action: Literal["warn_keep", "auto_mineru", "fail"] = "warn_keep",
 ) -> Dict[str, Any]:
     """从内存 PDF 字节流或本地文件路径执行路线一轻量快速解析。
 
-    include_preview_extras=False 时跳过预览用大纲/表名二次提取与页码重算校验，
-    供生产管线 parsing 阶段极速返回 (content, middle_json, gate)。
+    include_preview_extras=False 时跳过预览用 pages_view、大纲/表名二次提取与页码重算校验，
+    供生产管线 parsing 阶段极速返回并直接复用 page_mapping。
+    fallback_action 控制门控判定 fallback_mineru 时的行为：
+      - "warn_keep": 记录告警并保持现有解析行为（不切 MinerU、不报错）
+      - "auto_mineru": 立即早退并抛 FastParseFallbackRequiredError(action="auto_mineru")
+      - "fail": 立即早退并抛 FastParseFallbackRequiredError(action="fail")
     """
     t_start = time.perf_counter()
     if isinstance(file_bytes, (Path, str)):
@@ -703,6 +780,34 @@ def parse_pdf_bytes_fast(
 
         gate = detect_pdf_suitability(doc)
         total_pages = len(doc)
+        if gate.get("decision") == "fallback_mineru":
+            reason = str(gate.get("reason") or "未满足快速解析条件")
+            if fallback_action in ("auto_mineru", "fail"):
+                elapsed_ms = round((time.perf_counter() - t_start) * 1000, 1)
+                early_stats = {
+                    "elapsed_ms": elapsed_ms,
+                    "pages_per_sec": 0.0,
+                    "total_pages": total_pages,
+                    "parsed_pages": 0,
+                    "total_chars": 0,
+                }
+                logger.warning(
+                    "PyMuPDF 快速解析门控早退: action={}, reason={}, elapsed_ms={}",
+                    fallback_action,
+                    reason,
+                    elapsed_ms,
+                )
+                raise FastParseFallbackRequiredError(
+                    reason,
+                    gate=gate,
+                    action=fallback_action,
+                    stats=early_stats,
+                )
+            logger.warning(
+                "PyMuPDF 快速解析门控提示 (warn_keep 保持当前结果): reason={}",
+                reason,
+            )
+
         limit = min(total_pages, max_parse_pages) if max_parse_pages else total_pages
 
         # 1) 读取 PDF 内置书签 TOC
@@ -747,7 +852,7 @@ def parse_pdf_bytes_fast(
                     )
                 )
 
-            pdict = page.get_text("dict")
+            pdict = page.get_text("dict", flags=TEXT_FLAGS_NO_IMAGES)
             for b in pdict.get("blocks", []):
                 if b.get("type") != 0:
                     continue
@@ -904,8 +1009,10 @@ def parse_pdf_bytes_fast(
         for p_idx, blocks in enumerate(cleaned_pages):
             pw, ph = page_sizes[p_idx]
             para_blocks: List[Dict[str, Any]] = []
-            page_block_views: List[Dict[str, Any]] = []
-            page_md_parts: List[str] = []
+            page_block_views: Optional[List[Dict[str, Any]]] = (
+                [] if include_preview_extras else None
+            )
+            page_md_parts: Optional[List[str]] = [] if include_preview_extras else None
             page_table_count = 0
 
             for blk in blocks:
@@ -949,7 +1056,8 @@ def parse_pdf_bytes_fast(
                 md_parts.append(rendered)
                 cursor += len(rendered)
                 end_pos = cursor
-                page_md_parts.append(rendered)
+                if page_md_parts is not None:
+                    page_md_parts.append(rendered)
 
                 block_seq += 1
                 bbox_list = list(blk.bbox)
@@ -963,18 +1071,19 @@ def parse_pdf_bytes_fast(
                     }
                 )
                 para_blocks.append(m_block)
-                page_block_views.append(
-                    {
-                        "id": f"b_{p_idx + 1}_{block_seq}",
-                        "kind": view_kind,
-                        "level": blk.heading_level,
-                        "markdown": rendered,
-                        "start_pos": start_pos,
-                        "end_pos": end_pos,
-                        "bbox": bbox_list,
-                        "page_size": [pw, ph],
-                    }
-                )
+                if page_block_views is not None:
+                    page_block_views.append(
+                        {
+                            "id": f"b_{p_idx + 1}_{block_seq}",
+                            "kind": view_kind,
+                            "level": blk.heading_level,
+                            "markdown": rendered,
+                            "start_pos": start_pos,
+                            "end_pos": end_pos,
+                            "bbox": bbox_list,
+                            "page_size": [pw, ph],
+                        }
+                    )
 
             pdf_info.append(
                 {
@@ -983,16 +1092,21 @@ def parse_pdf_bytes_fast(
                     "para_blocks": para_blocks,
                 }
             )
-            pages_view.append(
-                {
-                    "page_num": p_idx + 1,
-                    "page_size": [pw, ph],
-                    "markdown": "\n\n".join(page_md_parts),
-                    "block_count": len(page_block_views),
-                    "table_count": page_table_count,
-                    "blocks": page_block_views,
-                }
-            )
+            if (
+                include_preview_extras
+                and page_md_parts is not None
+                and page_block_views is not None
+            ):
+                pages_view.append(
+                    {
+                        "page_num": p_idx + 1,
+                        "page_size": [pw, ph],
+                        "markdown": "\n\n".join(page_md_parts),
+                        "block_count": len(page_block_views),
+                        "table_count": page_table_count,
+                        "blocks": page_block_views,
+                    }
+                )
 
         content = "".join(md_parts)
         middle_json = json.dumps({"pdf_info": pdf_info}, ensure_ascii=False)
@@ -1128,11 +1242,20 @@ def parse_pdf_fast_for_pipeline(
     file_bytes: bytes | Path | str,
     *,
     max_parse_pages: Optional[int] = None,
-) -> Tuple[str, str, Dict[str, Any]]:
-    """供生产解析管线调用的轻量入口，返回 (content, middle_json_str, gate)。"""
+    fallback_action: Literal["warn_keep", "auto_mineru", "fail"] = "warn_keep",
+    return_page_mapping: bool = False,
+) -> Tuple[str, str, Dict[str, Any]] | Tuple[str, str, Dict[str, Any], List[Dict[str, Any]]]:
+    """供生产解析管线调用的轻量入口。
+
+    默认返回 (content, middle_json_str, gate)；
+    当 return_page_mapping=True 时返回 (content, middle_json_str, gate, page_mapping)。
+    """
     res = parse_pdf_bytes_fast(
         file_bytes,
         max_parse_pages=max_parse_pages,
         include_preview_extras=False,
+        fallback_action=fallback_action,
     )
+    if return_page_mapping:
+        return res["content"], res["middle_json"], res["gate"], res["page_mapping"]
     return res["content"], res["middle_json"], res["gate"]

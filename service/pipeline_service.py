@@ -85,13 +85,58 @@ def _build_page_mapping_with_metrics(
 
 def _unpack_parse_result(
     result: tuple[Any, ...],
-) -> tuple[str, str, dict | None]:
-    """兼容旧二元组 (content, middle_json_str) 与新三元组 (..., middle_json_obj)。"""
+) -> tuple[str, str, dict | None, list | None]:
+    """兼容旧二元组、三元组 (..., middle_json_obj) 与四元组 (..., middle_json_obj, page_mapping)。"""
+    if len(result) == 4:
+        content, middle_json_str, middle_json_obj, page_mapping = result
+        clean_mapping = (
+            page_mapping
+            if isinstance(page_mapping, list) and len(page_mapping) > 0
+            else None
+        )
+        return (
+            content,
+            middle_json_str,
+            middle_json_obj if isinstance(middle_json_obj, dict) else None,
+            clean_mapping,
+        )
     if len(result) == 3:
         content, middle_json_str, middle_json_obj = result
-        return content, middle_json_str, middle_json_obj if isinstance(middle_json_obj, dict) else None
+        return (
+            content,
+            middle_json_str,
+            middle_json_obj if isinstance(middle_json_obj, dict) else None,
+            None,
+        )
     content, middle_json_str = result
-    return content, middle_json_str, None
+    return content, middle_json_str, None, None
+
+
+async def _resolve_page_mapping_async(
+    file_id: str,
+    content: str,
+    middle_json_str: str,
+    middle_json_obj: dict | None,
+    precomputed_page_mapping: list | None,
+) -> list:
+    """复用快速解析产出的非空预计算页码映射；否则走既有 build_page_mapping 构建。"""
+    if precomputed_page_mapping:
+        logger.info(
+            "复用快速解析预计算页码映射: file_id={}, mapping_items={}, content_chars={}",
+            file_id,
+            len(precomputed_page_mapping),
+            len(content),
+        )
+        return precomputed_page_mapping
+    middle_for_mapping = (
+        middle_json_obj if isinstance(middle_json_obj, dict) else middle_json_str
+    )
+    return await asyncio.to_thread(
+        _build_page_mapping_with_metrics,
+        file_id,
+        content,
+        middle_for_mapping,
+    )
 
 
 def _supports_kwarg(fn: Any, name: str) -> bool:
@@ -160,6 +205,8 @@ async def _parse_file_with_stream_progress(
                 extra_kwargs["force_reparse"] = True
             if "return_parsed_middle" in sig.parameters or has_varkw:
                 extra_kwargs["return_parsed_middle"] = True
+            if "return_page_mapping" in sig.parameters or has_varkw:
+                extra_kwargs["return_page_mapping"] = True
             if defer_remote_polling and ("defer_remote_polling" in sig.parameters or has_varkw):
                 extra_kwargs["defer_remote_polling"] = True
             return await parse_file(
@@ -650,7 +697,7 @@ async def run_pipeline_stream(
             "message": "开始 MinerU 解析",
         })
 
-        content, middle_json_str, middle_json_obj = "", "", None
+        content, middle_json_str, middle_json_obj, precomputed_page_mapping = "", "", None, None
         deferred_parse: DeferredRemoteParsing | None = None
         async with contextlib.aclosing(
             _parse_file_with_stream_progress(
@@ -665,7 +712,9 @@ async def run_pipeline_stream(
                 elif isinstance(payload, DeferredRemoteParsing):
                     deferred_parse = payload
                 else:
-                    content, middle_json_str, middle_json_obj = _unpack_parse_result(payload)
+                    content, middle_json_str, middle_json_obj, precomputed_page_mapping = (
+                        _unpack_parse_result(payload)
+                    )
         if deferred_parse is not None:
             if deferred_holder is not None:
                 deferred_holder["deferred"] = deferred_parse
@@ -679,15 +728,15 @@ async def run_pipeline_stream(
                 "message": "MinerU 异步任务已提交，等待后台轮询完成",
             })
             return
-        middle_for_mapping = middle_json_obj if isinstance(middle_json_obj, dict) else middle_json_str
-        page_mapping = await asyncio.to_thread(
-            _build_page_mapping_with_metrics,
+        page_mapping = await _resolve_page_mapping_async(
             file_id,
             content,
-            middle_for_mapping,
+            middle_json_str,
+            middle_json_obj,
+            precomputed_page_mapping,
         )
         middle_json_obj = None
-        middle_for_mapping = None
+        precomputed_page_mapping = None
         yield _sse_event("parsing", {
             "file_id": file_id,
             "stage": "parsing",
@@ -1281,6 +1330,8 @@ async def run_pipeline(
         }
         if _supports_kwarg(parse_file, "return_parsed_middle"):
             parse_extra_kwargs["return_parsed_middle"] = True
+        if _supports_kwarg(parse_file, "return_page_mapping"):
+            parse_extra_kwargs["return_page_mapping"] = True
         if defer_remote_polling and _supports_kwarg(parse_file, "defer_remote_polling"):
             parse_extra_kwargs["defer_remote_polling"] = True
         parse_res = await parse_file(
@@ -1289,16 +1340,18 @@ async def run_pipeline(
         )
         if isinstance(parse_res, DeferredRemoteParsing):
             return parse_res
-        content, middle_json_str, middle_json_obj = _unpack_parse_result(parse_res)
-        middle_for_mapping = middle_json_obj if isinstance(middle_json_obj, dict) else middle_json_str
-        page_mapping = await asyncio.to_thread(
-            _build_page_mapping_with_metrics,
+        content, middle_json_str, middle_json_obj, precomputed_page_mapping = (
+            _unpack_parse_result(parse_res)
+        )
+        page_mapping = await _resolve_page_mapping_async(
             file_id,
             content,
-            middle_for_mapping,
+            middle_json_str,
+            middle_json_obj,
+            precomputed_page_mapping,
         )
         middle_json_obj = None
-        middle_for_mapping = None
+        precomputed_page_mapping = None
         await save_file_content(
             file_id, content, session, middle_json=middle_json_str,
             page_mapping=page_mapping, **_version_kwarg(effective_run_version),
@@ -1464,7 +1517,7 @@ async def run_from_stage_stream(
                 "message": "开始文档解析",
             })
 
-            content, middle_json_str, middle_json_obj = "", "", None
+            content, middle_json_str, middle_json_obj, precomputed_page_mapping = "", "", None, None
             deferred_parse: DeferredRemoteParsing | None = None
             async with contextlib.aclosing(
                 _parse_file_with_stream_progress(
@@ -1480,7 +1533,9 @@ async def run_from_stage_stream(
                     elif isinstance(payload, DeferredRemoteParsing):
                         deferred_parse = payload
                     else:
-                        content, middle_json_str, middle_json_obj = _unpack_parse_result(payload)
+                        content, middle_json_str, middle_json_obj, precomputed_page_mapping = (
+                            _unpack_parse_result(payload)
+                        )
             if deferred_parse is not None:
                 if deferred_holder is not None:
                     deferred_holder["deferred"] = deferred_parse
@@ -1494,15 +1549,15 @@ async def run_from_stage_stream(
                     "message": "MinerU 异步任务已提交，等待后台轮询完成",
                 })
                 return
-            middle_for_mapping = middle_json_obj if isinstance(middle_json_obj, dict) else middle_json_str
-            page_mapping = await asyncio.to_thread(
-                _build_page_mapping_with_metrics,
+            page_mapping = await _resolve_page_mapping_async(
                 file_id,
                 content,
-                middle_for_mapping,
+                middle_json_str,
+                middle_json_obj,
+                precomputed_page_mapping,
             )
             middle_json_obj = None
-            middle_for_mapping = None
+            precomputed_page_mapping = None
             yield _sse_event("parsing", {
                 "file_id": file_id,
                 "stage": "parsing",
@@ -1908,6 +1963,8 @@ async def run_from_stage(
             }
             if _supports_kwarg(parse_file, "return_parsed_middle"):
                 parse_extra_kwargs["return_parsed_middle"] = True
+            if _supports_kwarg(parse_file, "return_page_mapping"):
+                parse_extra_kwargs["return_page_mapping"] = True
             if defer_remote_polling and _supports_kwarg(parse_file, "defer_remote_polling"):
                 parse_extra_kwargs["defer_remote_polling"] = True
             parse_res = await parse_file(
@@ -1916,16 +1973,18 @@ async def run_from_stage(
             )
             if isinstance(parse_res, DeferredRemoteParsing):
                 return parse_res
-            content, middle_json_str, middle_json_obj = _unpack_parse_result(parse_res)
-            middle_for_mapping = middle_json_obj if isinstance(middle_json_obj, dict) else middle_json_str
-            page_mapping = await asyncio.to_thread(
-                _build_page_mapping_with_metrics,
+            content, middle_json_str, middle_json_obj, precomputed_page_mapping = (
+                _unpack_parse_result(parse_res)
+            )
+            page_mapping = await _resolve_page_mapping_async(
                 file_id,
                 content,
-                middle_for_mapping,
+                middle_json_str,
+                middle_json_obj,
+                precomputed_page_mapping,
             )
             middle_json_obj = None
-            middle_for_mapping = None
+            precomputed_page_mapping = None
             await save_file_content(
                 file_id, content, session, middle_json=middle_json_str,
                 page_mapping=page_mapping, **_version_kwarg(effective_run_version),

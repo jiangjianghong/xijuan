@@ -396,7 +396,7 @@ def _compute_safe_scale(
 def worker_fast_parse(
     pdf_path: str,
     options: dict[str, Any] | None = None,
-) -> tuple[str, str, dict[str, Any]] | dict[str, Any]:
+) -> tuple[str, str, dict[str, Any]] | tuple[str, str, dict[str, Any], list[dict[str, Any]]] | dict[str, Any]:
     """在隔离子进程内执行 PyMuPDF 快速解析。"""
     opts = dict(options or {})
     from service.fast_parse_service import parse_pdf_bytes_fast, parse_pdf_fast_for_pipeline
@@ -409,10 +409,13 @@ def worker_fast_parse(
             detect_three_line=opts.get("detect_three_line", True),
             detect_borderless=opts.get("detect_borderless", True),
             include_preview_extras=opts.get("include_preview_extras", True),
+            fallback_action=opts.get("fallback_action", "warn_keep"),
         )
     return parse_pdf_fast_for_pipeline(
         str(pdf_path),
         max_parse_pages=opts.get("max_parse_pages"),
+        fallback_action=opts.get("fallback_action", "warn_keep"),
+        return_page_mapping=bool(opts.get("return_page_mapping", False)),
     )
 
 
