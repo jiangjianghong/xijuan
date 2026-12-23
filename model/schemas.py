@@ -8,10 +8,103 @@ from datetime import datetime
 from enum import Enum
 from typing import Annotated, Any, Dict, List, Literal, Optional
 
-from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, StrictInt, field_validator, model_serializer, model_validator
+from pydantic import (
+    AfterValidator,
+    AnyHttpUrl,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    StrictInt,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 from service.text_matching import compile_keyword
 from utils.config import merge_extra_params
 from utils.model_config import ModelConfigRequest
+
+
+# ── 可复用参数边界与校验助手 ────────────────────────────────
+
+_FILE_ID_PATTERN = r"^[a-zA-Z0-9_-]{1,64}$"
+_FILE_ID_RE = re.compile(_FILE_ID_PATTERN)
+# field_id / rule_id / type_id 兼容历史中文字符，仅拦截空白与控制字符
+_NO_WS_CTRL_PATTERN = r"^[^\s\x00-\x1f\x7f]+$"
+
+
+def _reject_bool_numeric(value: Any) -> Any:
+    if isinstance(value, bool):
+        raise ValueError("数值参数不能为布尔值")
+    return value
+
+
+def _ensure_finite_float(value: float) -> float:
+    if not math.isfinite(value):
+        raise ValueError("数值参数必须是有限实数（不允许 NaN/Infinity）")
+    return value
+
+
+SafeId = Annotated[
+    str,
+    Field(min_length=1, max_length=64, pattern=_FILE_ID_PATTERN),
+]
+CompatFieldId = Annotated[
+    str,
+    Field(min_length=1, max_length=100, pattern=_NO_WS_CTRL_PATTERN),
+]
+CompatTypeId = Annotated[
+    str,
+    Field(min_length=1, max_length=64, pattern=_NO_WS_CTRL_PATTERN),
+]
+FiniteFloat = Annotated[
+    float,
+    BeforeValidator(_reject_bool_numeric),
+    AfterValidator(_ensure_finite_float),
+]
+
+
+def bounded_dict_validator(max_keys: int, max_str_len: int):
+    """生成限制字典键数、数组长度、嵌套深度与字符串长度的校验器（防巨包/OOM）。"""
+
+    def _walk(value: Any, path: str, depth: int) -> None:
+        if depth > 12:
+            raise ValueError(f"{path} 嵌套层级过深（上限 12）")
+        if isinstance(value, str):
+            if len(value) > max_str_len:
+                raise ValueError(f"{path} 字符串长度不能超过 {max_str_len} 字符")
+        elif isinstance(value, dict):
+            if len(value) > max_keys:
+                raise ValueError(f"{path} 键数量不能超过 {max_keys}")
+            for k, v in value.items():
+                if isinstance(k, str) and len(k) > 256:
+                    raise ValueError(f"{path} 键名长度不能超过 256 字符")
+                _walk(v, f"{path}.{k}", depth + 1)
+        elif isinstance(value, list):
+            if len(value) > max_keys:
+                raise ValueError(f"{path} 数组元素数量不能超过 {max_keys}")
+            for idx, item in enumerate(value):
+                _walk(item, f"{path}[{idx}]", depth + 1)
+
+    def _validate(value: Any) -> Any:
+        if value is None:
+            return None
+        if not isinstance(value, dict):
+            raise ValueError("参数必须是对象")
+        if len(value) > max_keys:
+            raise ValueError(f"对象键数量不能超过 {max_keys}")
+        for k, v in value.items():
+            if isinstance(k, str) and len(k) > 256:
+                raise ValueError("对象键名长度不能超过 256 字符")
+            _walk(v, str(k), 1)
+        return value
+
+    return _validate
+
+
+_VALIDATE_RUN_DICT = bounded_dict_validator(500, 200_000)
+_VALIDATE_RUN_RULE_VERSIONS = bounded_dict_validator(500, 200)
+_VALIDATE_TEST_DICT = bounded_dict_validator(200, 200_000)
 
 
 # ── 通用响应包装 ────────────────────────────────────────────
@@ -60,7 +153,7 @@ class DocTypeCreate(BaseModel):
     max_parse_pages: Optional[int] = Field(None, ge=1)
     default_parser: Optional[ParserLiteral] = None
     enable_embedding: int = Field(1, ge=0, le=1)
-    enabled: int = 1
+    enabled: int = Field(1, ge=0, le=1)
     # 归属项目；仅新建（upsert 建档分支）生效，更新已存在类型时忽略。None = 未分组
     project_id: Optional[str] = None
 
@@ -93,9 +186,9 @@ class CopyConfigsRequest(BaseModel):
     field_ids / rule_ids 不传或为 null 表示全部复制；空数组表示不复制；
     on_conflict 决定目标类型已有同源 field_id/rule_id 副本时的行为。
     """
-    source_type_id: str
-    field_ids: Optional[List[str]] = None
-    rule_ids: Optional[List[str]] = None
+    source_type_id: CompatTypeId
+    field_ids: Optional[List[CompatFieldId]] = Field(None, max_length=500)
+    rule_ids: Optional[List[CompatFieldId]] = Field(None, max_length=500)
     on_conflict: str = Field("rename", pattern=r"^(skip|rename)$")
 
 
@@ -111,32 +204,34 @@ class CopyConfigsResponse(BaseModel):
 
 class ExportFieldItem(BaseModel):
     """导出格式的字段项（不含 type_id / field_id / 时间戳）。"""
-    field_id: str
-    field_name: str
+    field_id: CompatFieldId
+    field_name: str = Field(..., max_length=200)
     source_type: str
-    enabled: int = 1
+    enabled: int = Field(1, ge=0, le=1)
     priority: int = 0
-    use_llm: int = 1
+    use_llm: int = Field(1, ge=0, le=1)
     empty_retry_enabled: bool = False
     empty_retry_count: int = Field(2, ge=1, le=5)
-    is_advanced: int = 0
-    depend_fields: Optional[List[str]] = None
+    is_advanced: int = Field(0, ge=0, le=1)
+    depend_fields: Optional[List[CompatFieldId]] = Field(None, max_length=200)
     extra_params: Optional[Dict[str, Any]] = None
-    table_name_pattern: Optional[str] = None
+    table_name_pattern: Optional[str] = Field(None, max_length=500)
     table_match_type: Optional[str] = None
-    table_match_keywords: Optional[List[str]] = None
-    table_match_max_results: Optional[int] = None
-    table_system_prompt: Optional[str] = None
-    table_match_prompt: Optional[str] = None
-    table_extract_prompt: Optional[str] = None
+    table_match_keywords: Optional[List[Annotated[str, Field(max_length=256)]]] = Field(
+        None, max_length=50
+    )
+    table_match_max_results: Optional[int] = Field(None, ge=0, le=200)
+    table_system_prompt: Optional[str] = Field(None, max_length=100_000)
+    table_match_prompt: Optional[str] = Field(None, max_length=100_000)
+    table_extract_prompt: Optional[str] = Field(None, max_length=100_000)
     search_type: Optional[str] = None
     search_config: Optional[Dict[str, Any]] = None
-    text_system_prompt: Optional[str] = None
-    text_extract_prompt: Optional[str] = None
+    text_system_prompt: Optional[str] = Field(None, max_length=100_000)
+    text_extract_prompt: Optional[str] = Field(None, max_length=100_000)
     vl_method: Optional[str] = None
     vl_config: Optional[Dict[str, Any]] = None
-    vl_system_prompt: Optional[str] = None
-    vl_extract_prompt: Optional[str] = None
+    vl_system_prompt: Optional[str] = Field(None, max_length=100_000)
+    vl_extract_prompt: Optional[str] = Field(None, max_length=100_000)
 
     @field_validator("extra_params", mode="before")
     @classmethod
@@ -148,17 +243,17 @@ class ExportFieldItem(BaseModel):
 
 class ExportRuleItem(BaseModel):
     """导出格式的规则项。depend_fields 用 field_name 列表，便于跨环境恢复。"""
-    rule_id: str
-    rule_name: str
+    rule_id: CompatFieldId
+    rule_name: str = Field(..., max_length=200)
     rule_type: str
-    expression: str
-    system_prompt: Optional[str] = None
+    expression: str = Field(..., max_length=100_000)
+    system_prompt: Optional[str] = Field(None, max_length=100_000)
     web_search: Optional[Dict[str, Any]] = None
     extra_params: Optional[Dict[str, Any]] = None
-    is_formatted: int = 0
+    is_formatted: int = Field(0, ge=0, le=1)
     output_schema: Optional[List[Dict[str, Any]]] = None
-    depend_field_names: List[str] = []
-    enabled: int = 1
+    depend_field_names: List[str] = Field(default_factory=list, max_length=200)
+    enabled: int = Field(1, ge=0, le=1)
     priority: int = 0
 
     @field_validator("extra_params", mode="before")
@@ -195,16 +290,16 @@ class TypeParamUpsert(BaseModel):
 
 class ExportPayload(BaseModel):
     """导出/导入的整体载荷。"""
-    type_id: str
-    type_name: str
+    type_id: CompatTypeId
+    type_name: str = Field(..., max_length=200)
     description: Optional[str] = None
     max_parse_pages: Optional[int] = Field(None, ge=1)
     default_parser: Optional[ParserLiteral] = None
     enable_embedding: int = Field(1, ge=0, le=1)
     version: int = 1
-    params: List[TypeParamItem] = []
-    fields: List[ExportFieldItem] = []
-    rules: List[ExportRuleItem] = []
+    params: List[TypeParamItem] = Field(default_factory=list, max_length=200)
+    fields: List[ExportFieldItem] = Field(default_factory=list, max_length=500)
+    rules: List[ExportRuleItem] = Field(default_factory=list, max_length=500)
 
     @field_validator("default_parser", mode="before")
     @classmethod
@@ -219,7 +314,7 @@ class ImportConfigsRequest(BaseModel):
     create_type_if_missing=true 时若目标类型不存在则自动创建。
     """
     payload: ExportPayload
-    target_type_id: Optional[str] = None
+    target_type_id: Optional[CompatTypeId] = None
     create_type_if_missing: bool = True
     on_conflict: str = Field("rename", pattern=r"^(skip|rename)$")
 
@@ -235,7 +330,7 @@ class ImportConfigsResponse(BaseModel):
 
 
 class DocTypeBatchDeleteRequest(BaseModel):
-    type_ids: List[str] = Field(..., min_length=1, max_length=50)
+    type_ids: List[CompatTypeId] = Field(..., min_length=1, max_length=50)
     force: bool = False
 
 
@@ -260,7 +355,7 @@ class BatchAssignProjectRequest(BaseModel):
 
     归类会级联到每个 type_id 的血缘下游（服务端计算），default 类型不受影响。
     """
-    type_ids: List[str]
+    type_ids: List[CompatTypeId] = Field(..., min_length=1, max_length=100)
     project_id: Optional[str] = None
 
 
@@ -298,7 +393,7 @@ class FileChunkItem(BaseModel):
 
 class FileContextQueryRequest(BaseModel):
     """文件片段上下文查询请求。"""
-    file_id: str = Field(..., min_length=1, max_length=64)
+    file_id: SafeId
     query: str = Field(..., min_length=1, max_length=2000)
     query_type: str = Field("keyword", pattern=r"^(keyword|text_fragment)$")
     context_before: int = Field(200, ge=0, le=5000)
@@ -470,9 +565,9 @@ def _validate_bm25_config(config: Dict[str, Any]) -> None:
     """校验 BM25 的数值参数，避免配置错误在抽取任务中才暴露。"""
     top_k = config.get("top_k", config.get("max_results"))
     if top_k is not None and (
-        isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1
+        isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1 or top_k > 200
     ):
-        raise ValueError("BM25 top_k 必须是大于 0 的整数")
+        raise ValueError("BM25 top_k 必须是 1 到 200 之间的整数")
 
     for name, default in (("k1", 1.5), ("b", 0.75)):
         value = config.get(name, default)
@@ -485,8 +580,8 @@ def _validate_bm25_config(config: Dict[str, Any]) -> None:
 
 
 class ExtractionFieldCreate(BaseModel):
-    field_id: str = Field(..., pattern=r"^[a-zA-Z0-9_]+$", max_length=100)
-    type_id: str = Field("default", pattern=r"^[a-zA-Z0-9_-]+$", max_length=64)
+    field_id: CompatFieldId
+    type_id: CompatTypeId = "default"
     version: Optional[ConfigVersionNumber] = Field(
         None, description="缺省时新增下一版本；指定时更新该版本"
     )
@@ -496,34 +591,37 @@ class ExtractionFieldCreate(BaseModel):
     )
     field_name: str = Field(..., max_length=200)
     source_type: SourceTypeEnum
-    enabled: int = 1
+    enabled: int = Field(1, ge=0, le=1)
     priority: int = 0
     # 0=跳过 LLM 直接返回检索原文（仅 text/table 生效）；须早于 *_extract_prompt 声明，供其校验器读取
-    use_llm: int = 1
+    use_llm: int = Field(1, ge=0, le=1)
     empty_retry_enabled: bool = False
     empty_retry_count: int = Field(2, ge=1, le=5)
     # 表格类
-    table_name_pattern: Optional[str] = None
+    table_name_pattern: Optional[str] = Field(None, max_length=500)
     table_match_type: Optional[TableMatchTypeEnum] = None
-    table_match_keywords: Optional[List[str]] = None
-    table_match_max_results: Optional[int] = None
-    table_system_prompt: Optional[str] = None
+    table_match_keywords: Optional[List[Annotated[str, Field(max_length=256)]]] = Field(
+        None, max_length=50
+    )
+    # 0 表示不限制匹配条数（与 extraction_service 语义对齐）
+    table_match_max_results: Optional[int] = Field(None, ge=0, le=200)
+    table_system_prompt: Optional[str] = Field(None, max_length=100_000)
     # LLM 匹配方式下的自定义匹配提示词；须晚于 table_match_type 声明，供其校验器读取
-    table_match_prompt: Optional[str] = None
-    table_extract_prompt: Optional[str] = None
+    table_match_prompt: Optional[str] = Field(None, max_length=100_000)
+    table_extract_prompt: Optional[str] = Field(None, max_length=100_000)
     # 文本类
     search_type: Optional[SearchTypeEnum] = None
     search_config: Optional[Dict[str, Any]] = None
-    text_system_prompt: Optional[str] = None
-    text_extract_prompt: Optional[str] = None
+    text_system_prompt: Optional[str] = Field(None, max_length=100_000)
+    text_extract_prompt: Optional[str] = Field(None, max_length=100_000)
     # VL 类
     vl_method: Optional[VLMethodEnum] = None
     vl_config: Optional[Dict[str, Any]] = None
-    vl_system_prompt: Optional[str] = None
-    vl_extract_prompt: Optional[str] = None
+    vl_system_prompt: Optional[str] = Field(None, max_length=100_000)
+    vl_extract_prompt: Optional[str] = Field(None, max_length=100_000)
     # 进阶字段标志与依赖（depend_fields 服务端会按实际配置重算覆盖）
-    is_advanced: int = 0
-    depend_fields: Optional[List[str]] = None
+    is_advanced: int = Field(0, ge=0, le=1)
+    depend_fields: Optional[List[CompatFieldId]] = Field(None, max_length=200)
     extra_params: Optional[Dict[str, Any]] = None
 
     @field_validator("version_name")
@@ -817,8 +915,8 @@ class RuleTypeEnum(str, Enum):
 
 
 class AnalysisRuleCreate(BaseModel):
-    rule_id: str = Field(..., pattern=r"^[a-zA-Z0-9_]+$", max_length=100)
-    type_id: str = Field("default", pattern=r"^[a-zA-Z0-9_-]+$", max_length=64)
+    rule_id: CompatFieldId
+    type_id: CompatTypeId = "default"
     version: Optional[ConfigVersionNumber] = Field(
         None, description="缺省时新增下一版本；指定时更新该版本"
     )
@@ -828,15 +926,15 @@ class AnalysisRuleCreate(BaseModel):
     )
     rule_name: str = Field(..., max_length=200)
     rule_type: RuleTypeEnum
-    expression: str
-    system_prompt: Optional[str] = None
-    depend_fields: Optional[List[str]] = None
+    expression: str = Field(..., max_length=100_000)
+    system_prompt: Optional[str] = Field(None, max_length=100_000)
+    depend_fields: Optional[List[CompatFieldId]] = Field(None, max_length=200)
     extra_params: Optional[Dict[str, Any]] = None
     web_search: Optional[Dict[str, Any]] = None
     # 自定义规则：格式化输出开关 + 字段树
     is_formatted: int = Field(0, ge=0, le=1)
     output_schema: Optional[List[Dict[str, Any]]] = None
-    enabled: int = 1
+    enabled: int = Field(1, ge=0, le=1)
     priority: int = 0
 
     @field_validator("version_name")
@@ -924,22 +1022,26 @@ class AnalysisRunItem(BaseModel):
     []=不跑、显式点名=只跑指定的且缺依赖字段产出失败结果。
     """
 
-    type_id: Optional[str] = Field(
-        None, pattern=r"^[a-zA-Z0-9_-]+$", max_length=64,
-    )
+    type_id: Optional[CompatTypeId] = None
     biz_id: str = Field(..., min_length=1, max_length=200)
     field_values: Dict[str, str] = Field(default_factory=dict)
-    rule_ids: Optional[List[str]] = None
-    file_id: Optional[str] = Field(None, min_length=1, max_length=64)
+    rule_ids: Optional[List[CompatFieldId]] = Field(None, max_length=200)
+    file_id: Optional[SafeId] = None
     # 该 item 的入参实参。不设顶层 params：参数是 type 级配置而 type_id 是 item
     # 级的（异构批次合法），顶层广播必然要面对「这个 key 对 A 有效、对 B 未知」，
     # 无论静默忽略还是报错都要多一条特例规则。
     params: Dict[str, Any] = Field(default_factory=dict)
 
+    @field_validator("field_values", mode="before")
+    @classmethod
+    def validate_field_values_bounds(cls, value: Any) -> Any:
+        return _VALIDATE_RUN_DICT(value)
+
     @field_validator("params")
     @classmethod
     def validate_params_are_scalar(cls, value: Dict[str, Any]) -> Dict[str, Any]:
         """值必须是标量——这条能从请求体直接判断，故走 422 而非 item 级 error。"""
+        _VALIDATE_RUN_DICT(value)
         for key, item in value.items():
             if isinstance(item, (dict, list)):
                 raise ValueError(f"params.{key} 必须是标量，不支持对象或数组")
@@ -1031,6 +1133,11 @@ class AnalysisRunRequest(ModelConfigRequest):
     rule_versions: ConfigVersionMap = Field(default_factory=dict)
     items: List[AnalysisRunItem] = Field(..., min_length=1)
 
+    @field_validator("rule_versions", mode="before")
+    @classmethod
+    def validate_rule_versions_bounds(cls, value: Any) -> Any:
+        return _VALIDATE_RUN_RULE_VERSIONS(value)
+
     @model_validator(mode="after")
     def validate_source_items(self):
         is_file = self.source == AnalysisRunSourceEnum.file
@@ -1088,13 +1195,18 @@ class AnalysisResultItem(BaseModel):
 
 class ExtractionTestRequest(ModelConfigRequest):
     """字段提取调试请求：field_id + file_id 模式 或 完整 config 模式。"""
-    file_id: str
-    field_id: Optional[str] = None
+    file_id: SafeId
+    field_id: Optional[CompatFieldId] = None
     version: Optional[ConfigVersionNumber] = None
     config: Optional[Dict[str, Any]] = None
     # 调试用入参；未传的走该类型的 default_value，缺必填一律报错（与正式路径
     # 一致，避免「调试能过、正式跑不了」）
     params: Dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("config", "params", mode="before")
+    @classmethod
+    def validate_test_dicts(cls, value: Any) -> Any:
+        return _VALIDATE_TEST_DICT(value)
 
 
 class ExtractionTestResponse(BaseModel):
@@ -1118,13 +1230,18 @@ class ExtractionTestResponse(BaseModel):
 
 class AnalysisTestRequest(ModelConfigRequest):
     """逻辑分析调试请求：rule_id + file_id 模式 或 完整 config 模式。"""
-    file_id: str
-    rule_id: Optional[str] = None
+    file_id: SafeId
+    rule_id: Optional[CompatFieldId] = None
     version: Optional[ConfigVersionNumber] = None
     config: Optional[Dict[str, Any]] = None
     re_extract: bool = False
     # 调试用入参；语义同 ExtractionTestRequest.params
     params: Dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("config", "params", mode="before")
+    @classmethod
+    def validate_test_dicts(cls, value: Any) -> Any:
+        return _VALIDATE_TEST_DICT(value)
 
 
 class AnalysisTestResponse(BaseModel):
@@ -1138,28 +1255,11 @@ class AnalysisTestResponse(BaseModel):
 
 # ── 向量检索 ────────────────────────────────────────────────
 
-_SEARCH_FILE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
-
-
 class SearchRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=4000)
-    file_id: Optional[str] = Field(None, pattern=r"^[a-zA-Z0-9_-]{1,64}$")
+    file_id: Optional[SafeId] = None
     top_k: int = Field(10, ge=1, le=100)
-    score_threshold: Optional[float] = None
-
-    @field_validator("file_id")
-    @classmethod
-    def _validate_file_id(cls, value: Optional[str]) -> Optional[str]:
-        if value is not None and not _SEARCH_FILE_ID_RE.fullmatch(value):
-            raise ValueError("file_id 仅允许字母、数字、下划线或短横线（1-64 位）")
-        return value
-
-    @field_validator("score_threshold")
-    @classmethod
-    def _validate_score_threshold(cls, value: Optional[float]) -> Optional[float]:
-        if value is not None and not math.isfinite(value):
-            raise ValueError("score_threshold 必须是有限数字")
-        return value
+    score_threshold: Optional[FiniteFloat] = None
 
 
 class SearchResultItem(BaseModel):
@@ -1234,21 +1334,8 @@ class FileDetailResponse(BaseModel):
     end_analyzing_time: Optional[datetime] = None
 
 
-_FILE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
-
-
 class BatchDeleteRequest(BaseModel):
-    file_ids: List[
-        Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_-]{1,64}$")]
-    ] = Field(..., min_length=1, max_length=200)
-
-    @field_validator("file_ids")
-    @classmethod
-    def _validate_file_ids(cls, value: List[str]) -> List[str]:
-        for fid in value:
-            if not _FILE_ID_RE.fullmatch(fid):
-                raise ValueError("file_id 仅允许字母、数字、下划线和短横线，长度 1-64")
-        return value
+    file_ids: List[SafeId] = Field(..., min_length=1, max_length=200)
 
 
 class BatchDeleteResponse(BaseModel):

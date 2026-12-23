@@ -233,7 +233,7 @@ def _has_copy_id(source_id: str, existing_ids: set[str], max_length: int = 100) 
 
 @router.get("/list", response_model=ResponseWrapper)
 async def list_doctypes(
-    q: Optional[str] = Query(None, description="模糊搜 type_id/type_name"),
+    q: Optional[str] = Query(None, max_length=200, description="模糊搜 type_id/type_name"),
     scope: str = Query("all", pattern=r"^(all|template|copy)$"),
     project_id: Optional[str] = Query(None, description="项目过滤；__ungrouped__ 表示未分组"),
     page: Optional[int] = Query(None, ge=1),
@@ -250,8 +250,14 @@ async def list_doctypes(
     """
     base = select(DocType)
     if q:
-        like = f"%{q}%"
-        base = base.where(or_(DocType.type_id.like(like), DocType.type_name.like(like)))
+        escaped = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        like = f"%{escaped}%"
+        base = base.where(
+            or_(
+                DocType.type_id.like(like, escape="\\"),
+                DocType.type_name.like(like, escape="\\"),
+            )
+        )
     if scope == "template":
         base = base.where(or_(DocType.is_template == 1, DocType.is_default == 1))
     elif scope == "copy":
