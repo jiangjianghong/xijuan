@@ -3469,14 +3469,17 @@ async def _hybrid_extract_evidence(
         else:
             messages = None
         if capture_debug:
-            async for part in chat_completion_stream_events(
-                "" if messages else user_prompt, messages=messages
-            ):
-                if part["type"] == "reasoning":
-                    yield {"event": "llm_reasoning_delta", "data": {"content": part["content"]}}
-                else:
-                    parts.append(part["content"])
-                    yield {"event": "llm_delta", "data": {"content": part["content"]}}
+            async with aclosing(
+                chat_completion_stream_events(
+                    "" if messages else user_prompt, messages=messages
+                )
+            ) as stream:
+                async for part in stream:
+                    if part["type"] == "reasoning":
+                        yield {"event": "llm_reasoning_delta", "data": {"content": part["content"]}}
+                    else:
+                        parts.append(part["content"])
+                        yield {"event": "llm_delta", "data": {"content": part["content"]}}
             response = "".join(parts)
         elif messages:
             response = await chat_completion("", messages=messages)
@@ -4430,14 +4433,17 @@ async def test_field_extraction_stream(
                             },
                         }
                         match_parts = []
-                        async for part in chat_completion_stream_events(llm_match_prompt):
-                            step = "reasoning_delta" if part["type"] == "reasoning" else "delta"
-                            if part["type"] == "content":
-                                match_parts.append(part["content"])
-                            yield {
-                                "event": "match_llm",
-                                "data": {"step": step, "content": part["content"]},
-                            }
+                        async with aclosing(
+                            chat_completion_stream_events(llm_match_prompt)
+                        ) as stream:
+                            async for part in stream:
+                                step = "reasoning_delta" if part["type"] == "reasoning" else "delta"
+                                if part["type"] == "content":
+                                    match_parts.append(part["content"])
+                                yield {
+                                    "event": "match_llm",
+                                    "data": {"step": step, "content": part["content"]},
+                                }
                         resp = "".join(match_parts)
                         indices = [int(x) for x in re.findall(r"\d+", resp)]
                         yield {
@@ -4738,14 +4744,17 @@ async def test_field_extraction_stream(
                 ]
             else:
                 messages = None
-            async for part in chat_completion_stream_events(
-                "" if messages else user_prompt, messages=messages
-            ):
-                if part["type"] == "reasoning":
-                    yield {"event": "llm_reasoning_delta", "data": {"content": part["content"]}}
-                else:
-                    parts.append(part["content"])
-                    yield {"event": "llm_delta", "data": {"content": part["content"]}}
+            async with aclosing(
+                chat_completion_stream_events(
+                    "" if messages else user_prompt, messages=messages
+                )
+            ) as stream:
+                async for part in stream:
+                    if part["type"] == "reasoning":
+                        yield {"event": "llm_reasoning_delta", "data": {"content": part["content"]}}
+                    else:
+                        parts.append(part["content"])
+                        yield {"event": "llm_delta", "data": {"content": part["content"]}}
             raw_response = "".join(parts)
 
             yield {

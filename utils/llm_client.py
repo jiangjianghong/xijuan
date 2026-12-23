@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Mapping
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, aclosing, nullcontext
 from typing import Any, AsyncIterator, Dict, List, Literal, Optional
 
 import httpx
@@ -214,6 +214,7 @@ async def chat_completion_stream_events(
     max_retries: Optional[int] = None,
     extra_params: Optional[Dict[str, Any]] = None,
     config_group: Literal["extraction", "analysis", "table_name_validation"] = "extraction",
+    total_stream_timeout: Optional[float] = None,
 ) -> AsyncIterator[Dict[str, str]]:
     """流式读取 OpenAI 兼容接口的思考与回答增量。"""
     app_cfg = resolve_model_config(get_config())
@@ -260,100 +261,115 @@ async def chat_completion_stream_events(
     client = get_model_client()
     req_timeout = build_httpx_timeout(timeout)
 
-    for attempt in range(retry_count):
-        emitted = False
-        response_parts: list[str] = []
-        reported_usage = None
-        try:
-            async with limiter.context({"stage": "model_request", "model": model}):
-                async with client.stream(
-                    "POST", url, json=payload, headers=headers, timeout=req_timeout
-                ) as resp:
-                    if resp.status_code >= 400:
-                        body = (await resp.aread()).decode("utf-8", errors="replace")[:500]
-                        if 400 <= resp.status_code < 500 and resp.status_code != 429:
-                            raise RuntimeError(
-                                f"LLM 请求失败: HTTP {resp.status_code} {url}\n{body}"
-                            )
-                        raise httpx.HTTPStatusError(
-                            f"HTTP {resp.status_code}", request=resp.request, response=resp
-                        )
+    # 仅在调用方显式指定时启用整条流的总墙钟超时，避免误杀合法的长推理流。
+    timeout_ctx = (
+        asyncio.timeout(total_stream_timeout)
+        if total_stream_timeout is not None
+        else nullcontext()
+    )
 
-                    async for line in resp.aiter_lines():
-                        if not line.startswith("data:"):
-                            continue
-                        data = line[5:].strip()
-                        if not data or data == "[DONE]":
-                            if data == "[DONE]":
-                                if has_token_usage_scope():
-                                    if has_complete_usage(reported_usage):
-                                        record_token_usage("chat", reported_usage)
-                                    else:
-                                        encoding_name = encoding_name_for(app_cfg)
-                                        record_token_usage(
-                                            "chat", reported_usage,
-                                            estimated_prompt_tokens=estimate_messages_tokens(messages, encoding_name),
-                                            estimated_completion_tokens=count_tokens("".join(response_parts), encoding_name),
-                                        )
-                                return
-                            continue
-                        try:
-                            chunk = json.loads(data)
-                        except ValueError:
-                            continue
-                        if chunk.get("error"):
-                            raise RuntimeError(f"LLM 流式响应失败: {chunk['error']}")
-                        if chunk.get("usage"):
-                            reported_usage = chunk["usage"]
-                        choices = chunk.get("choices") or []
-                        if not choices:
-                            continue
-                        delta = choices[0].get("delta") or {}
-                        reasoning = next((
-                            delta.get(key) for key in ("reasoning_content", "reasoning", "thinking")
-                            if isinstance(delta.get(key), str) and delta.get(key)
-                        ), None)
-                        if reasoning:
-                            emitted = True
-                            response_parts.append(reasoning)
-                            yield {"type": "reasoning", "content": reasoning}
-                        content = delta.get("content")
-                        if isinstance(content, str) and content:
-                            emitted = True
-                            response_parts.append(content)
-                            yield {"type": "content", "content": content}
-                    if (response_parts or reported_usage) and has_token_usage_scope():
-                        if has_complete_usage(reported_usage):
-                            record_token_usage("chat", reported_usage)
-                        else:
-                            encoding_name = encoding_name_for(app_cfg)
-                            record_token_usage(
-                                "chat", reported_usage,
-                                estimated_prompt_tokens=estimate_messages_tokens(messages, encoding_name),
-                                estimated_completion_tokens=count_tokens("".join(response_parts), encoding_name),
+    async with timeout_ctx:
+        for attempt in range(retry_count):
+            observed = False
+            response_parts: list[str] = []
+            reported_usage = None
+
+            def _record_stream_usage() -> None:
+                if not has_token_usage_scope():
+                    return
+                if has_complete_usage(reported_usage):
+                    record_token_usage("chat", reported_usage)
+                else:
+                    encoding_name = encoding_name_for(app_cfg)
+                    record_token_usage(
+                        "chat",
+                        reported_usage,
+                        estimated_prompt_tokens=estimate_messages_tokens(messages, encoding_name),
+                        estimated_completion_tokens=count_tokens(
+                            "".join(response_parts), encoding_name
+                        ),
+                    )
+
+            try:
+                async with limiter.context({"stage": "model_request", "model": model}):
+                    async with client.stream(
+                        "POST", url, json=payload, headers=headers, timeout=req_timeout
+                    ) as resp:
+                        if resp.status_code >= 400:
+                            body = (await resp.aread()).decode("utf-8", errors="replace")[:500]
+                            if 400 <= resp.status_code < 500 and resp.status_code != 429:
+                                raise RuntimeError(
+                                    f"LLM 请求失败: HTTP {resp.status_code} {url}\n{body}"
+                                )
+                            raise httpx.HTTPStatusError(
+                                f"HTTP {resp.status_code}", request=resp.request, response=resp
                             )
-        except httpx.HTTPStatusError as e:
-            status_code = e.response.status_code if e.response else None
-            if status_code is not None and 400 <= status_code < 500 and status_code != 429:
-                raise
-            if emitted or attempt + 1 == retry_count:
-                raise
-            retry_after = e.response.headers.get("retry-after") if e.response is not None else None
-            wait_time = compute_retry_delay(attempt, retry_after)
-            logger.warning(
-                "chat_completion_stream HTTP 请求失败，尝试 {}/{}，status={}，等待 {:.2f}s 后重试",
-                attempt + 1, retry_count, status_code, wait_time,
-            )
-            await asyncio.sleep(wait_time)
-        except httpx.RequestError as e:
-            if emitted or attempt + 1 == retry_count:
-                raise
-            wait_time = compute_retry_delay(attempt)
-            logger.warning(
-                "chat_completion_stream 请求失败，尝试 {}/{}，type={}，等待 {:.2f}s 后重试",
-                attempt + 1, retry_count, type(e).__name__, wait_time,
-            )
-            await asyncio.sleep(wait_time)
+
+                        async for line in resp.aiter_lines():
+                            if not line.startswith("data:"):
+                                continue
+                            data = line[5:].strip()
+                            if not data or data == "[DONE]":
+                                if data == "[DONE]":
+                                    _record_stream_usage()
+                                    return
+                                continue
+                            try:
+                                chunk = json.loads(data)
+                            except ValueError:
+                                continue
+                            if chunk.get("error"):
+                                raise RuntimeError(f"LLM 流式响应失败: {chunk['error']}")
+                            if chunk.get("usage"):
+                                reported_usage = chunk["usage"]
+                                observed = True
+                            choices = chunk.get("choices") or []
+                            if not choices:
+                                continue
+                            delta = choices[0].get("delta") or {}
+                            if delta.get("tool_calls"):
+                                observed = True
+                            reasoning = next((
+                                delta.get(key) for key in ("reasoning_content", "reasoning", "thinking")
+                                if isinstance(delta.get(key), str) and delta.get(key)
+                            ), None)
+                            if reasoning:
+                                observed = True
+                                response_parts.append(reasoning)
+                                yield {"type": "reasoning", "content": reasoning}
+                            content = delta.get("content")
+                            if isinstance(content, str) and content:
+                                observed = True
+                                response_parts.append(content)
+                                yield {"type": "content", "content": content}
+                        if response_parts or reported_usage:
+                            _record_stream_usage()
+                        # 正常 EOF 一律结束本轮调用，即使上游未发送 [DONE] 也不得自动重放。
+                        return
+            except httpx.HTTPStatusError as e:
+                status_code = e.response.status_code if e.response else None
+                if status_code is not None and 400 <= status_code < 500 and status_code != 429:
+                    raise
+                # 一旦已收到任何有效 chunk/事件，禁止重试以避免重复输出与多倍计费。
+                if observed or attempt + 1 == retry_count:
+                    raise
+                retry_after = e.response.headers.get("retry-after") if e.response is not None else None
+                wait_time = compute_retry_delay(attempt, retry_after)
+                logger.warning(
+                    "chat_completion_stream HTTP 请求失败，尝试 {}/{}，status={}，等待 {:.2f}s 后重试",
+                    attempt + 1, retry_count, status_code, wait_time,
+                )
+                await asyncio.sleep(wait_time)
+            except httpx.RequestError as e:
+                # 一旦已收到任何有效 chunk/事件，禁止重试以避免重复输出与多倍计费。
+                if observed or attempt + 1 == retry_count:
+                    raise
+                wait_time = compute_retry_delay(attempt)
+                logger.warning(
+                    "chat_completion_stream 请求失败，尝试 {}/{}，type={}，等待 {:.2f}s 后重试",
+                    attempt + 1, retry_count, type(e).__name__, wait_time,
+                )
+                await asyncio.sleep(wait_time)
 
 
 async def chat_completion_stream(
@@ -367,21 +383,26 @@ async def chat_completion_stream(
     max_retries: Optional[int] = None,
     extra_params: Optional[Dict[str, Any]] = None,
     config_group: Literal["extraction", "analysis", "table_name_validation"] = "extraction",
+    total_stream_timeout: Optional[float] = None,
 ) -> AsyncIterator[str]:
     """兼容旧调用方，仅流式返回模型最终回答文本。"""
-    async for event in chat_completion_stream_events(
-        prompt,
-        base_url=base_url,
-        model=model,
-        api_key=api_key,
-        timeout=timeout,
-        messages=messages,
-        max_retries=max_retries,
-        extra_params=extra_params,
-        config_group=config_group,
-    ):
-        if event["type"] == "content":
-            yield event["content"]
+    async with aclosing(
+        chat_completion_stream_events(
+            prompt,
+            base_url=base_url,
+            model=model,
+            api_key=api_key,
+            timeout=timeout,
+            messages=messages,
+            max_retries=max_retries,
+            extra_params=extra_params,
+            config_group=config_group,
+            total_stream_timeout=total_stream_timeout,
+        )
+    ) as stream:
+        async for event in stream:
+            if event["type"] == "content":
+                yield event["content"]
 
 
 def _has_complete_embedding_usage(usage: Any) -> bool:

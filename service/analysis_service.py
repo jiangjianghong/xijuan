@@ -6,6 +6,7 @@ import asyncio
 import copy
 import json
 import re
+from contextlib import aclosing
 from dataclasses import dataclass, replace
 from typing import Any, AsyncIterator, Dict, List, Mapping, Optional, Tuple
 
@@ -1139,18 +1140,21 @@ async def test_rule_analysis_stream(
                 ]
             else:
                 messages = None
-            async for part in chat_completion_stream_events(
-                "" if messages else user_prompt,
-                messages=messages,
-                timeout=cfg.judge_timeout,
-                config_group="analysis",
-                **extra_param_kwargs,
-            ):
-                if part["type"] == "reasoning":
-                    yield {"event": "llm_reasoning_delta", "data": {"content": part["content"]}}
-                else:
-                    parts.append(part["content"])
-                    yield {"event": "llm_delta", "data": {"content": part["content"]}}
+            async with aclosing(
+                chat_completion_stream_events(
+                    "" if messages else user_prompt,
+                    messages=messages,
+                    timeout=cfg.judge_timeout,
+                    config_group="analysis",
+                    **extra_param_kwargs,
+                )
+            ) as stream:
+                async for part in stream:
+                    if part["type"] == "reasoning":
+                        yield {"event": "llm_reasoning_delta", "data": {"content": part["content"]}}
+                    else:
+                        parts.append(part["content"])
+                        yield {"event": "llm_delta", "data": {"content": part["content"]}}
             raw_response = "".join(parts).strip()
 
             yield {
@@ -1263,18 +1267,21 @@ async def test_rule_analysis_stream(
                 ]
             else:
                 messages = None
-            async for part in chat_completion_stream_events(
-                "" if messages else user_prompt,
-                messages=messages,
-                timeout=cfg.judge_timeout,
-                config_group="analysis",
-                **extra_param_kwargs,
-            ):
-                if part["type"] == "reasoning":
-                    yield {"event": "llm_reasoning_delta", "data": {"content": part["content"]}}
-                else:
-                    parts.append(part["content"])
-                    yield {"event": "llm_delta", "data": {"content": part["content"]}}
+            async with aclosing(
+                chat_completion_stream_events(
+                    "" if messages else user_prompt,
+                    messages=messages,
+                    timeout=cfg.judge_timeout,
+                    config_group="analysis",
+                    **extra_param_kwargs,
+                )
+            ) as stream:
+                async for part in stream:
+                    if part["type"] == "reasoning":
+                        yield {"event": "llm_reasoning_delta", "data": {"content": part["content"]}}
+                    else:
+                        parts.append(part["content"])
+                        yield {"event": "llm_delta", "data": {"content": part["content"]}}
             raw_response = "".join(parts).strip()
             yield {"event": "llm_response", "data": {"raw_response": raw_response}}
         except Exception as e:
