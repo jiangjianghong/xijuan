@@ -263,7 +263,7 @@ async def test_debug_stream_runs_retrieval_once_and_retries_llm_only(monkeypatch
     monkeypatch.setattr(
         svc,
         "load_extraction_snapshot",
-        AsyncMock(return_value=SimpleNamespace(chunks=())),
+        AsyncMock(return_value=SimpleNamespace(chunks=(), get_chunk_projections=lambda *a, **kw: ())),
     )
 
     fc = SimpleNamespace(

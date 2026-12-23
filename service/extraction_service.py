@@ -3662,10 +3662,11 @@ async def _hybrid_extract_evidence(
         try:
             if capture_debug:
                 parts: List[str] = []
-                stream = chat_completion_stream_events(
-                    "" if messages else user_prompt, messages=messages
-                )
-                async with aclosing(stream):
+                async with aclosing(
+                    chat_completion_stream_events(
+                        "" if messages else user_prompt, messages=messages
+                    )
+                ) as stream:
                     while True:
                         try:
                             with empty_retry_scope(attempt, state):
@@ -5041,10 +5042,11 @@ async def test_field_extraction_stream(
             state = {"failed": False, "stop_retry": False}
             try:
                 parts: List[str] = []
-                stream = chat_completion_stream_events(
-                    "" if messages else user_prompt, messages=messages
-                )
-                async with aclosing(stream):
+                async with aclosing(
+                    chat_completion_stream_events(
+                        "" if messages else user_prompt, messages=messages
+                    )
+                ) as stream:
                     while True:
                         # 不跨 yield 持有 ContextVar 或 timeout。
                         try:
