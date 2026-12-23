@@ -578,12 +578,16 @@ def _build_temp_field(config: Dict[str, Any]) -> ExtractionField:
     `/test` 与 `/test/stream` 共用；`is_advanced` 必须透传，否则进阶字段在调试时
     不会解析 `<field_result>` 引用与页码联动，调出来的结果与正式抽取不一致。
     """
+    from model.schemas import validate_vl_config_dict
     from utils.empty_retry import EmptyRetryConfig
     from pydantic import ValidationError
 
     try:
         retry_config = EmptyRetryConfig.model_validate(config)
         extra_params = merge_extra_params(config.get("extra_params")) or None
+        raw_vl_config = config.get("vl_config")
+        if raw_vl_config is not None:
+            validate_vl_config_dict(raw_vl_config, config.get("vl_method"))
     except ValidationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except ValueError as exc:

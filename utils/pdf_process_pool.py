@@ -385,7 +385,9 @@ def _compute_safe_scale(
     max_pixels: int | None,
 ) -> float:
     """如果 target_scale 渲染会超过 max_pixels，按比例降到刚好不超。"""
-    if not max_pixels or max_pixels <= 0 or base_w <= 0 or base_h <= 0:
+    if max_pixels is not None and (isinstance(max_pixels, bool) or max_pixels <= 0):
+        raise ValueError("max_pixels 必须大于 0")
+    if max_pixels is None or base_w <= 0 or base_h <= 0:
         return target_scale
     target_pixels = (base_w * target_scale) * (base_h * target_scale)
     if target_pixels <= max_pixels:
@@ -466,7 +468,7 @@ def worker_render_pages(
 
                 img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
                 buf = io.BytesIO()
-                img.save(buf, format="JPEG", quality=quality, optimize=True)
+                img.save(buf, format="JPEG", quality=quality)
                 img_bytes = buf.getvalue()
 
             results.append(base64.b64encode(img_bytes).decode("ascii"))
@@ -485,6 +487,15 @@ def worker_render_grid(
     padding: int = 30,
 ) -> str:
     """在隔离子进程内渲染一批缩略图并拼成 cols 列 PNG 网格（受 max_grid_pixels 约束）。"""
+    if isinstance(cols, bool) or int(cols) < 1:
+        raise ValueError("grid_cols 必须 >= 1")
+    if isinstance(thumb_scale, bool) or thumb_scale <= 0:
+        raise ValueError("thumb_scale 必须大于 0")
+    if isinstance(padding, bool) or padding < 0:
+        raise ValueError("padding 必须 >= 0")
+    if max_grid_pixels is not None and (isinstance(max_grid_pixels, bool) or max_grid_pixels <= 0):
+        raise ValueError("max_pixels 必须大于 0")
+
     indices = list(page_batch)
     if not indices:
         return ""
@@ -492,30 +503,58 @@ def worker_render_grid(
     import fitz
     from PIL import Image
 
-    safe_cols = max(1, int(cols))
+    safe_cols = int(cols)
+    rows_count = (len(indices) + safe_cols - 1) // safe_cols
+    per_cell_max_pixels: int | None = None
+    if max_grid_pixels is not None:
+        # 渲染每张缩略图时就按单格像素预算限幅，防止 A0/A1 工程图叠加高倍率爆内存。
+        per_cell_max_pixels = max(1, int(max_grid_pixels // max(1, rows_count * safe_cols)))
+
     images: list[Image.Image] = []
     with fitz.open(str(pdf_path)) as doc:
         for page_idx in indices:
             page = doc.load_page(page_idx)
-            pix = page.get_pixmap(matrix=fitz.Matrix(thumb_scale, thumb_scale))
+            rect = page.rect
+            actual_scale = _compute_safe_scale(
+                rect.width, rect.height, thumb_scale, per_cell_max_pixels
+            )
+            pix = page.get_pixmap(matrix=fitz.Matrix(actual_scale, actual_scale))
             images.append(Image.frombytes("RGB", (pix.width, pix.height), pix.samples))
 
-    rows_count = (len(images) + safe_cols - 1) // safe_cols
-    cell_w = max(img.width for img in images)
-    cell_h = max(img.height for img in images)
+    cell_w = max(1, max(img.width for img in images))
+    cell_h = max(1, max(img.height for img in images))
+    cell_padding = padding
     grid_w = safe_cols * cell_w
-    grid_h = rows_count * (cell_h + padding)
+    grid_h = rows_count * (cell_h + cell_padding)
+
+    if max_grid_pixels is not None and grid_w * grid_h > max_grid_pixels:
+        ratio = (max_grid_pixels / float(grid_w * grid_h)) ** 0.5
+        cell_w = max(1, int(cell_w * ratio))
+        cell_h = max(1, int(cell_h * ratio))
+        cell_padding = int(cell_padding * ratio) if padding > 0 else 0
+        grid_w = safe_cols * cell_w
+        grid_h = rows_count * (cell_h + cell_padding)
+        if grid_w * grid_h > max_grid_pixels:
+            cell_padding = 0
+            grid_h = rows_count * cell_h
+            if grid_w * grid_h > max_grid_pixels:
+                ratio2 = (max_grid_pixels / float(grid_w * grid_h)) ** 0.5
+                cell_w = max(1, int(cell_w * ratio2))
+                cell_h = max(1, int(cell_h * ratio2))
+                grid_w = safe_cols * cell_w
+                grid_h = rows_count * cell_h
+
     grid = Image.new("RGB", (grid_w, grid_h), "white")
     for i, img in enumerate(images):
         row, col = divmod(i, safe_cols)
-        grid.paste(img, (col * cell_w, row * (cell_h + padding) + padding))
-
-    if max_grid_pixels and max_grid_pixels > 0 and grid_w * grid_h > max_grid_pixels:
-        ratio = (max_grid_pixels / float(grid_w * grid_h)) ** 0.5
-        new_w = max(1, int(grid_w * ratio))
-        new_h = max(1, int(grid_h * ratio))
-        grid = grid.resize((new_w, new_h), Image.Resampling.LANCZOS)
+        tile = img
+        if img.width > cell_w or img.height > cell_h:
+            tile_ratio = min(cell_w / float(img.width), cell_h / float(img.height))
+            new_w = max(1, int(img.width * tile_ratio))
+            new_h = max(1, int(img.height * tile_ratio))
+            tile = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+        grid.paste(tile, (col * cell_w, row * (cell_h + cell_padding) + cell_padding))
 
     buf = io.BytesIO()
-    grid.save(buf, format="PNG", optimize=True)
+    grid.save(buf, format="PNG", compress_level=1)
     return base64.b64encode(buf.getvalue()).decode("ascii")

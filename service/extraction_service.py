@@ -3188,6 +3188,7 @@ async def extract_vl_field(
                 page_range=page_range,
                 max_pages=max_pages,
                 batch_size=cfg.get("batch_size", 2),
+                max_batches=cfg.get("max_batches"),
                 max_pixels=cfg.get("max_pixels", default_max_pixels),
                 batch_prompt_template=cfg.get("batch_prompt_template"),
                 capture_final_prompt=capture_final_prompt,
@@ -3203,7 +3204,7 @@ async def extract_vl_field(
                 max_pages=max_pages,
                 grid_pages=cfg.get("grid_pages", 6),
                 grid_cols=cfg.get("grid_cols", 3),
-                max_concurrent=cfg.get("max_concurrent", 20),
+                max_concurrent=cfg.get("max_concurrent", 4),
                 thumb_scale=cfg.get("thumb_scale", 0.75),
                 key_pages_limit=cfg.get("key_pages_limit", 6),
                 fallback_pages=cfg.get("fallback_pages", 3),
@@ -3261,8 +3262,13 @@ async def _vl_field_extraction_stream(
     vl_retry_count = retry_budget(field, max_retries=MAX_VL_EMPTY_RETRY_COUNT)
     page_range = cfg.get("page_range", "all")
     max_pages = cfg.get("max_pages")
+    preview_max_pages = max_pages
+    if method == "vl_model" and preview_max_pages is None:
+        from service.vl_service.model import DEFAULT_MAX_PAGES
+
+        preview_max_pages = DEFAULT_MAX_PAGES
     target_pages_0idx, pages_capped = vl_client.resolve_target_pages(
-        page_range, total_pages, max_pages
+        page_range, total_pages, preview_max_pages
     )
 
     yield {
@@ -3306,6 +3312,7 @@ async def _vl_field_extraction_stream(
                     page_range=page_range,
                     max_pages=max_pages,
                     batch_size=cfg.get("batch_size", 2),
+                    max_batches=cfg.get("max_batches"),
                     max_pixels=cfg.get("max_pixels", default_max_pixels),
                     batch_prompt_template=cfg.get("batch_prompt_template"),
                     progress_cb=progress_cb,
@@ -3322,7 +3329,7 @@ async def _vl_field_extraction_stream(
                     max_pages=max_pages,
                     grid_pages=cfg.get("grid_pages", 6),
                     grid_cols=cfg.get("grid_cols", 3),
-                    max_concurrent=cfg.get("max_concurrent", 20),
+                    max_concurrent=cfg.get("max_concurrent", 4),
                     thumb_scale=cfg.get("thumb_scale", 0.75),
                     key_pages_limit=cfg.get("key_pages_limit", 6),
                     fallback_pages=cfg.get("fallback_pages", 3),

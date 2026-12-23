@@ -8,7 +8,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Annotated, Any, Dict, List, Literal, Optional
 
-from pydantic import AnyHttpUrl, BaseModel, Field, StrictInt, field_validator, model_serializer, model_validator
+from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, StrictInt, field_validator, model_serializer, model_validator
 from service.text_matching import compile_keyword
 from utils.config import merge_extra_params
 from utils.model_config import ModelConfigRequest
@@ -383,6 +383,87 @@ class VLMethodEnum(str, Enum):
     vl_locate = "vl_locate"
 
 
+class VLConfig(BaseModel):
+    """VL 抽取数值参数强校验模型，保留 page_range / field_hints / 模板等扩展字段。"""
+
+    model_config = ConfigDict(extra="allow")
+
+    max_concurrent: int = Field(4, ge=1, le=32)
+    batch_size: int = Field(2, ge=1, le=10)
+    grid_pages: int = Field(4, ge=1, le=16)
+    grid_cols: int = Field(2, ge=1, le=6)
+    thumb_scale: float = Field(0.5, gt=0.1, le=2.0)
+    max_pixels: int = Field(4_000_000, ge=100_000, le=16_000_000)
+    key_pages_limit: int = Field(5, ge=1, le=20)
+    fallback_pages: int = Field(2, ge=0, le=10)
+    max_pages: int = Field(30, ge=1, le=100)
+    max_batches: int = Field(60, ge=1, le=200)
+
+    @field_validator(
+        "max_concurrent",
+        "batch_size",
+        "grid_pages",
+        "grid_cols",
+        "max_pixels",
+        "key_pages_limit",
+        "fallback_pages",
+        "max_pages",
+        "max_batches",
+        mode="before",
+    )
+    @classmethod
+    def reject_bool_for_int(cls, v):
+        if isinstance(v, bool):
+            raise ValueError("VL 配置整数参数不能为布尔值")
+        return v
+
+    @field_validator("thumb_scale", mode="before")
+    @classmethod
+    def reject_bool_for_float(cls, v):
+        if isinstance(v, bool):
+            raise ValueError("VL 配置 thumb_scale 不能为布尔值")
+        return v
+
+
+def _validate_vl_config_templates_for_method(
+    config: Dict[str, Any], method: Any
+) -> None:
+    """按 vl_method 校验模板占位符。"""
+    method_val = method.value if isinstance(method, Enum) else method
+    if method_val == VLMethodEnum.vl_progressive.value:
+        tpl = config.get("batch_prompt_template")
+        if tpl:
+            required = ["{field_hints}", "{page_label}", "{total_pages}", "{history}"]
+            missing = [r for r in required if r not in tpl]
+            if missing:
+                raise ValueError(f"batch_prompt_template 缺少占位符 {missing}")
+    elif method_val == VLMethodEnum.vl_locate.value:
+        tpl = config.get("locate_prompt_template")
+        if tpl:
+            required = [
+                "{field_hints}",
+                "{page_labels}",
+                "{position_map}",
+                "{grid_rows}",
+                "{grid_cols}",
+            ]
+            missing = [r for r in required if r not in tpl]
+            if missing:
+                raise ValueError(f"locate_prompt_template 缺少占位符 {missing}")
+
+
+def validate_vl_config_dict(
+    v: Dict[str, Any], method: Any = None
+) -> Dict[str, Any]:
+    """校验 vl_config 数值边界与模板占位符，保留原始键不注入多余默认值。"""
+    if not isinstance(v, dict):
+        raise ValueError("vl_config 必须是对象")
+    VLConfig.model_validate(v)
+    if method is not None:
+        _validate_vl_config_templates_for_method(v, method)
+    return v
+
+
 def _validate_bm25_config(config: Dict[str, Any]) -> None:
     """校验 BM25 的数值参数，避免配置错误在抽取任务中才暴露。"""
     top_k = config.get("top_k", config.get("max_results"))
@@ -598,6 +679,11 @@ class ExtractionFieldCreate(BaseModel):
                     raise ValueError("union 模式不允许 VL 通道")
                 if method not in {m.value for m in VLMethodEnum}:
                     raise ValueError(f"VL 混合通道不支持方法: {method}")
+                nested_vl_cfg = item_config.get("vl_config")
+                if nested_vl_cfg is not None:
+                    validate_vl_config_dict(nested_vl_cfg, method)
+                else:
+                    validate_vl_config_dict(item_config, method)
         if vl_count > 1:
             raise ValueError("fallback 模式最多允许一个 VL 通道")
         return self
@@ -635,27 +721,7 @@ class ExtractionFieldCreate(BaseModel):
         if v is None:
             return v
         method = info.data.get("vl_method")
-        if method == VLMethodEnum.vl_progressive:
-            tpl = v.get("batch_prompt_template")
-            if tpl:
-                required = ["{field_hints}", "{page_label}", "{total_pages}", "{history}"]
-                missing = [r for r in required if r not in tpl]
-                if missing:
-                    raise ValueError(f"batch_prompt_template 缺少占位符 {missing}")
-        elif method == VLMethodEnum.vl_locate:
-            tpl = v.get("locate_prompt_template")
-            if tpl:
-                required = [
-                    "{field_hints}",
-                    "{page_labels}",
-                    "{position_map}",
-                    "{grid_rows}",
-                    "{grid_cols}",
-                ]
-                missing = [r for r in required if r not in tpl]
-                if missing:
-                    raise ValueError(f"locate_prompt_template 缺少占位符 {missing}")
-        return v
+        return validate_vl_config_dict(v, method)
 
     @model_validator(mode="after")
     def validate_required_prompt_by_source_type(self):

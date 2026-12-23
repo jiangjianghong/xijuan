@@ -31,6 +31,56 @@ from utils.pdf_process_pool import (
 from utils.vl_client import resolve_target_pages, vl_chat
 
 
+DEFAULT_MAX_CONCURRENT = 4
+
+
+def _validate_int_param(name: str, value: Any, *, min_value: int, max_value: int | None = None) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"vl_config.{name} 必须是整数")
+    if value < min_value:
+        raise ValueError(f"vl_config.{name} 必须 >= {min_value}")
+    if max_value is not None and value > max_value:
+        raise ValueError(f"vl_config.{name} 不能超过 {max_value}")
+    return value
+
+
+def _validate_locate_params(
+    *,
+    max_concurrent: Any,
+    grid_pages: Any,
+    grid_cols: Any,
+    thumb_scale: Any,
+    key_pages_limit: Any,
+    fallback_pages: Any,
+    max_pixels: Any,
+    max_pages: Any,
+) -> tuple[int, int, int, float, int, int, int | None, int | None]:
+    checked_concurrent = _validate_int_param("max_concurrent", max_concurrent, min_value=1, max_value=32)
+    checked_grid_pages = _validate_int_param("grid_pages", grid_pages, min_value=1, max_value=16)
+    checked_grid_cols = _validate_int_param("grid_cols", grid_cols, min_value=1, max_value=6)
+    if isinstance(thumb_scale, bool) or not isinstance(thumb_scale, (int, float)) or thumb_scale <= 0.1 or thumb_scale > 2.0:
+        raise ValueError("vl_config.thumb_scale 必须在 (0.1, 2.0] 范围内")
+    checked_thumb_scale = float(thumb_scale)
+    checked_key_limit = _validate_int_param("key_pages_limit", key_pages_limit, min_value=1, max_value=20)
+    checked_fallback = _validate_int_param("fallback_pages", fallback_pages, min_value=0, max_value=10)
+    checked_max_pixels: int | None = None
+    if max_pixels is not None:
+        checked_max_pixels = _validate_int_param("max_pixels", max_pixels, min_value=1)
+    checked_max_pages: int | None = None
+    if max_pages is not None:
+        checked_max_pages = _validate_int_param("max_pages", max_pages, min_value=1)
+    return (
+        checked_concurrent,
+        checked_grid_pages,
+        checked_grid_cols,
+        checked_thumb_scale,
+        checked_key_limit,
+        checked_fallback,
+        checked_max_pixels,
+        checked_max_pages,
+    )
+
+
 async def vl_locate_extract(
     file_bytes: bytes | Path | str,
     vl_extract_prompt: str,
@@ -41,7 +91,7 @@ async def vl_locate_extract(
     max_pages: int | None = None,
     grid_pages: int = 6,
     grid_cols: int = 3,
-    max_concurrent: int = 20,
+    max_concurrent: int = DEFAULT_MAX_CONCURRENT,
     thumb_scale: float = 0.75,
     key_pages_limit: int = 6,
     fallback_pages: int = 3,
@@ -51,11 +101,31 @@ async def vl_locate_extract(
     capture_final_prompt: bool = False,
     empty_retry_count: int = 0,
 ) -> tuple[str, str, dict[str, Any]]:
-    """两轮 VL 抽取：缩略图网格并行定位 → 关键页高清提取。
+    """两轮 VL 抽取：缩略图网格按需并行定位 → 关键页高清提取。
 
     page_range / max_pages 限定**定位阶段**的候选页；key_pages_limit 限定
     定位**之后**进入高清提取的页数。两者是不同阶段的约束，互不替代。
     """
+    (
+        max_concurrent,
+        grid_pages,
+        grid_cols,
+        thumb_scale,
+        key_pages_limit,
+        fallback_pages,
+        max_pixels,
+        max_pages,
+    ) = _validate_locate_params(
+        max_concurrent=max_concurrent,
+        grid_pages=grid_pages,
+        grid_cols=grid_cols,
+        thumb_scale=thumb_scale,
+        key_pages_limit=key_pages_limit,
+        fallback_pages=fallback_pages,
+        max_pixels=max_pixels,
+        max_pages=max_pages,
+    )
+
     with resolve_pdf_path(file_bytes) as pdf_path_str:
         total_pages = await run_pdf_task(worker_get_page_count, pdf_path_str)
 
@@ -83,7 +153,7 @@ async def vl_locate_extract(
             for batch_start in range(0, len(target_pages), grid_pages)
         ]
         total_grids = len(grid_batches)
-        sem = asyncio.Semaphore(max(1, int(max_concurrent)))
+        sem = asyncio.Semaphore(max_concurrent)
 
         async def scan_grid(grid_idx: int, page_indices: list[int]) -> tuple[list[int], int]:
             page_labels = ", ".join(str(idx + 1) for idx in page_indices)
@@ -103,6 +173,7 @@ async def vl_locate_extract(
 
             try:
                 async with sem:
+                    # 必须在获取信号量许可后按需渲染当前批次，防止多批次 base64 预渲染驻留内存。
                     b64 = await run_pdf_task(
                         worker_render_grid,
                         pdf_path_str,
@@ -111,10 +182,16 @@ async def vl_locate_extract(
                         thumb_scale,
                         max_pixels,
                     )
-                    messages = build_image_messages(
-                        prompt=prompt, b64_images=[b64], system_prompt=vl_system_prompt
-                    )
-                    resp = await vl_chat(messages, max_tokens=512)
+                    messages = None
+                    try:
+                        messages = build_image_messages(
+                            prompt=prompt, b64_images=[b64], system_prompt=vl_system_prompt
+                        )
+                        resp = await vl_chat(messages, max_tokens=512)
+                    finally:
+                        # 单批调用结束后立即释放 base64 与消息体引用，压低并发内存峰值。
+                        del b64
+                        messages = None
             except Exception as e:
                 logger.warning("vl_locate 网格 {} 调用失败: {}", grid_idx + 1, e)
                 return [], 0
@@ -186,6 +263,7 @@ async def vl_locate_extract(
         b64_images=b64_hires,
         system_prompt=vl_system_prompt,
     )
+    del b64_hires
     # 仅对最终关键页 VL 推理做空值重试，不重跑缩略图网格定位与高清渲染。
     async def _infer_once() -> tuple[str, str]:
         try:
@@ -199,11 +277,14 @@ async def vl_locate_extract(
         refs["vl_total_tokens"] += usage.get("total_tokens", 0)
         return parse_vl_json_response(raw)
 
-    value, reason = await run_with_empty_retry(
-        None,
-        _infer_once,
-        budget_override=empty_retry_count,
-        max_retries=MAX_VL_EMPTY_RETRY_COUNT,
-        timeout_fallback=lambda: ("", "VL 空值重试超过总超时预算"),
-    )
+    try:
+        value, reason = await run_with_empty_retry(
+            None,
+            _infer_once,
+            budget_override=empty_retry_count,
+            max_retries=MAX_VL_EMPTY_RETRY_COUNT,
+            timeout_fallback=lambda: ("", "VL 空值重试超过总超时预算"),
+        )
+    finally:
+        extract_messages = None
     return value, reason, refs
