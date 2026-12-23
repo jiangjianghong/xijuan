@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Mapping
 from contextlib import AsyncExitStack
 from typing import Any, AsyncIterator, Dict, List, Literal, Optional
 
@@ -368,6 +369,33 @@ async def chat_completion_stream(
             yield event["content"]
 
 
+def _has_complete_embedding_usage(usage: Any) -> bool:
+    """判断 embedding 响应是否携带完整 usage（prompt/input 与 total 均非负）。"""
+    if not isinstance(usage, Mapping):
+        return False
+
+    def _valid_non_negative(value: Any) -> bool:
+        if isinstance(value, bool) or value is None:
+            return False
+        try:
+            return int(value) >= 0
+        except (TypeError, ValueError, OverflowError):
+            return False
+
+    has_prompt = _valid_non_negative(usage.get("prompt_tokens")) or _valid_non_negative(
+        usage.get("input_tokens")
+    )
+    has_total = _valid_non_negative(usage.get("total_tokens"))
+    return has_prompt and has_total
+
+
+def _first_leaf_exception(exc: BaseException) -> BaseException:
+    """从 ExceptionGroup/BaseExceptionGroup 递归解包首个叶子异常，保持既有异常契约。"""
+    while isinstance(exc, BaseExceptionGroup) and exc.exceptions:
+        exc = exc.exceptions[0]
+    return exc
+
+
 async def get_embeddings(
     texts: List[str],
     *,
@@ -381,8 +409,9 @@ async def get_embeddings(
 ) -> List[List[float]]:
     """批量调用 OpenAI 兼容 /embeddings 接口获取向量。
 
-    批次之间并发执行，结果**按批次索引回填**——顺序错乱会让向量与 chunk
-    静默错位，不会抛异常。
+    采用固定宽度 worker 池 + ``asyncio.TaskGroup`` 消费批次队列：任一批次失败时
+    自动取消并等待全部兄弟 worker 完全退出后，解包抛出首个业务异常（杜绝孤儿批次）。
+    结果**按批次索引回填**——顺序错乱会让向量与 chunk 静默错位，不会抛异常。
 
     Args:
         texts: 待向量化的文本列表。
@@ -399,6 +428,9 @@ async def get_embeddings(
     Returns:
         与 texts 等长、顺序一致的向量列表。
     """
+    if not texts:
+        return []
+
     app_cfg = resolve_model_config(get_config())
     cfg = app_cfg.embedding
     base_url = base_url if base_url is not None else model_override("embedding", "base_url", cfg.base_url)
@@ -409,6 +441,7 @@ async def get_embeddings(
 
     url = f"{base_url.rstrip('/')}/embeddings"
     limiter = get_limiter("global_embedding", app_cfg.concurrency.global_embedding)
+    encoding_name = encoding_name_for(app_cfg)
 
     headers: Dict[str, str] = {"Content-Type": "application/json"}
     if api_key:
@@ -421,6 +454,11 @@ async def get_embeddings(
     context: Dict[str, Any] = {"stage": "embedding", "model": model}
     if task_id:
         context["file_id"] = task_id
+
+    worker_count = min(len(batches), max(1, app_cfg.concurrency.task_embedding))
+    queue: asyncio.Queue[int] = asyncio.Queue()
+    for index in range(len(batches)):
+        queue.put_nowait(index)
 
     async with AsyncExitStack() as outer_stack:
         task_limiter = None
@@ -437,14 +475,18 @@ async def get_embeddings(
         req_timeout = build_httpx_timeout(timeout)
 
         async def _run_batch(batch_index: int, batch: List[str]) -> None:
-            payload: Dict[str, Any] = {
-                "model": model,
-                "input": [
+            # 截断移入 worker 取出批次后并在线程中执行，避免单 tick 全量截断冻结主循环
+            truncated_inputs = await asyncio.to_thread(
+                lambda: [
                     truncate_text_to_tokens(
-                        text, MAX_INPUT_TOKENS, encoding_name=encoding_name_for(app_cfg)
+                        text, MAX_INPUT_TOKENS, encoding_name=encoding_name
                     )
                     for text in batch
-                ],
+                ]
+            )
+            payload: Dict[str, Any] = {
+                "model": model,
+                "input": truncated_inputs,
             }
             for attempt in range(max_retries):
                 try:
@@ -460,27 +502,55 @@ async def get_embeddings(
                     resp.raise_for_status()
                     data = resp.json()
                     slots[batch_index] = [item["embedding"] for item in data["data"]]
-                    encoding_name = encoding_name_for(app_cfg)
                     if has_token_usage_scope():
-                        record_token_usage(
-                            "embedding", data.get("usage"),
-                            estimated_prompt_tokens=sum(count_tokens(text, encoding_name) for text in payload["input"]),
-                            estimated_completion_tokens=0,
-                        )
+                        usage = data.get("usage")
+                        if _has_complete_embedding_usage(usage):
+                            record_token_usage(
+                                "embedding",
+                                usage,
+                                estimated_prompt_tokens=None,
+                                estimated_completion_tokens=0,
+                            )
+                        else:
+                            estimated_prompt = await asyncio.to_thread(
+                                lambda: sum(
+                                    count_tokens(text, encoding_name)
+                                    for text in payload["input"]
+                                )
+                            )
+                            record_token_usage(
+                                "embedding",
+                                usage,
+                                estimated_prompt_tokens=estimated_prompt,
+                                estimated_completion_tokens=0,
+                            )
                     logger.debug("Embedding batch {}/{} 完成", batch_index + 1, len(batches))
                     return
                 except httpx.HTTPStatusError as e:
-                    status_code = e.response.status_code if e.response else None
+                    status_code = e.response.status_code if e.response is not None else None
                     # 4xx（除 429）通常是参数/权限/模型错误，直接抛出不重试
                     if status_code is not None and 400 <= status_code < 500 and status_code != 429:
                         raise
 
+                    raw_detail = ""
+                    if e.response is not None:
+                        try:
+                            raw_detail = e.response.text or ""
+                        except Exception:
+                            raw_detail = ""
+                    else:
+                        raw_detail = str(e)
+                    error_detail = raw_detail[:500]
+
                     if attempt + 1 == max_retries:
+                        logger.error(
+                            "Embedding 请求最终失败 (尝试 {}/{}): status={}, 响应: {}",
+                            attempt + 1, max_retries, status_code, error_detail,
+                        )
                         raise
 
                     retry_after = e.response.headers.get("retry-after") if e.response is not None else None
                     wait_time = compute_retry_delay(attempt, retry_after)
-                    error_detail = e.response.text if e.response else str(e)
                     logger.warning(
                         "Embedding 请求失败 (尝试 {}/{}): status={}, 响应: {}, 等待 {:.2f}s 后重试",
                         attempt + 1, max_retries, status_code, error_detail, wait_time,
@@ -493,21 +563,26 @@ async def get_embeddings(
                     wait_time = compute_retry_delay(attempt)
                     logger.warning(
                         "Embedding 请求失败 (尝试 {}/{}): {}, 等待 {:.2f}s 后重试",
-                        attempt + 1, max_retries, str(e), wait_time,
+                        attempt + 1, max_retries, str(e)[:500], wait_time,
                     )
                     await asyncio.sleep(wait_time)
 
-        tasks = [
-            asyncio.create_task(_run_batch(index, batch))
-            for index, batch in enumerate(batches)
-        ]
+        async def _worker() -> None:
+            while True:
+                try:
+                    batch_index = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+                try:
+                    await _run_batch(batch_index, batches[batch_index])
+                finally:
+                    queue.task_done()
+
         try:
-            await asyncio.gather(*tasks)
-        except BaseException:
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            raise
+            async with asyncio.TaskGroup() as tg:
+                for _ in range(worker_count):
+                    tg.create_task(_worker())
+        except BaseExceptionGroup as eg:
+            raise _first_leaf_exception(eg) from None
 
     return [vector for slot in slots if slot is not None for vector in slot]

@@ -154,6 +154,7 @@ class EmbeddingConfig(BaseModel):
     batch_size: int = Field(32, ge=1)
     timeout: int = Field(60, ge=1)
     retry_count: int = Field(3, ge=1)
+    milvus_flush_window: int = Field(1000, ge=100, le=5000)
 
     @model_validator(mode="before")
     @classmethod
