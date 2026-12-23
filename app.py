@@ -19,6 +19,7 @@ from model.database import get_engine
 from service.init_service import run_init
 from service.agent_conversation_retention_service import agent_conversation_retention_loop
 from service.lease_service import lease_reaper_loop
+from service.mineru_poller import mineru_poller_loop
 from service.retention_service import retention_loop
 from service.runtime_monitor_service import sampler_loop
 from service.settings_auth_service import shutdown_auth_executor
@@ -111,11 +112,17 @@ async def lifespan(app: FastAPI):
         lease_reaper_loop(),
         name="lease-reaper-loop",
     )
+    # Bug 25 阶段 1：MinerU 异步任务轻量后台轮询器
+    mineru_poller_task = asyncio.create_task(
+        mineru_poller_loop(),
+        name="mineru-async-poller",
+    )
     background_tasks = (
         cleanup_task,
         agent_cleanup_task,
         sampler_task,
         lease_reaper_task,
+        mineru_poller_task,
     )
     for task in background_tasks:
         task.add_done_callback(_on_background_task_done)

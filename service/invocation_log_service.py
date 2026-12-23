@@ -135,7 +135,8 @@ async def track_file_call(
         error = f"{type(exc).__name__}: {exc}"
         raise
     finally:
-        if log_id:
+        # 异步 MinerU 轮询解耦时，提交阶段退出不收尾日志，交由后台轮询器续接后统一收尾。
+        if log_id and not getattr(usage, "defer_finalize", False):
             async def _finalize_file() -> None:
                 try:
                     await finalize_file_log(

@@ -151,6 +151,7 @@ async def test_lifespan_shutdown_order_and_task_names(monkeypatch):
     monkeypatch.setattr(app_module, "agent_conversation_retention_loop", fake_loop)
     monkeypatch.setattr(app_module, "sampler_loop", fake_loop)
     monkeypatch.setattr(app_module, "lease_reaper_loop", fake_loop)
+    monkeypatch.setattr(app_module, "mineru_poller_loop", fake_loop)
     monkeypatch.setattr(app_module, "close_http_pools", fake_close_http)
     monkeypatch.setattr(app_module, "_close_milvus_safely", fake_close_milvus)
     monkeypatch.setattr(app_module, "get_engine", lambda: _DummyEngine(fake_dispose))
@@ -162,6 +163,7 @@ async def test_lifespan_shutdown_order_and_task_names(monkeypatch):
         assert sorted(created_names) == [
             "agent-conversation-retention-loop",
             "lease-reaper-loop",
+            "mineru-async-poller",
             "pdf-retention-loop",
             "runtime-monitor-sampler",
         ]
@@ -176,7 +178,7 @@ async def test_lifespan_shutdown_order_and_task_names(monkeypatch):
         "logger_complete",
     ]
     cancel_indices = [i for i, e in enumerate(events) if e.startswith("cancelled:")]
-    assert len(cancel_indices) == 4
+    assert len(cancel_indices) == 5
     assert max(cancel_indices) < events.index("close_http")
 
 

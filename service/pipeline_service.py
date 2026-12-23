@@ -30,7 +30,11 @@ from service.analysis_service import run_analysis, run_analysis_stream
 from service.chunk_service import chunk_content, save_chunks
 from service.embedding_service import embed_chunks, submit_to_milvus
 from service.extraction_service import run_extraction, run_extraction_stream
-from service.mineru_client import MineruTaskTerminalError, compute_mineru_task_fingerprint
+from service.mineru_client import (
+    DeferredRemoteParsing,
+    MineruTaskTerminalError,
+    compute_mineru_task_fingerprint,
+)
 from service.parse_service import parse_file, save_file_content
 from service.stage_status import (
     StaleRunError,
@@ -114,6 +118,14 @@ def _failure_extra_kwargs(current_stage: str, exc: BaseException) -> Dict[str, A
     return {}
 
 
+def _failure_update_kwargs(current_stage: str, exc: BaseException) -> Dict[str, Any]:
+    """写入失败态时的附加字段：parsing 阶段失败一律清空 parsing_substage。"""
+    extra = _failure_extra_kwargs(current_stage, exc)
+    if current_stage == "parsing":
+        return {**extra, "parsing_substage": None}
+    return extra
+
+
 async def _parse_file_with_stream_progress(
     file_path: str,
     file_content_bytes: bytes | Path | str | None,
@@ -122,6 +134,7 @@ async def _parse_file_with_stream_progress(
     parser: str | None = None,
     run_version: int | None = None,
     force_reparse: bool = False,
+    defer_remote_polling: bool = False,
 ) -> AsyncGenerator[tuple[str, Any], None]:
     """执行 parse_file 并在异步轮询期间转发 parsing_progress SSE 事件。"""
     progress_queue: asyncio.Queue[tuple[str, str] | None] = asyncio.Queue()
@@ -147,6 +160,8 @@ async def _parse_file_with_stream_progress(
                 extra_kwargs["force_reparse"] = True
             if "return_parsed_middle" in sig.parameters or has_varkw:
                 extra_kwargs["return_parsed_middle"] = True
+            if defer_remote_polling and ("defer_remote_polling" in sig.parameters or has_varkw):
+                extra_kwargs["defer_remote_polling"] = True
             return await parse_file(
                 file_path,
                 file_content_bytes,
@@ -594,6 +609,7 @@ async def run_pipeline_stream(
     parser: str | None = None,
     run_version: int | None = None,
     frozen_config_snapshot: dict | None = None,
+    deferred_holder: dict[str, Any] | None = None,
 ) -> AsyncGenerator[str, None]:
     """流式文件处理管线，每个阶段完成后 yield SSE 事件。
 
@@ -635,17 +651,34 @@ async def run_pipeline_stream(
         })
 
         content, middle_json_str, middle_json_obj = "", "", None
+        deferred_parse: DeferredRemoteParsing | None = None
         async with contextlib.aclosing(
             _parse_file_with_stream_progress(
                 file_path, file_content_bytes, file_id, session, parser=parser,
                 run_version=effective_run_version,
+                defer_remote_polling=(deferred_holder is not None),
             )
         ) as parse_stream:
             async for kind, payload in parse_stream:
                 if kind == "event":
                     yield payload
+                elif isinstance(payload, DeferredRemoteParsing):
+                    deferred_parse = payload
                 else:
                     content, middle_json_str, middle_json_obj = _unpack_parse_result(payload)
+        if deferred_parse is not None:
+            if deferred_holder is not None:
+                deferred_holder["deferred"] = deferred_parse
+            finalized = True
+            yield _sse_event("parsing_progress", {
+                "file_id": file_id,
+                "stage": "parsing",
+                "task_id": deferred_parse.task_id,
+                "task_status": "remote_polling",
+                "parsing_substage": "remote_polling",
+                "message": "MinerU 异步任务已提交，等待后台轮询完成",
+            })
+            return
         middle_for_mapping = middle_json_obj if isinstance(middle_json_obj, dict) else middle_json_str
         page_mapping = await asyncio.to_thread(
             _build_page_mapping_with_metrics,
@@ -929,7 +962,7 @@ async def run_pipeline_stream(
         await mark_file_failed_with_retry(
             None, file_id, f"{current_stage}_failed", e,
             run_version=effective_run_version,
-            **_failure_extra_kwargs(current_stage, e),
+            **_failure_update_kwargs(current_stage, e),
         )
         yield _sse_event("error", {
             "file_id": file_id,
@@ -963,6 +996,239 @@ async def run_pipeline_stream(
     logger.info("流式处理管线完成: {}", file_id)
 
 
+async def _run_downstream_from_tableing(
+    file_id: str,
+    content: str,
+    page_mapping: list,
+    session: AsyncSession,
+    *,
+    callback_url: str | None = None,
+    callback_mode: str | None = None,
+    effective_snapshot: dict | None = None,
+    effective_run_version: int | None = None,
+) -> tuple[str, Dict[str, Any] | None]:
+    """执行 tableing → chunking → embedding → extracting → analyzing → complete。
+
+    返回 `(final_stage, analysis_summary)`；调用方负责统一异常处理与终态回调。
+    """
+    # ── 阶段 2: AI 校验表格名称 ───────────────────────────────
+    current_stage = "tableing"
+    await _update_file_for_run(
+        session, file_id, effective_run_version,
+        progress="tableing", start_tableing_time=datetime.now(), error=None,
+    )
+
+    await notify_callback(callback_url, file_id, "tableing")
+    tables = await parse_tables(content, file_id, page_mapping=page_mapping)
+    await save_tables(tables, session, **_version_kwarg(effective_run_version))
+
+    await _update_file_for_run(
+        session, file_id, effective_run_version,
+        end_tableing_time=datetime.now(),
+    )
+
+    await notify_callback(
+        callback_url,
+        file_id,
+        "tableing",
+        event="stage_done",
+        data={"total": len(tables), "tables": tables},
+    )
+
+    # ── 阶段 3: 分块 ──────────────────────────────────────────
+    current_stage = "chunking"
+    await _update_file_for_run(
+        session, file_id, effective_run_version,
+        progress="chunking", start_chunking_time=datetime.now(), error=None,
+    )
+
+    await notify_callback(callback_url, file_id, "chunking")
+    chunks = await chunk_content(file_id, content, tables, session, page_mapping=page_mapping)
+    await save_chunks(chunks, session, **_version_kwarg(effective_run_version))
+
+    await _update_file_for_run(
+        session, file_id, effective_run_version,
+        end_chunking_time=datetime.now(),
+    )
+
+    await notify_callback(
+        callback_url,
+        file_id,
+        "chunking",
+        event="stage_done",
+        data={"total": len(chunks), "chunks": chunks},
+    )
+
+    # ── 阶段 4: 向量化 ────────────────────────────────────────
+    current_stage = "embedding"
+    type_cfg = await get_file_type_runtime_config(file_id, session)
+    await _update_file_for_run(
+        session, file_id, effective_run_version,
+        progress="embedding", start_embedding_time=datetime.now(), error=None,
+    )
+
+    await notify_callback(callback_url, file_id, "embedding")
+    if not type_cfg.enable_embedding:
+        logger.info(
+            "{}: file_id={}, type_id={}",
+            EMBEDDING_DISABLED_MESSAGE,
+            file_id,
+            type_cfg.type_id,
+        )
+        await _update_file_for_run(
+            session, file_id, effective_run_version,
+            end_embedding_time=datetime.now(),
+        )
+    else:
+        sub_chunks, embeddings = await embed_chunks(chunks)
+        await assert_run_active(session, file_id, effective_run_version)
+        await submit_to_milvus(sub_chunks, embeddings)
+
+        await _update_file_for_run(
+            session, file_id, effective_run_version,
+            end_embedding_time=datetime.now(),
+        )
+
+    # embedding stage_done 不携带数据，仅作完成信号
+    await notify_callback(callback_url, file_id, "embedding", event="stage_done")
+
+    # ── 阶段 5: 字段提取 ──────────────────────────────────────
+    current_stage = "extracting"
+    await _update_file_for_run(
+        session, file_id, effective_run_version,
+        progress="extracting", start_extracting_time=datetime.now(), error=None,
+    )
+
+    await notify_callback(callback_url, file_id, "extracting")
+    extraction_summary = await run_extraction(
+        file_id,
+        session,
+        callback_url=callback_url,
+        callback_mode=callback_mode,
+        emit_stage_done=False,
+        **_stage_run_kwargs(effective_snapshot, effective_run_version),
+    )
+
+    await _update_file_for_run(
+        session, file_id, effective_run_version,
+        end_extracting_time=datetime.now(),
+    )
+
+    await _emit_extraction_stage_done_callback(
+        callback_url, file_id, extraction_summary
+    )
+
+    # ── 阶段 6: 逻辑分析 ──────────────────────────────────────
+    current_stage = "analyzing"
+    await _update_file_for_run(
+        session, file_id, effective_run_version,
+        progress="analyzing", start_analyzing_time=datetime.now(), error=None,
+    )
+
+    await notify_callback(callback_url, file_id, "analyzing")
+    analysis_summary = await run_analysis(
+        file_id,
+        session,
+        callback_url=callback_url,
+        callback_mode=callback_mode,
+        emit_stage_done=False,
+        mark_complete=False,
+        **_stage_run_kwargs(effective_snapshot, effective_run_version),
+    )
+
+    await _commit_pipeline_complete(session, file_id, effective_run_version)
+    return current_stage, analysis_summary
+
+
+@with_model_config
+async def resume_pipeline_from_tableing(
+    file_id: str,
+    content: str,
+    middle_json_str: str,
+    page_mapping: list,
+    session: AsyncSession,
+    *,
+    callback_url: str | None = None,
+    callback_mode: str | None = None,
+    run_version: int | None = None,
+    frozen_config_snapshot: dict | None = None,
+) -> None:
+    """后台 MinerU 轮询器拉取完解析结果后，从 tableing 推进至 complete。"""
+    current_stage = "parsing"
+    completed = False
+    analysis_summary: Dict[str, Any] | None = None
+    effective_run_version = run_version
+    effective_snapshot = frozen_config_snapshot
+    try:
+        effective_run_version, effective_snapshot = await _resolve_initial_run_state(
+            session, file_id, run_version, frozen_config_snapshot
+        )
+        await _update_file_for_run(
+            session, file_id, effective_run_version,
+            end_parsing_time=datetime.now(),
+        )
+        await save_file_content(
+            file_id, content, session, middle_json=middle_json_str,
+            page_mapping=page_mapping, **_version_kwarg(effective_run_version),
+        )
+        await notify_callback(
+            callback_url,
+            file_id,
+            "parsing",
+            event="stage_done",
+            data={
+                "content": content,
+                "middle_json": middle_json_str,
+                "page_mapping": page_mapping,
+            },
+        )
+        current_stage, analysis_summary = await _run_downstream_from_tableing(
+            file_id,
+            content,
+            page_mapping,
+            session,
+            callback_url=callback_url,
+            callback_mode=callback_mode,
+            effective_snapshot=effective_snapshot,
+            effective_run_version=effective_run_version,
+        )
+        completed = True
+    except StaleRunError as e:
+        logger.warning(
+            "执行版本已失效，静默退出异步续接管线: file_id={}, stage={}, error={}",
+            file_id, current_stage, e,
+        )
+        return
+    except asyncio.CancelledError as e:
+        if not completed:
+            await mark_file_failed_shielded(
+                file_id, f"{current_stage}_failed", e,
+                run_version=effective_run_version,
+                **({"parsing_substage": None} if current_stage == "parsing" else {}),
+            )
+        raise
+    except Exception as e:
+        if completed:
+            raise
+        logger.error("异步续接管线失败: file_id={}, stage={}, error={}", file_id, current_stage, _format_exception(e))
+        await mark_file_failed_with_retry(
+            None, file_id, f"{current_stage}_failed", e,
+            run_version=effective_run_version,
+            **_failure_update_kwargs(current_stage, e),
+        )
+        await notify_callback(
+            callback_url,
+            file_id,
+            f"{current_stage}_failed",
+            event="stage_failed",
+            data={"stage": current_stage, "error": _format_exception(e)},
+        )
+        raise
+
+    await _emit_completion_callbacks(callback_url, file_id, analysis_summary)
+    logger.info("异步续接管线完成: {}", file_id)
+
+
 @with_model_config
 async def run_pipeline(
     file_id: str,
@@ -974,7 +1240,8 @@ async def run_pipeline(
     parser: str | None = None,
     run_version: int | None = None,
     frozen_config_snapshot: dict | None = None,
-) -> None:
+    defer_remote_polling: bool = False,
+) -> DeferredRemoteParsing | None:
     """完整文件处理管线。
 
     按顺序执行：
@@ -1014,10 +1281,14 @@ async def run_pipeline(
         }
         if _supports_kwarg(parse_file, "return_parsed_middle"):
             parse_extra_kwargs["return_parsed_middle"] = True
+        if defer_remote_polling and _supports_kwarg(parse_file, "defer_remote_polling"):
+            parse_extra_kwargs["defer_remote_polling"] = True
         parse_res = await parse_file(
             file_path, file_content_bytes, file_id, session, parser=parser,
             **parse_extra_kwargs,
         )
+        if isinstance(parse_res, DeferredRemoteParsing):
+            return parse_res
         content, middle_json_str, middle_json_obj = _unpack_parse_result(parse_res)
         middle_for_mapping = middle_json_obj if isinstance(middle_json_obj, dict) else middle_json_str
         page_mapping = await asyncio.to_thread(
@@ -1045,132 +1316,16 @@ async def run_pipeline(
             },
         )
 
-        # ── 阶段 2: AI 校验表格名称 ───────────────────────────────
-        current_stage = "tableing"
-        await _update_file_for_run(
-            session, file_id, effective_run_version,
-            progress="tableing", start_tableing_time=datetime.now(), error=None,
-        )
-
-        await notify_callback(callback_url, file_id, "tableing")
-        tables = await parse_tables(content, file_id, page_mapping=page_mapping)
-        await save_tables(tables, session, **_version_kwarg(effective_run_version))
-
-        await _update_file_for_run(
-            session, file_id, effective_run_version,
-            end_tableing_time=datetime.now(),
-        )
-
-        await notify_callback(
-            callback_url,
+        current_stage, analysis_summary = await _run_downstream_from_tableing(
             file_id,
-            "tableing",
-            event="stage_done",
-            data={"total": len(tables), "tables": tables},
-        )
-
-        # ── 阶段 3: 分块 ──────────────────────────────────────────
-        current_stage = "chunking"
-        await _update_file_for_run(
-            session, file_id, effective_run_version,
-            progress="chunking", start_chunking_time=datetime.now(), error=None,
-        )
-
-        await notify_callback(callback_url, file_id, "chunking")
-        chunks = await chunk_content(file_id, content, tables, session, page_mapping=page_mapping)
-        await save_chunks(chunks, session, **_version_kwarg(effective_run_version))
-
-        await _update_file_for_run(
-            session, file_id, effective_run_version,
-            end_chunking_time=datetime.now(),
-        )
-
-        await notify_callback(
-            callback_url,
-            file_id,
-            "chunking",
-            event="stage_done",
-            data={"total": len(chunks), "chunks": chunks},
-        )
-
-        # ── 阶段 4: 向量化 ────────────────────────────────────────
-        current_stage = "embedding"
-        type_cfg = await get_file_type_runtime_config(file_id, session)
-        await _update_file_for_run(
-            session, file_id, effective_run_version,
-            progress="embedding", start_embedding_time=datetime.now(), error=None,
-        )
-
-        await notify_callback(callback_url, file_id, "embedding")
-        if not type_cfg.enable_embedding:
-            logger.info(
-                "{}: file_id={}, type_id={}",
-                EMBEDDING_DISABLED_MESSAGE,
-                file_id,
-                type_cfg.type_id,
-            )
-            await _update_file_for_run(
-                session, file_id, effective_run_version,
-                end_embedding_time=datetime.now(),
-            )
-        else:
-            sub_chunks, embeddings = await embed_chunks(chunks)
-            await assert_run_active(session, file_id, effective_run_version)
-            await submit_to_milvus(sub_chunks, embeddings)
-
-            await _update_file_for_run(
-                session, file_id, effective_run_version,
-                end_embedding_time=datetime.now(),
-            )
-
-        # embedding stage_done 不携带数据，仅作完成信号
-        await notify_callback(callback_url, file_id, "embedding", event="stage_done")
-
-        # ── 阶段 5: 字段提取 ──────────────────────────────────────
-        current_stage = "extracting"
-        await _update_file_for_run(
-            session, file_id, effective_run_version,
-            progress="extracting", start_extracting_time=datetime.now(), error=None,
-        )
-
-        await notify_callback(callback_url, file_id, "extracting")
-        extraction_summary = await run_extraction(
-            file_id,
+            content,
+            page_mapping,
             session,
             callback_url=callback_url,
             callback_mode=callback_mode,
-            emit_stage_done=False,
-            **_stage_run_kwargs(effective_snapshot, effective_run_version),
+            effective_snapshot=effective_snapshot,
+            effective_run_version=effective_run_version,
         )
-
-        await _update_file_for_run(
-            session, file_id, effective_run_version,
-            end_extracting_time=datetime.now(),
-        )
-
-        await _emit_extraction_stage_done_callback(
-            callback_url, file_id, extraction_summary
-        )
-
-        # ── 阶段 6: 逻辑分析 ──────────────────────────────────────
-        current_stage = "analyzing"
-        await _update_file_for_run(
-            session, file_id, effective_run_version,
-            progress="analyzing", start_analyzing_time=datetime.now(), error=None,
-        )
-
-        await notify_callback(callback_url, file_id, "analyzing")
-        analysis_summary = await run_analysis(
-            file_id,
-            session,
-            callback_url=callback_url,
-            callback_mode=callback_mode,
-            emit_stage_done=False,
-            mark_complete=False,
-            **_stage_run_kwargs(effective_snapshot, effective_run_version),
-        )
-
-        await _commit_pipeline_complete(session, file_id, effective_run_version)
         completed = True
 
     except StaleRunError as e:
@@ -1193,7 +1348,7 @@ async def run_pipeline(
         await mark_file_failed_with_retry(
             None, file_id, f"{current_stage}_failed", e,
             run_version=effective_run_version,
-            **_failure_extra_kwargs(current_stage, e),
+            **_failure_update_kwargs(current_stage, e),
         )
         await notify_callback(
             callback_url,
@@ -1217,6 +1372,7 @@ async def run_from_stage_stream(
     run_version: int | None = None,
     frozen_config_snapshot: dict | None = None,
     force_reparse: bool = False,
+    deferred_holder: dict[str, Any] | None = None,
 ) -> AsyncGenerator[str, None]:
     """从指定阶段重新开始处理（流式版本）。
 
@@ -1309,18 +1465,35 @@ async def run_from_stage_stream(
             })
 
             content, middle_json_str, middle_json_obj = "", "", None
+            deferred_parse: DeferredRemoteParsing | None = None
             async with contextlib.aclosing(
                 _parse_file_with_stream_progress(
                     orig_name, pdf_source, file_id, session, parser=parser,
                     run_version=effective_run_version,
                     force_reparse=force_reparse,
+                    defer_remote_polling=(deferred_holder is not None),
                 )
             ) as parse_stream:
                 async for kind, payload in parse_stream:
                     if kind == "event":
                         yield payload
+                    elif isinstance(payload, DeferredRemoteParsing):
+                        deferred_parse = payload
                     else:
                         content, middle_json_str, middle_json_obj = _unpack_parse_result(payload)
+            if deferred_parse is not None:
+                if deferred_holder is not None:
+                    deferred_holder["deferred"] = deferred_parse
+                finalized = True
+                yield _sse_event("parsing_progress", {
+                    "file_id": file_id,
+                    "stage": "parsing",
+                    "task_id": deferred_parse.task_id,
+                    "task_status": "remote_polling",
+                    "parsing_substage": "remote_polling",
+                    "message": "MinerU 异步任务已提交，等待后台轮询完成",
+                })
+                return
             middle_for_mapping = middle_json_obj if isinstance(middle_json_obj, dict) else middle_json_str
             page_mapping = await asyncio.to_thread(
                 _build_page_mapping_with_metrics,
@@ -1633,7 +1806,7 @@ async def run_from_stage_stream(
         await mark_file_failed_with_retry(
             None, file_id, f"{current_stage}_failed", e,
             run_version=effective_run_version,
-            **_failure_extra_kwargs(current_stage, e),
+            **_failure_update_kwargs(current_stage, e),
         )
         yield _sse_event("error", {
             "file_id": file_id,
@@ -1675,7 +1848,8 @@ async def run_from_stage(
     run_version: int | None = None,
     frozen_config_snapshot: dict | None = None,
     force_reparse: bool = False,
-) -> None:
+    defer_remote_polling: bool = False,
+) -> DeferredRemoteParsing | None:
     """从指定阶段重新开始处理。
 
     Args:
@@ -1734,10 +1908,14 @@ async def run_from_stage(
             }
             if _supports_kwarg(parse_file, "return_parsed_middle"):
                 parse_extra_kwargs["return_parsed_middle"] = True
+            if defer_remote_polling and _supports_kwarg(parse_file, "defer_remote_polling"):
+                parse_extra_kwargs["defer_remote_polling"] = True
             parse_res = await parse_file(
                 orig_name, pdf_source, file_id, session, parser=parser,
                 **parse_extra_kwargs,
             )
+            if isinstance(parse_res, DeferredRemoteParsing):
+                return parse_res
             content, middle_json_str, middle_json_obj = _unpack_parse_result(parse_res)
             middle_for_mapping = middle_json_obj if isinstance(middle_json_obj, dict) else middle_json_str
             page_mapping = await asyncio.to_thread(
@@ -1954,7 +2132,7 @@ async def run_from_stage(
         await mark_file_failed_with_retry(
             None, file_id, f"{current_stage}_failed", e,
             run_version=effective_run_version,
-            **_failure_extra_kwargs(current_stage, e),
+            **_failure_update_kwargs(current_stage, e),
         )
         await notify_callback(
             callback_url,

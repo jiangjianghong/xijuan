@@ -16,7 +16,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from model.database import get_session_factory
 from model.tables import File, FileContent
+from service.lease_service import (
+    build_lease_expiry_expr,
+    resolve_lease_ttl,
+)
 from service.mineru_client import (
+    DeferredRemoteParsing,
     MineruAuthError,
     MineruTaskTerminalError,
     MineruUnknownStateError,
@@ -36,6 +41,91 @@ _FILE_CONTENT_RETRY_DELAYS = (1, 2, 4)
 _MINERU_TASK_ID_RETRY_DELAYS = (0.5, 1.0, 2.0)
 _MINERU_TASK_ID_MAX_LEN = 128
 _MYSQL_CONNECTION_ERROR_CODES = {2006, 2013, 2055}
+_ACTIVE_REMOTE_SUBSTAGES = ("submitting", "remote_polling", "fetching")
+_POLLER_LEASE_OWNER = "mineru-poller"
+_UNSET = object()
+_submit_gate_lock = asyncio.Lock()
+
+
+def resolve_max_remote_inflight(mineru_cfg: Any = None) -> int:
+    """解析有效远端 MinerU 活跃任务上限。
+
+    硬约束：未显式配置 ``max_remote_inflight``（值为 None）时，严格继承现有
+    ``mineru.queue_width``，绝不默认放大远端并发。
+    """
+    cfg = mineru_cfg if mineru_cfg is not None else get_config().mineru
+    explicit = getattr(cfg, "max_remote_inflight", None)
+    if explicit is not None:
+        return max(1, int(explicit))
+    return max(1, int(getattr(cfg, "queue_width", 1)))
+
+
+async def _set_parsing_substage(
+    file_id: str,
+    run_version: int | None,
+    substage: Optional[str],
+    *,
+    only_if_current: Optional[str] = None,
+) -> bool:
+    """用独立短会话更新 `files.parsing_substage`（保持 progress='parsing'）。"""
+    conditions = [File.file_id == file_id, File.progress == "parsing"]
+    if run_version is not None:
+        conditions.append(File.run_version == int(run_version))
+    if only_if_current is not None:
+        conditions.append(File.parsing_substage == only_if_current)
+    async with get_session_factory()() as s:
+        res = await s.execute(
+            update(File).where(*conditions).values(parsing_substage=substage)
+        )
+        await s.commit()
+        return bool((getattr(res, "rowcount", 0) or 0) > 0)
+
+
+async def _acquire_remote_submit_slot(
+    file_id: str,
+    run_version: int | None,
+    max_inflight: int,
+    *,
+    poll_sleep: float = 0.2,
+) -> None:
+    """在远端活跃上限内原子预占一个提交名额，并置 `parsing_substage='submitting'`。
+
+    通过模块级锁串行执行「统计活跃数 → 原子置 submitting」，防止高 `submit_concurrency`
+    下多任务同时穿透 `max_remote_inflight`。统计仅包含 `submitting|remote_polling|fetching`
+    且排除自身 `file_id`，避免续接任务自锁。
+    """
+    from sqlalchemy import func
+
+    limit = max(1, int(max_inflight))
+    while True:
+        async with _submit_gate_lock:
+            async with get_session_factory()() as s:
+                active_count = int(
+                    (
+                        await s.execute(
+                            select(func.count(File.file_id)).where(
+                                File.progress == "parsing",
+                                File.parsing_substage.in_(_ACTIVE_REMOTE_SUBSTAGES),
+                                File.file_id != file_id,
+                            )
+                        )
+                    ).scalar()
+                    or 0
+                )
+                if active_count < limit:
+                    conditions = [File.file_id == file_id]
+                    if run_version is not None:
+                        conditions.append(File.run_version == int(run_version))
+                    res = await s.execute(
+                        update(File)
+                        .where(*conditions)
+                        .values(progress="parsing", parsing_substage="submitting")
+                    )
+                    if run_version is not None and (getattr(res, "rowcount", None) == 0):
+                        await assert_run_active(s, file_id, run_version)
+                    await s.commit()
+                    return
+        await asyncio.sleep(poll_sleep)
 
 
 async def _read_mineru_task_state(file_id: str) -> tuple[Optional[str], Optional[str]]:
@@ -71,6 +161,8 @@ async def _persist_mineru_task_state(
     fingerprint: Optional[str],
     *,
     desc: str,
+    parsing_substage: Any = _UNSET,
+    assign_poller_lease: bool = False,
 ) -> None:
     """使用独立短会话 + run_version 守卫 + 退避重试写入或清空 MinerU 任务 ID 与指纹。"""
     clean_task_id: Optional[str] = None
@@ -90,17 +182,25 @@ async def _persist_mineru_task_state(
     task_conditions = [File.file_id == file_id]
     if run_version is not None:
         task_conditions.append(File.run_version == int(run_version))
-    values = {
+    values: dict[str, Any] = {
         "mineru_task_id": clean_task_id,
         "mineru_task_fingerprint": clean_fp,
     }
+    if parsing_substage is not _UNSET:
+        values["parsing_substage"] = parsing_substage
     max_attempts = len(_MINERU_TASK_ID_RETRY_DELAYS) + 1
 
     for attempt in range(1, max_attempts + 1):
         try:
             async with get_session_factory()() as s:
+                row_values = dict(values)
+                if assign_poller_lease:
+                    row_values["lease_owner"] = _POLLER_LEASE_OWNER
+                    row_values["lease_expires_at"] = build_lease_expiry_expr(
+                        s, resolve_lease_ttl()
+                    )
                 res = await s.execute(
-                    update(File).where(*task_conditions).values(**values)
+                    update(File).where(*task_conditions).values(**row_values)
                 )
                 if run_version is not None and (getattr(res, "rowcount", None) == 0):
                     await assert_run_active(s, file_id, run_version)
@@ -234,7 +334,11 @@ async def _save_file_content_once(
     await session.execute(
         update(File)
         .where(*clear_conditions)
-        .values(mineru_task_id=None, mineru_task_fingerprint=None)
+        .values(
+            mineru_task_id=None,
+            mineru_task_fingerprint=None,
+            parsing_substage=None,
+        )
     )
 
     await session.commit()
@@ -252,7 +356,8 @@ async def parse_file(
     pdf_path: Optional[Path] = None,
     force_reparse: bool = False,
     return_parsed_middle: bool = False,
-) -> Tuple[str, str] | Tuple[str, str, Optional[dict]]:
+    defer_remote_polling: bool = False,
+) -> Tuple[str, str] | Tuple[str, str, Optional[dict]] | DeferredRemoteParsing:
     """调用 MinerU 或 PyMuPDF 解析文件，返回 Markdown 内容和 middle_json。
 
     支持传入 `pdf_path`（或直接把 `Path` 作为第二个参数传入）进行流式读盘解析，
@@ -320,6 +425,9 @@ async def parse_file(
         if not is_mineru_async:
             parsing_values["mineru_task_id"] = None
             parsing_values["mineru_task_fingerprint"] = None
+            parsing_values["parsing_substage"] = None
+        elif not defer_remote_polling:
+            parsing_values["parsing_substage"] = None
 
         conditions = [File.file_id == file_id]
         if run_version is not None:
@@ -361,6 +469,119 @@ async def parse_file(
                     gate.get("decision"),
                     gate.get("reason"),
                 )
+        elif is_mineru_async and defer_remote_polling:
+            # 阶段 1 解耦：受 max_remote_inflight（默认严格继承 queue_width）限制，
+            # 仅在 mineru_submit 短槽位内完成探测/上传与任务 ID 落库，随后立即返回
+            # DeferredRemoteParsing 释放 global_pipeline 槽位，由后台 mineru_poller 统一轮询。
+            run_cfg = get_config().mineru
+            max_inflight = resolve_max_remote_inflight(run_cfg)
+            submit_width = max(1, int(getattr(run_cfg, "submit_concurrency", 1)))
+            current_fingerprint = compute_mineru_task_fingerprint(
+                run_cfg.base_url,
+                run_cfg.backend,
+                type_cfg.max_parse_pages,
+            )
+            await _acquire_remote_submit_slot(file_id, run_version, max_inflight)
+            submitted_deferred = False
+            try:
+                limiter = get_limiter("mineru_submit", submit_width)
+                async with limiter.context({"file_id": file_id, "stage": "parsing"}):
+                    resume_task_id: Optional[str] = None
+                    existing_task_id, existing_fp = await _read_mineru_task_state(file_id)
+                    if existing_task_id:
+                        if force_reparse:
+                            logger.info(
+                                "force_reparse=True，跳过旧 MinerU task_id 重新解析: "
+                                "file_id={}, old_task_id={}",
+                                file_id,
+                                existing_task_id,
+                            )
+                        elif existing_fp == current_fingerprint:
+                            resume_task_id = existing_task_id
+                        else:
+                            logger.warning(
+                                "旧 MinerU task_id 指纹为空或不匹配，保守跳过续接并重新提交: "
+                                "file_id={}, old_task_id={}, existing_fp={}, current_fp={}",
+                                file_id,
+                                existing_task_id,
+                                existing_fp or "<empty>",
+                                current_fingerprint,
+                            )
+
+                    async def _save_mineru_task_id_deferred(task_id: str) -> None:
+                        await _persist_mineru_task_state(
+                            file_id,
+                            run_version,
+                            task_id,
+                            current_fingerprint,
+                            desc="保存",
+                            parsing_substage="remote_polling",
+                            assign_poller_lease=True,
+                        )
+
+                    async def _clear_mineru_task_id_deferred() -> None:
+                        await _persist_mineru_task_state(
+                            file_id,
+                            run_version,
+                            None,
+                            None,
+                            desc="清理",
+                        )
+
+                    extra_pdf_kwargs: dict[str, Any] = {"defer_remote_polling": True}
+                    if return_parsed_middle:
+                        extra_pdf_kwargs["return_parsed_middle"] = True
+                    result = await parse_pdf(
+                        file_name=file_path,
+                        **parse_pdf_source_kwargs,
+                        file_id=file_id,
+                        base_url=run_cfg.base_url,
+                        backend=run_cfg.backend,
+                        timeout=run_cfg.parse_timeout,
+                        max_parse_pages=type_cfg.max_parse_pages,
+                        request_mode="async",
+                        submit_timeout=run_cfg.submit_timeout,
+                        poll_interval=run_cfg.poll_interval,
+                        poll_timeout=run_cfg.poll_timeout,
+                        result_timeout=run_cfg.result_timeout,
+                        poll_max_consecutive_errors=run_cfg.poll_max_consecutive_errors,
+                        resume_task_id=resume_task_id,
+                        on_task_submitted=_save_mineru_task_id_deferred,
+                        on_task_cleared=_clear_mineru_task_id_deferred,
+                        on_progress=on_progress,
+                        **extra_pdf_kwargs,
+                    )
+                    if result.get("deferred"):
+                        submitted_deferred = True
+                        task_id = str(result["task_id"])
+                        logger.info(
+                            "MinerU 异步任务已提交并释放管线槽位: file_id={}, task_id={}",
+                            file_id,
+                            task_id,
+                        )
+                        return DeferredRemoteParsing(
+                            file_id=file_id,
+                            task_id=task_id,
+                            fingerprint=current_fingerprint,
+                            run_version=run_version,
+                        )
+                # 极少数情况：续接探测直接返回 completed 并已拉回结果，清副状态并继续
+                await _set_parsing_substage(
+                    file_id, run_version, None, only_if_current="submitting"
+                )
+                content = result["md_content"]
+                middle_json_str = result["middle_json"]
+                raw_obj = result.get("middle_json_obj")
+                middle_json_obj = raw_obj if isinstance(raw_obj, dict) else None
+            except BaseException:
+                if not submitted_deferred:
+                    try:
+                        await _set_parsing_substage(
+                            file_id, run_version, None, only_if_current="submitting"
+                        )
+                    except Exception:
+                        pass
+                raise
         elif is_mineru_async:
             # 解析请求独立限流；排队、提交与轮询期间均不占用数据库连接，取回结果后释放令牌。
             limiter = get_limiter("mineru_parse", get_config().mineru.queue_width)
@@ -492,7 +713,7 @@ async def parse_file(
     except StaleRunError:
         raise
     except Exception as e:
-        extra_values: dict[str, Any] = {}
+        extra_values: dict[str, Any] = {"parsing_substage": None}
         if isinstance(e, MineruTaskTerminalError):
             # 原子终态清理：随错误状态一并清空，不单独发易失败的 UPDATE；
             # MineruAuthError / MineruUnknownStateError 不继承此类，绝不清 ID。

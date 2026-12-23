@@ -307,10 +307,21 @@ async def reap_expired_leases(session: AsyncSession) -> dict[str, int]:
             )
 
     # 2) 处理中 *ing 过期/无租约行 -> 对应 *_failed
+    # 注意：parsing 阶段且处于 remote_polling（且保留 mineru_task_id）的异步任务由
+    # mineru_poller 统一接管判断终态与超时，避免巡检器误收割。
     for ing_status, failed_status in _ING_TO_FAILED.items():
+        conditions = [File.progress == ing_status, reclaimable]
+        if ing_status == "parsing":
+            conditions.append(
+                or_(
+                    File.parsing_substage.is_(None),
+                    File.parsing_substage != "remote_polling",
+                    File.mineru_task_id.is_(None),
+                )
+            )
         result = await session.execute(
             update(File)
-            .where(File.progress == ing_status, reclaimable)
+            .where(*conditions)
             .values(
                 progress=failed_status,
                 error=f"租约过期或服务重启恢复：{ing_status} -> {failed_status}",

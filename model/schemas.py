@@ -271,6 +271,7 @@ class FileStatusResponse(BaseModel):
     file_name: str
     file_size: int
     progress: str
+    parsing_substage: Optional[str] = None
     type_id: str = "default"
     error: Optional[str] = None
     create_time: Optional[datetime] = None
@@ -1105,6 +1106,7 @@ class ProcessingItem(BaseModel):
     file_id: str
     file_name: str
     progress: str
+    parsing_substage: Optional[str] = None
     type_id: str = "default"
     parser: Optional[str] = None
     type_name: Optional[str] = None
@@ -1117,6 +1119,7 @@ class FileDetailResponse(BaseModel):
     file_name: str
     file_size: int
     progress: str
+    parsing_substage: Optional[str] = None
     type_id: str = "default"
     parser: Optional[str] = None
     # 提交解析时传入的入参快照（默认值 ← 传入值合并后的完整结果）。

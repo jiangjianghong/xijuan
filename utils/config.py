@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 from threading import RLock
-from typing import Any, Dict, List, Literal, Mapping
+from typing import Any, Dict, List, Literal, Mapping, Optional
 from urllib.parse import urlparse
 
 import yaml
@@ -97,6 +97,9 @@ class MineruConfig(BaseModel):
     base_url: str = "http://localhost:8888"
     backend: str = "vllm-async-engine"
     queue_width: int = Field(1, ge=1)
+    max_remote_inflight: Optional[int] = Field(None, ge=1)
+    submit_concurrency: int = Field(1, ge=1)
+    coordinator_poll_seconds: float = Field(3.0, ge=1.0, le=30.0)
     pymupdf_queue_width: int = Field(4, ge=1)
     parse_timeout: int = Field(300, ge=1)
     submit_timeout: int = Field(60, ge=1)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import ExitStack, aclosing
+import json
 import os
 from pathlib import Path
 import re
@@ -108,7 +109,12 @@ from service.extraction_service import (
     strip_legacy_model_pages,
 )
 from utils.concurrency import limiter_context
-from service.mineru_client import cancel_remote_task, compute_mineru_task_fingerprint
+from service.mineru_client import (
+    DeferredRemoteParsing,
+    cancel_remote_task,
+    compute_mineru_task_fingerprint,
+)
+from service.mineru_poller import register_deferred_context
 from utils.config import get_config
 from utils.file_utils import generate_file_id
 from utils.milvus_client import get_milvus_client
@@ -284,6 +290,7 @@ async def list_processing(
             FileModel.file_id,
             FileModel.file_name,
             FileModel.progress,
+            FileModel.parsing_substage,
             FileModel.type_id,
             FileModel.parser,
             FileModel.create_time,
@@ -317,6 +324,7 @@ async def list_processing(
             file_id=r.file_id,
             file_name=r.file_name,
             progress=r.progress,
+            parsing_substage=getattr(r, "parsing_substage", None),
             type_id=r.type_id or "default",
             parser=getattr(r, "parser", None),
             type_name=r.type_name,
@@ -816,6 +824,111 @@ async def _finalize_pre_start_failure(
         )
 
 
+def _format_sse_event(event: str, data: dict[str, Any]) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+async def _read_deferred_status_once(file_id: str):
+    """使用独立短会话仅读取标量状态列，查完立即归还连接。"""
+    from model.database import get_session_factory
+
+    async with get_session_factory()() as s:
+        return (
+            await s.execute(
+                select(
+                    FileModel.progress,
+                    FileModel.parsing_substage,
+                    FileModel.error,
+                    FileModel.run_version,
+                ).where(FileModel.file_id == file_id)
+            )
+        ).first()
+
+
+async def _wait_for_deferred_sync(
+    file_id: str,
+    run_version: int | None,
+    *,
+    poll_interval: float = 0.5,
+) -> None:
+    """sync 模式等待后台轮询推进至终态（全程不占 global_pipeline 与长 DB 连接）。"""
+    while True:
+        row = await _read_deferred_status_once(file_id)
+        if row is None:
+            raise RuntimeError(f"文件记录已删除或不存在: {file_id}")
+        progress, _substage, error_msg, actual_ver = row
+        if run_version is not None and actual_ver is not None and int(actual_ver) != int(run_version):
+            raise RuntimeError(f"文件执行已被新版本取代: {file_id}")
+        if progress == "complete":
+            return
+        if isinstance(progress, str) and progress.endswith("_failed"):
+            raise RuntimeError(error_msg or f"文件处理失败: {progress}")
+        await asyncio.sleep(poll_interval)
+
+
+async def _stream_deferred_events(
+    file_id: str,
+    run_version: int | None,
+    task_id: str,
+    *,
+    poll_interval: float = 0.5,
+):
+    """stream 模式等待后台轮询推进至终态，按状态变化推送 SSE（不占管线槽位）。"""
+    last_state: tuple[str | None, str | None] = ("parsing", "remote_polling")
+    while True:
+        await asyncio.sleep(poll_interval)
+        row = await _read_deferred_status_once(file_id)
+        if row is None:
+            yield _format_sse_event(
+                "error",
+                {"file_id": file_id, "stage": "error", "message": "文件记录已删除或不存在"},
+            )
+            return
+        progress, substage, error_msg, actual_ver = row
+        if run_version is not None and actual_ver is not None and int(actual_ver) != int(run_version):
+            yield _format_sse_event(
+                "error",
+                {"file_id": file_id, "stage": "error", "message": "文件执行已被新版本取代"},
+            )
+            return
+        if progress == "complete":
+            yield _format_sse_event(
+                "complete",
+                {"file_id": file_id, "stage": "complete", "message": "文件处理完成"},
+            )
+            return
+        if isinstance(progress, str) and progress.endswith("_failed"):
+            yield _format_sse_event(
+                "error",
+                {"file_id": file_id, "stage": "error", "message": error_msg or f"文件处理失败: {progress}"},
+            )
+            return
+        curr_state = (progress, substage)
+        if curr_state != last_state:
+            last_state = curr_state
+            if progress == "parsing":
+                yield _format_sse_event(
+                    "parsing_progress",
+                    {
+                        "file_id": file_id,
+                        "stage": "parsing",
+                        "task_id": task_id,
+                        "task_status": substage or "parsing",
+                        "parsing_substage": substage,
+                        "message": f"MinerU 解析状态: {substage or 'parsing'}",
+                    },
+                )
+            else:
+                yield _format_sse_event(
+                    progress or "parsing_progress",
+                    {
+                        "file_id": file_id,
+                        "stage": progress or "parsing",
+                        "message": f"当前阶段: {progress}",
+                    },
+                )
+
+
 async def _execute_pipeline_entry(
     file_id: str,
     file_name: str,
@@ -829,6 +942,10 @@ async def _execute_pipeline_entry(
     enable_heartbeat: bool = True,
     reraise: bool = True,
     budget_ticket: str | None = None,
+    deferred_callback_url: str | None = None,
+    deferred_callback_mode: str | None = None,
+    deferred_model_config: dict | None = None,
+    wait_if_deferred: bool = False,
 ) -> Any:
     """非流式管线统一执行包装器（parse/retry × async/sync 共 4 入口复用）。
 
@@ -836,27 +953,62 @@ async def _execute_pipeline_entry(
     1. pipeline_started 标记与排队/进入管线前取消或抛错兜底；
     2. 登记/清理进程内 active_pipeline_tasks[file_id]（支持 force=true 取消）；
     3. 拿到槽位进入执行期后对持租约任务（run_version 非 None）启停 heartbeat_loop；
-    4. 退出时安全释放本轮租约。
+    4. 异步 MinerU 提交返回 DeferredRemoteParsing 时立即退出 pipeline_slot 释放槽位，
+       交由后台 mineru_poller 接管（sync 模式在槽位外短轮询 DB 投影等待终态）；
+    5. 退出时安全释放本轮租约与上传预算票据。
     """
     from model.database import get_session_factory
 
     current_task = _register_active_task(file_id)
     hb_task: asyncio.Task[Any] | None = None
     pipeline_started = False
+    deferred_signal: DeferredRemoteParsing | None = None
+    handed_off_to_poller = False
     try:
         ambient = {"file_id": file_id, **({"file_name": file_name} if file_name else {})}
         with log_context(file_id=file_id, type_id=type_id), limiter_context(**ambient):
             async with pipeline_slot(file_id, file_name=file_name):
                 session_factory = get_session_factory()
                 async with session_factory() as session:
-                    async with track_file_call(log_id, file_id, session):
+                    async with track_file_call(log_id, file_id, session) as usage:
                         pipeline_started = True
                         if enable_heartbeat and run_version is not None and current_task is not None:
                             hb_task = asyncio.create_task(
                                 heartbeat_loop(file_id, current_task),
                                 name=f"lease-hb-{file_id}",
                             )
-                        return await coro_factory(session)
+                        result = await coro_factory(session)
+                        if isinstance(result, DeferredRemoteParsing):
+                            deferred_signal = result
+                            handed_off_to_poller = True
+                            usage.defer_finalize = True
+                            register_deferred_context(
+                                result.file_id,
+                                result.run_version,
+                                callback_url=deferred_callback_url,
+                                callback_mode=deferred_callback_mode,
+                                log_id=log_id,
+                                model_config=deferred_model_config,
+                                type_id=type_id,
+                                file_name=file_name,
+                                is_retry=is_retry,
+                            )
+                            return_value = result
+                        else:
+                            return_value = result
+            # 若已转入后台轮询，此时已彻底退出 pipeline_slot（global_pipeline 槽位已归还）
+            if deferred_signal is not None:
+                with anyio.move_on_after(5.0, shield=True):
+                    await _stop_heartbeat_safely(hb_task)
+                    hb_task = None
+                if wait_if_deferred:
+                    await _wait_for_deferred_sync(
+                        deferred_signal.file_id,
+                        deferred_signal.run_version,
+                    )
+                    return None
+                return return_value
+            return return_value
     except asyncio.CancelledError as e:
         if not pipeline_started:
             await _finalize_pre_start_failure(
@@ -892,7 +1044,7 @@ async def _execute_pipeline_entry(
         with anyio.move_on_after(5.0, shield=True):
             await _stop_heartbeat_safely(hb_task)
         _unregister_active_task(file_id, current_task)
-        if run_version is not None:
+        if run_version is not None and not handed_off_to_poller:
             with anyio.move_on_after(5.0, shield=True):
                 await _release_lease_safely(file_id, run_version)
         if budget_ticket is not None:
@@ -911,17 +1063,23 @@ async def _stream_pipeline_entry(
     is_retry: bool = False,
     enable_heartbeat: bool = True,
     budget_ticket: str | None = None,
+    deferred_holder: dict[str, Any] | None = None,
+    deferred_model_config: dict | None = None,
 ):
     """流式管线统一执行包装器（parse/retry × stream 共 2 入口复用）。
 
     与 ClosingStreamingResponse / bind_context_stream 配合，保证排队期间
     取消/断开/GeneratorExit 与进入管线前抛错均拥有一致的兜底与资源清理。
+    若异步 MinerU 提交返回 DeferredRemoteParsing，则先退出 pipeline_slot 释放
+    global_pipeline 槽位，再通过短 DB 投影轮询继续推送 SSE 至终态。
     """
     from model.database import get_session_factory
 
     current_task = _register_active_task(file_id)
     hb_task: asyncio.Task[Any] | None = None
     pipeline_started = False
+    deferred_signal: DeferredRemoteParsing | None = None
+    handed_off_to_poller = False
     try:
         async with pipeline_slot(file_id, file_name=file_name):
             session_factory = get_session_factory()
@@ -949,6 +1107,35 @@ async def _stream_pipeline_entry(
                     ) as stream:
                         async for event in stream:
                             yield event
+                    if deferred_holder is not None:
+                        maybe_deferred = deferred_holder.get("deferred")
+                        if isinstance(maybe_deferred, DeferredRemoteParsing):
+                            deferred_signal = maybe_deferred
+                            handed_off_to_poller = True
+                            usage.defer_finalize = True
+                            register_deferred_context(
+                                maybe_deferred.file_id,
+                                maybe_deferred.run_version,
+                                log_id=log_id,
+                                model_config=deferred_model_config,
+                                type_id=type_id,
+                                file_name=file_name,
+                                is_retry=is_retry,
+                            )
+        # 此时已退出 pipeline_slot，global_pipeline 槽位已归还
+        if deferred_signal is not None:
+            with anyio.move_on_after(5.0, shield=True):
+                await _stop_heartbeat_safely(hb_task)
+                hb_task = None
+            async with aclosing(
+                _stream_deferred_events(
+                    deferred_signal.file_id,
+                    deferred_signal.run_version,
+                    deferred_signal.task_id,
+                )
+            ) as wait_stream:
+                async for event in wait_stream:
+                    yield event
     except (asyncio.CancelledError, GeneratorExit) as e:
         if not pipeline_started:
             await _finalize_pre_start_failure(
@@ -975,7 +1162,7 @@ async def _stream_pipeline_entry(
         with anyio.move_on_after(5.0, shield=True):
             await _stop_heartbeat_safely(hb_task)
         _unregister_active_task(file_id, current_task)
-        if run_version is not None:
+        if run_version is not None and not handed_off_to_poller:
             with anyio.move_on_after(5.0, shield=True):
                 await _release_lease_safely(file_id, run_version)
         if budget_ticket is not None:
@@ -1065,6 +1252,7 @@ async def _run_pipeline_background(
             file_id, file_name, pdf_path, session,
             callback_url=callback_url, callback_mode=callback_mode,
             parser=parser,
+            defer_remote_polling=True,
             **({"model_config": model_config} if model_config is not None else {}),
         ),
         type_id=type_id,
@@ -1072,6 +1260,9 @@ async def _run_pipeline_background(
         enable_heartbeat=False,
         reraise=False,
         budget_ticket=budget_ticket,
+        deferred_callback_url=callback_url,
+        deferred_callback_mode=callback_mode,
+        deferred_model_config=model_config,
     )
 
 
@@ -1086,6 +1277,7 @@ async def _stream_pipeline_generator(
     budget_ticket: str | None = None,
 ):
     """流式 pipeline 生成器（委托统一流式入口包装器）。"""
+    deferred_holder: dict[str, Any] = {}
     async with aclosing(
         _stream_pipeline_entry(
             file_id,
@@ -1096,12 +1288,15 @@ async def _stream_pipeline_generator(
             lambda session: run_pipeline_stream(
                 file_id, file_name, pdf_path, session,
                 parser=parser,
+                deferred_holder=deferred_holder,
                 **({"model_config": model_config} if model_config is not None else {}),
             ),
             type_id=type_id,
             is_retry=False,
             enable_heartbeat=False,
             budget_ticket=budget_ticket,
+            deferred_holder=deferred_holder,
+            deferred_model_config=model_config,
         )
     ) as stream:
         async for event in stream:
@@ -1395,6 +1590,7 @@ async def parse_file(
                     file_id, file_name, pdf_target, session,
                     callback_url=callback_url, callback_mode=callback_mode.value,
                     parser=effective_parser,
+                    defer_remote_polling=True,
                     **({"model_config": request_model_config} if request_model_config is not None else {}),
                 ),
                 type_id=type_id,
@@ -1402,6 +1598,10 @@ async def parse_file(
                 enable_heartbeat=False,
                 reraise=True,
                 budget_ticket=budget_ticket,
+                deferred_callback_url=callback_url,
+                deferred_callback_mode=callback_mode.value,
+                deferred_model_config=request_model_config,
+                wait_if_deferred=True,
             )
             return ResponseWrapper(
                 message="文件处理完成",
@@ -1428,6 +1628,7 @@ async def get_file_status(file_id: str, db: AsyncSession = Depends(get_db)):
         FileModel.file_name,
         FileModel.file_size,
         FileModel.progress,
+        FileModel.parsing_substage,
         FileModel.type_id,
         FileModel.error,
         FileModel.create_time,
@@ -1445,6 +1646,7 @@ async def get_file_status(file_id: str, db: AsyncSession = Depends(get_db)):
             file_name=file_record.file_name,
             file_size=file_record.file_size,
             progress=file_record.progress,
+            parsing_substage=getattr(file_record, "parsing_substage", None),
             type_id=file_record.type_id or "default",
             error=file_record.error,
             create_time=file_record.create_time,
@@ -1810,6 +2012,7 @@ async def retry_file(
     )
 
     if mode == "stream":
+        deferred_holder: dict[str, Any] = {}
         return ClosingStreamingResponse(
             _stream_pipeline_entry(
                 file_id,
@@ -1822,11 +2025,14 @@ async def retry_file(
                     run_version=new_run_version,
                     frozen_config_snapshot=config_snapshot,
                     force_reparse=force_reparse,
+                    deferred_holder=deferred_holder,
                     **({"model_config": request_model_config} if request_model_config is not None else {}),
                 ),
                 type_id=type_id,
                 is_retry=True,
                 enable_heartbeat=True,
+                deferred_holder=deferred_holder,
+                deferred_model_config=request_model_config,
             ),
             media_type="text/event-stream",
             headers={
@@ -1849,12 +2055,17 @@ async def retry_file(
                 run_version=new_run_version,
                 frozen_config_snapshot=config_snapshot,
                 force_reparse=force_reparse,
+                defer_remote_polling=True,
                 **({"model_config": request_model_config} if request_model_config is not None else {}),
             ),
             type_id=type_id,
             is_retry=True,
             enable_heartbeat=True,
             reraise=True,
+            deferred_callback_url=callback_url,
+            deferred_callback_mode=callback_mode.value,
+            deferred_model_config=request_model_config,
+            wait_if_deferred=True,
         )
         retry_resp_data = {
             "config_versions": version_map_from_snapshot(config_snapshot),
@@ -1881,12 +2092,16 @@ async def retry_file(
                 run_version=new_run_version,
                 frozen_config_snapshot=config_snapshot,
                 force_reparse=force_reparse,
+                defer_remote_polling=True,
                 **({"model_config": request_model_config} if request_model_config is not None else {}),
             ),
             type_id=type_id,
             is_retry=True,
             enable_heartbeat=True,
             reraise=False,
+            deferred_callback_url=callback_url,
+            deferred_callback_mode=callback_mode.value,
+            deferred_model_config=request_model_config,
         )
         retry_resp_data = {
             "config_versions": version_map_from_snapshot(config_snapshot),
@@ -2285,6 +2500,7 @@ async def get_file_detail(file_id: str, db: AsyncSession = Depends(get_db)):
             file_name=file_record.file_name,
             file_size=file_record.file_size,
             progress=file_record.progress,
+            parsing_substage=getattr(file_record, "parsing_substage", None),
             type_id=file_record.type_id or "default",
             parser=getattr(file_record, "parser", None),
             input_params=file_record.input_params or None,

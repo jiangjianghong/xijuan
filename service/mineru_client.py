@@ -11,6 +11,7 @@ import json
 import tempfile
 import time
 import zipfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 from urllib.parse import quote
@@ -42,6 +43,16 @@ class MineruUnknownStateError(RuntimeError):
 
     刻意不继承 ``MineruTaskTerminalError``，确保上层保留 ``mineru_task_id`` 供人工或重试核对。
     """
+
+
+@dataclass(frozen=True)
+class DeferredRemoteParsing:
+    """MinerU 异步任务已提交落库并释放管线槽位，等待后台轮询器接管。"""
+
+    file_id: str
+    task_id: str
+    fingerprint: str
+    run_version: Optional[int] = None
 
 
 def compute_mineru_task_fingerprint(
@@ -1029,6 +1040,7 @@ async def _parse_pdf_async(
     result_spool_threshold_bytes: int = _DEFAULT_SPOOL_THRESHOLD_BYTES,
     zip_warn_ratio: float = _DEFAULT_ZIP_WARN_RATIO,
     return_parsed_middle: bool = False,
+    defer_remote_polling: bool = False,
 ) -> Dict[str, Any]:
     """异步调用 MinerU：提交 /tasks → 轮询 /tasks/{id} → 拉取 /tasks/{id}/result。"""
     deadline = time.monotonic() + timeout
@@ -1108,6 +1120,17 @@ async def _parse_pdf_async(
                     )
                     logger.info("MinerU 异步任务已提交: file_name={}, task_id={}", file_name, task_id)
                     await _invoke_callback(on_task_submitted, task_id)
+                elif defer_remote_polling:
+                    # 续接任务仍处于 active/unknown，同样通知上层落库 remote_polling 并立即释放槽位
+                    await _invoke_callback(on_task_submitted, task_id)
+
+                if defer_remote_polling:
+                    logger.info(
+                        "MinerU 异步任务已转入后台统一轮询: file_name={}, task_id={}",
+                        file_name,
+                        task_id,
+                    )
+                    return {"deferred": True, "task_id": task_id}
 
                 status_url = f"{base_url.rstrip('/')}/tasks/{quote(task_id, safe='')}"
                 consecutive_errors = 0
@@ -1288,6 +1311,111 @@ async def _parse_pdf_async(
         ) from exc
 
 
+async def poll_task_status_once(
+    base_url: str,
+    task_id: str,
+    *,
+    poll_timeout: float = 15.0,
+    client: Any = None,
+) -> tuple[str, Dict[str, Any]]:
+    """轻量单次查询 MinerU 异步任务状态，供后台轮询器复用。
+
+    返回 `(state, payload)`，state 取值：
+    - `"completed"`：远端已完成，可抢单拉取结果；
+    - `"active"`：仍在排队或处理中；
+    - `"failed"`：远端明确失败或取消（可安全清 ID 并标失败）；
+    - `"not_found"`：远端 404/4xx 任务不存在或不可用（可清 ID 并标失败）；
+    - `"auth_error"`：401/403 鉴权失败（必须保留 ID）；
+    - `"unknown"`：未知或空状态（累计满 3 次才标失败，且保留 ID）；
+    - `"transient_error"`：网络异常、5xx/429/408 或非合法 JSON（下一轮重试）。
+    """
+    clean_url = (base_url or "").rstrip("/")
+    clean_task_id = (task_id or "").strip()
+    status_url = f"{clean_url}/tasks/{quote(clean_task_id, safe='')}"
+    http_client = client if client is not None else get_model_client()
+    timeout_cfg = build_httpx_timeout(float(poll_timeout))
+    try:
+        resp = await http_client.get(status_url, timeout=timeout_cfg)
+    except httpx.HTTPError as exc:
+        return "transient_error", {"error": str(exc)}
+
+    status_code = getattr(resp, "status_code", 200)
+    if status_code in (401, 403):
+        body_preview = getattr(resp, "text", "") or ""
+        return "auth_error", {
+            "status_code": status_code,
+            "error": f"HTTP {status_code}: {body_preview[:300]}",
+        }
+    if status_code in _RETRYABLE_STATUS_CODES or status_code >= 500:
+        return "transient_error", {
+            "status_code": status_code,
+            "error": f"HTTP {status_code}",
+        }
+    if status_code == 404 or (400 <= status_code < 500):
+        body_preview = getattr(resp, "text", "") or ""
+        return "not_found", {
+            "status_code": status_code,
+            "error": f"MinerU 异步任务不可用 (HTTP {status_code}): {body_preview[:300]}",
+        }
+
+    try:
+        payload = _parse_json_safe(resp)
+    except _TransientResponseError as exc:
+        return "transient_error", {"error": str(exc)}
+
+    if not isinstance(payload, dict):
+        return "unknown", {"status": "", "raw": str(payload)[:200]}
+
+    raw_status = _extract_task_status(payload)
+    if raw_status in _COMPLETED_STATES:
+        return "completed", payload
+    if raw_status in _FAILED_STATES:
+        return "failed", {"status": raw_status, "error": _extract_task_error(payload)}
+    if raw_status in _ACTIVE_STATES:
+        return "active", {"status": raw_status}
+    return "unknown", {"status": raw_status}
+
+
+async def fetch_async_result_once(
+    base_url: str,
+    task_id: str,
+    *,
+    result_timeout: Optional[int] = None,
+    result_spool_threshold_bytes: Optional[int] = None,
+    zip_warn_ratio: Optional[float] = None,
+    return_parsed_middle: bool = False,
+    client: Any = None,
+) -> Dict[str, Any]:
+    """使用共享 HTTP 连接池流式拉取已完成的 MinerU 异步结果。"""
+    cfg = get_config().mineru
+    effective_timeout = (
+        int(result_timeout)
+        if result_timeout is not None
+        else int(getattr(cfg, "result_timeout", 120))
+    )
+    effective_spool = (
+        int(result_spool_threshold_bytes)
+        if result_spool_threshold_bytes is not None
+        else int(getattr(cfg, "result_spool_threshold_bytes", _DEFAULT_SPOOL_THRESHOLD_BYTES))
+    )
+    effective_zip_ratio = (
+        float(zip_warn_ratio)
+        if zip_warn_ratio is not None
+        else float(getattr(cfg, "zip_warn_ratio", _DEFAULT_ZIP_WARN_RATIO))
+    )
+    http_client = client if client is not None else get_model_client()
+    return await _fetch_async_result(
+        http_client,
+        base_url=base_url,
+        task_id=task_id,
+        result_timeout=effective_timeout,
+        deadline=time.monotonic() + effective_timeout,
+        result_spool_threshold_bytes=effective_spool,
+        zip_warn_ratio=effective_zip_ratio,
+        return_parsed_middle=return_parsed_middle,
+    )
+
+
 async def parse_pdf(
     file_name: str,
     file_content: Optional[bytes] = None,
@@ -1311,6 +1439,7 @@ async def parse_pdf(
     result_spool_threshold_bytes: Optional[int] = None,
     zip_warn_ratio: Optional[float] = None,
     return_parsed_middle: bool = False,
+    defer_remote_polling: bool = False,
 ) -> Dict[str, Any]:
     """调用 MinerU 服务解析 PDF 文件，按配置在 sync / async 两种请求模式间分流。"""
     cfg = get_config().mineru
@@ -1374,6 +1503,7 @@ async def parse_pdf(
             result_spool_threshold_bytes=effective_spool_threshold,
             zip_warn_ratio=effective_zip_warn_ratio,
             return_parsed_middle=return_parsed_middle,
+            defer_remote_polling=defer_remote_polling,
         )
 
     return await _parse_pdf_sync(
