@@ -182,8 +182,10 @@ class MilvusConfig(BaseModel):
     nlist: int = 1024
     search_topk: int = 10
     # 抽取链路单文件全量打分的子块数上限。超过则回落 ANN——4096 维下
-    # 20000 子块 ≈ 327MB，再往上会在多文件并发时打爆内存。
-    max_bruteforce_subchunks: int = 20000
+    # 4000 子块 ≈ 62.5 MiB 单份 float32 矩阵峰值可控；设为 0 时关闭精确路径全走 ANN。
+    max_bruteforce_subchunks: int = Field(4000, ge=0, le=20000)
+    # 大文件/Agent 过滤 ANN 检索的 IVF 探簇数（nprobe）。
+    ann_nprobe: int = Field(64, ge=8, le=4096)
     # 相对分差：只保留 score >= max_score * score_ratio 的结果。
     # 取代 top_k 硬切（硬 top_k 本身就是「召回不到」的另一半原因）。
     score_ratio: float = 0.85

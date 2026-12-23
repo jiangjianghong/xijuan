@@ -378,6 +378,7 @@ class MilvusClient:
         top_k: int = 10,
         file_id: Optional[str] = None,
         score_threshold: Optional[float] = None,
+        nprobe: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """向量检索。
 
@@ -386,14 +387,16 @@ class MilvusClient:
             top_k: 返回条数。
             file_id: 限定文件 ID。
             score_threshold: 分数阈值过滤。
+            nprobe: 可选覆盖 IVF 探簇数；未传时读取配置 milvus.ann_nprobe。
 
         Returns:
             检索结果列表。
         """
         cfg = self._live_config()
+        effective_nprobe = max(1, int(nprobe if nprobe is not None else getattr(cfg, "ann_nprobe", 64)))
         search_params = {
             "metric_type": cfg.metric_type,
-            "params": {"nprobe": 16},
+            "params": {"nprobe": effective_nprobe},
         }
         expr = f'file_id == "{file_id}"' if file_id else None
         rpc_timeout = cfg.rpc_timeout
@@ -428,14 +431,16 @@ class MilvusClient:
         score_threshold: Optional[float] = None,
         score_ratio: float = 0.0,
         batch_size: int = 1000,
+        nprobe: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """按阈值分批收集 ANN 候选，避免单次 search 的 top-k 上限。"""
         cfg = self._live_config()
+        effective_nprobe = max(1, int(nprobe if nprobe is not None else getattr(cfg, "ann_nprobe", 64)))
         expr = f'file_id == "{file_id}"' if file_id else None
         rpc_timeout = cfg.rpc_timeout
         param = {
             "metric_type": cfg.metric_type,
-            "params": {"nprobe": 16},
+            "params": {"nprobe": effective_nprobe},
         }
         iterator = self._run_with_collection(
             lambda col: col.search_iterator(

@@ -15,10 +15,9 @@ from service.extraction_service import (
     search_chunk_db,
     search_context,
     search_rule,
-    search_vector_db,
+    search_vector_db_ann,
 )
 from service.extraction_snapshot import FileExtractionSnapshot
-from service.file_vector_index import FileVectorIndex, load_file_vector_index
 from utils.config import get_config
 from utils.tokenizer import count_tokens
 from utils.pdf_process_pool import run_pdf_task, worker_render_pages
@@ -50,9 +49,6 @@ class AgentFileContext:
     file_name: str
     snapshot: FileExtractionSnapshot
     include_source: bool = True
-    vector_index: FileVectorIndex | None = None
-    vector_index_loaded: bool = False
-    vector_index_error: str | None = None
 
 
 @dataclass
@@ -66,9 +62,6 @@ class AgentToolContext:
     tool_result_max_chars: int = DEFAULT_RESULT_MAX_CHARS
     tool_result_max_tokens: int | None = None
     encoding_name: str | None = None
-    vector_index: FileVectorIndex | None = None
-    vector_index_loaded: bool = False
-    vector_index_error: str | None = None
 
     def __post_init__(self) -> None:
         # 保留旧测试与外部调用的单文件构造方式。
@@ -78,9 +71,6 @@ class AgentToolContext:
                 file_name=self.file_name or self.file_id,
                 snapshot=self.snapshot,
                 include_source=False,
-                vector_index=self.vector_index,
-                vector_index_loaded=self.vector_index_loaded,
-                vector_index_error=self.vector_index_error,
             )
 
     @property
@@ -100,11 +90,6 @@ class AgentToolContext:
         if item is None:
             raise ValueError(f"file_id 不在当前消息引用范围内: {selected}")
         return item
-
-    def sync_legacy_vector_state(self, item: AgentFileContext) -> None:
-        self.vector_index = item.vector_index
-        self.vector_index_loaded = item.vector_index_loaded
-        self.vector_index_error = item.vector_index_error
 
 
 def _object(properties: dict[str, Any], required: list[str]) -> dict[str, Any]:
@@ -556,22 +541,6 @@ def _merge_ranked(rows: list[dict[str, Any]], top_k: int) -> list[dict[str, Any]
     return merged
 
 
-async def _vector_index(file_context: AgentFileContext, context: AgentToolContext) -> FileVectorIndex | None:
-    if file_context.vector_index_error:
-        raise ValueError(file_context.vector_index_error)
-    if not file_context.vector_index_loaded:
-        file_context.vector_index_loaded = True
-        try:
-            file_context.vector_index = await load_file_vector_index(
-                file_context.file_id, file_context.snapshot.chunks
-            )
-        except Exception as exc:
-            file_context.vector_index_error = f"向量索引加载失败: {exc}"
-            raise ValueError(file_context.vector_index_error) from exc
-        context.sync_legacy_vector_state(file_context)
-    return file_context.vector_index
-
-
 async def execute_tool(name: str, args: dict[str, Any], context: AgentToolContext) -> ToolOutput:
     def result_json(value: Any) -> str:
         return _json_result(
@@ -683,10 +652,14 @@ async def execute_tool(name: str, args: dict[str, Any], context: AgentToolContex
         errors = []
         for item in files:
             try:
-                index = await _vector_index(item, context)
-                found = await search_vector_db(item.file_id, {"query_text": query.strip(), "top_k": top_k}, index)
+                parents = {chunk.chunk_id: chunk for chunk in item.snapshot.chunks}
+                found = await search_vector_db_ann(
+                    item.file_id,
+                    {"query_text": query.strip(), "top_k": top_k},
+                    parents=parents,
+                )
                 rows.extend(_tag_source(item, row) for row in found)
-            except ValueError as exc:
+            except Exception as exc:
                 errors.append({"file_id": item.file_id, "file_name": item.file_name, "error": str(exc)})
         return ToolOutput(result_json({"results": _merge_ranked(rows, top_k), "errors": errors}))
 

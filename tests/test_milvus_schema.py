@@ -4,9 +4,10 @@ from utils.config import MilvusConfig
 
 
 def test_milvus_config_has_bruteforce_threshold_default():
-    """子块数超阈值时抽取链路回落 ANN，这是内存兜底线。"""
+    """子块数超阈值时抽取链路回落 ANN，这是内存兜底线（0=关闭精确路径）。"""
     cfg = MilvusConfig()
-    assert cfg.max_bruteforce_subchunks == 20000
+    assert cfg.max_bruteforce_subchunks == 4000
+    assert cfg.ann_nprobe == 64
 
 
 def test_milvus_config_has_score_ratio_default():

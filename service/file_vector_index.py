@@ -62,14 +62,17 @@ class FileVectorIndex:
 
 
 def l2_normalize(matrix: np.ndarray) -> np.ndarray:
-    """按行 L2 归一化，使点积等价于余弦相似度。
+    """按行原地 L2 归一化，使点积等价于余弦相似度。
 
-    与 Milvus 的 metric_type=COSINE 口径对齐。embedding 接口通常已返回
-    单位向量，这里仍显式归一化作为防御；零向量除零保护避免产生 NaN。
+    与 Milvus 的 metric_type=COSINE 口径对齐。原地除以范数以避免在大矩阵上
+    分配第二份 float32 副本；零向量除零保护避免产生 NaN。
     """
+    if not np.issubdtype(matrix.dtype, np.floating):
+        matrix = np.asarray(matrix, dtype=np.float32)
     norms = np.linalg.norm(matrix, axis=1, keepdims=True)
     norms[norms == 0] = 1.0
-    return matrix / norms
+    np.divide(matrix, norms, out=matrix)
+    return matrix
 
 
 def select_parent_hits(
@@ -91,7 +94,7 @@ def select_parent_hits(
 
     Args:
         index: 单文件向量索引。
-        query_vector: 查询向量，内部会归一化。
+        query_vector: 查询向量，内部会复制后原地归一化（不修改调用方数组）。
         score_threshold: 绝对相似度下限，None 表示不设。
         score_ratio: 相对分差系数，0 表示不做相对筛选。
         top_k: 显式配置的返回条数上限；None 表示未配。
@@ -103,8 +106,9 @@ def select_parent_hits(
     if index.matrix is None or index.size == 0:
         return []
 
-    query = np.asarray(query_vector, dtype=np.float32).reshape(1, -1)
-    query = l2_normalize(query)[0]
+    query = np.array(query_vector, dtype=np.float32, copy=True).reshape(1, -1)
+    l2_normalize(query)
+    query = query[0]
 
     scores = index.matrix @ query
 
@@ -128,42 +132,129 @@ def select_parent_hits(
     return ranked[:limit]
 
 
+async def select_parent_hits_async(
+    index: FileVectorIndex,
+    query_vector: np.ndarray,
+    *,
+    score_threshold: Optional[float],
+    score_ratio: float,
+    top_k: Optional[int],
+    max_results: int,
+) -> List[Tuple[str, float]]:
+    """在工作线程中执行单文件全量点积打分与父块去重，避免阻塞事件循环。"""
+    return await asyncio.to_thread(
+        select_parent_hits,
+        index,
+        query_vector,
+        score_threshold=score_threshold,
+        score_ratio=score_ratio,
+        top_k=top_k,
+        max_results=max_results,
+    )
+
+
 def _max_subchunks() -> int:
     """全量打分的子块数上限。独立成函数便于测试覆盖。"""
     return get_config().milvus.max_bruteforce_subchunks
 
 
-def _drain_iterator(iterator: Any) -> List[Dict[str, Any]]:
-    """把 query_iterator 取空。空批表示结束。"""
+def _drain_iterator(
+    iterator: Any,
+    limit: Optional[int] = None,
+) -> Tuple[List[Dict[str, Any]], bool]:
+    """分批拉取 query_iterator；每批累加一旦超过 limit 立刻停拉并关闭。
+
+    Returns:
+        (rows, exceeded): exceeded 为 True 时 rows 为空列表，调用方直接降级 ANN。
+    """
     rows: List[Dict[str, Any]] = []
+    exceeded = False
     try:
         while True:
             batch = iterator.next()
             if not batch:
-                return rows
+                break
+            if limit is not None and len(rows) + len(batch) > limit:
+                rows.clear()
+                exceeded = True
+                break
             rows.extend(batch)
+        return rows, exceeded
     finally:
         close = getattr(iterator, "close", None)
         if close is not None:
             close()
 
 
-def _load_sync(file_id: str, limit: int) -> List[Dict[str, Any]]:
-    """同步拉取该文件的全部子块向量。由 to_thread 调用。"""
+def _load_and_build_sync(
+    file_id: str,
+    parents: Dict[str, Any],
+    limit: int,
+) -> FileVectorIndex:
+    """在工作线程内完成拉取、超限即停、拆箱、释放原始列表与原地 L2 归一化。"""
+    if limit <= 0:
+        logger.debug(
+            "file_id={} max_bruteforce_subchunks={}，关闭精确路径直接走 ANN",
+            file_id, limit,
+        )
+        return FileVectorIndex(
+            file_id=file_id,
+            sub_ids=(),
+            parent_ids=(),
+            matrix=None,
+            parents=parents,
+            degraded=True,
+        )
+
     collection = get_milvus_client().ensure_collection()
     iterator = collection.query_iterator(
         batch_size=_QUERY_BATCH_SIZE,
         expr=f'file_id == "{file_id}"',
         output_fields=LOAD_OUTPUT_FIELDS,
     )
-    rows = _drain_iterator(iterator)
-    if len(rows) > limit:
-        # 超限就不必再构矩阵了，调用方会走 ANN
+    rows, exceeded = _drain_iterator(iterator, limit=limit)
+    if exceeded:
+        del rows
         logger.warning(
-            "file_id={} 子块数 {} 超过全量打分上限 {}，本次检索回落 ANN",
-            file_id, len(rows), limit,
+            "file_id={} 子块数超过全量打分上限 {}，已立即停止拉取并回落 ANN",
+            file_id, limit,
         )
-    return rows
+        return FileVectorIndex(
+            file_id=file_id,
+            sub_ids=(),
+            parent_ids=(),
+            matrix=None,
+            parents=parents,
+            degraded=True,
+        )
+
+    if not rows:
+        return FileVectorIndex(
+            file_id=file_id,
+            sub_ids=(),
+            parent_ids=(),
+            matrix=None,
+            parents=parents,
+            degraded=False,
+        )
+
+    sub_ids = tuple(r["chunk_id"] for r in rows)
+    parent_ids = tuple(r["parent_chunk_id"] for r in rows)
+    count = len(rows)
+    matrix = np.array([r["embedding"] for r in rows], dtype=np.float32)
+    # 立即释放 Python list[dict] / list[float] 原始引用，避免双份长期驻留。
+    del rows
+    l2_normalize(matrix)
+    logger.debug("file_id={} 载入 {} 个子块向量用于全量打分", file_id, count)
+
+    return FileVectorIndex(
+        file_id=file_id,
+        sub_ids=sub_ids,
+        parent_ids=parent_ids,
+        matrix=matrix,
+        parents=parents,
+        degraded=False,
+    )
 
 
 async def load_file_vector_index(
@@ -171,8 +262,8 @@ async def load_file_vector_index(
 ) -> FileVectorIndex:
     """拉取单文件全部子块向量，构建只读索引。
 
-    Milvus 的 gRPC 是同步调用，且这里可能传输上百 MB——必须经 to_thread
-    移出事件循环，否则期间所有并发请求（含前端高频轮询）全部冻结。
+    Milvus 的 gRPC 拉取、np.array 拆箱与原地 L2 归一化均在工作线程内执行，
+    彻底避免阻塞事件循环（N11）。超阈值时在刚超限批次即停拉并置 degraded=True。
 
     Args:
         file_id: 文件 ID。
@@ -180,40 +271,9 @@ async def load_file_vector_index(
             属性；用于构建命中后取文本的查找表。
 
     Returns:
-        FileVectorIndex。子块数超阈值时 degraded=True 且 matrix=None；
-        文件无向量（存量文件未重跑）时 size=0。
+        FileVectorIndex。子块数超阈值或 max_bruteforce_subchunks<=0 时
+        degraded=True 且 matrix=None；文件无向量（存量文件未重跑）时 size=0。
     """
     parents = {p.chunk_id: p for p in parent_chunks}
     limit = _max_subchunks()
-
-    rows = await asyncio.to_thread(_load_sync, file_id, limit)
-
-    if not rows:
-        return FileVectorIndex(
-            file_id=file_id, sub_ids=(), parent_ids=(), matrix=None,
-            parents=parents, degraded=False,
-        )
-
-    if len(rows) > limit:
-        return FileVectorIndex(
-            file_id=file_id,
-            sub_ids=tuple(r["chunk_id"] for r in rows),
-            parent_ids=tuple(r["parent_chunk_id"] for r in rows),
-            matrix=None,
-            parents=parents,
-            degraded=True,
-        )
-
-    matrix = l2_normalize(
-        np.array([r["embedding"] for r in rows], dtype=np.float32)
-    )
-    logger.debug("file_id={} 载入 {} 个子块向量用于全量打分", file_id, len(rows))
-
-    return FileVectorIndex(
-        file_id=file_id,
-        sub_ids=tuple(r["chunk_id"] for r in rows),
-        parent_ids=tuple(r["parent_chunk_id"] for r in rows),
-        matrix=matrix,
-        parents=parents,
-        degraded=False,
-    )
+    return await asyncio.to_thread(_load_and_build_sync, file_id, parents, limit)

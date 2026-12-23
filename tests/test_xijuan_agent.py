@@ -617,28 +617,28 @@ def test_summary_input_budget_counts_json_escaping(text):
 
 
 @pytest.mark.asyncio
-async def test_vector_index_loads_only_on_first_vector_tool_call(monkeypatch):
+async def test_vector_tool_uses_ann_without_caching_matrix(monkeypatch):
     from xijuan_agent import tools
 
-    calls = 0
+    ann_calls = []
 
-    async def load_index(_file_id, _chunks):
-        nonlocal calls
-        calls += 1
-        return object()
+    async def fake_search_ann(file_id, config, *, parents, candidate_only=False):
+        ann_calls.append((file_id, config, set(parents.keys()), candidate_only))
+        return [{"chunk_id": "chunk-1", "score": 0.9}]
 
-    async def search_vector(_file_id, _config, index):
-        assert index is not None
-        return [{"chunk_id": "chunk-1"}]
-
-    monkeypatch.setattr(tools, "load_file_vector_index", load_index)
-    monkeypatch.setattr(tools, "search_vector_db", search_vector)
+    monkeypatch.setattr(tools, "search_vector_db_ann", fake_search_ann)
     context = AgentToolContext(file_id="file-1", snapshot=_snapshot())
+
+    assert not hasattr(context, "vector_index")
+    assert not hasattr(context.get_file("file-1"), "vector_index")
 
     await execute_tool("search_vector_db", {"file_ids": ["file-1"], "query_text": "付款"}, context)
     await execute_tool("search_vector_db", {"file_ids": ["file-1"], "query_text": "期限"}, context)
 
-    assert calls == 1
+    assert len(ann_calls) == 2
+    assert ann_calls[0][0] == "file-1"
+    assert ann_calls[0][1]["query_text"] == "付款"
+    assert ann_calls[1][1]["query_text"] == "期限"
 
 
 @pytest.mark.asyncio

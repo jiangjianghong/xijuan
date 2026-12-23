@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import asyncio
+import inspect
 import json
 import re
 from types import SimpleNamespace
@@ -1928,6 +1929,15 @@ async def search_vector_db(
         )
         return []
 
+    if index.degraded:
+        logger.warning(
+            "file_id={} 子块数超全量打分上限或已关闭精确路径，本次 vector_db 检索走 ANN",
+            file_id,
+        )
+        return await _search_vector_db_ann(
+            file_id, config, query_texts, index, candidate_only=candidate_only
+        )
+
     if index.size == 0:
         logger.warning(
             "file_id={} 在当前 Milvus collection 中无任何子块向量，"
@@ -1935,15 +1945,6 @@ async def search_vector_db(
             file_id, file_id,
         )
         return []
-
-    if index.degraded:
-        logger.warning(
-            "file_id={} 子块数超全量打分上限，本次 vector_db 检索降级为 ANN",
-            file_id,
-        )
-        return await _search_vector_db_ann(
-            file_id, config, query_texts, index, candidate_only=candidate_only
-        )
 
     vectors = await get_embeddings(query_texts)
     if not vectors or len(vectors) != len(query_texts):
@@ -1959,7 +1960,8 @@ async def search_vector_db(
 
     results: List[Dict[str, Any]] = []
     for keyword, vector in zip(query_texts, vectors):
-        hits = select_parent_hits(
+        hits = await asyncio.to_thread(
+            select_parent_hits,
             index,
             np.asarray(vector, dtype=np.float32),
             score_threshold=score_threshold,
@@ -1977,55 +1979,148 @@ async def search_vector_db(
     return results
 
 
+def _supports_kwarg(func: Any, name: str) -> bool:
+    """检查目标可调用对象是否接受指定关键字参数（含 **kwargs）。"""
+    try:
+        params = inspect.signature(func).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.name == name or p.kind == inspect.Parameter.VAR_KEYWORD
+        for p in params
+    )
+
+
+def _rank_ann_parent_hits(
+    raw_hits: Iterable[Dict[str, Any]],
+    parent_map: Mapping[str, Any],
+    *,
+    score_threshold: Optional[float],
+    score_ratio: float,
+    limit: Optional[int],
+) -> List[Tuple[str, float]]:
+    """将 ANN 子块命中对齐为精确路径口径的父块结果。
+
+    处理顺序：过滤有效父块 → 按 parent_chunk_id 去重取最高子块分 →
+    降序排序 → 绝对阈值 → 相对分差（score_ratio）→ 条数截断。
+    """
+    best: Dict[str, float] = {}
+    for hit in raw_hits:
+        parent_id = hit.get("parent_chunk_id")
+        if not parent_id or parent_id not in parent_map:
+            continue
+        score = float(hit.get("score", 0.0))
+        if parent_id not in best or score > best[parent_id]:
+            best[parent_id] = score
+
+    ranked = sorted(best.items(), key=lambda kv: kv[1], reverse=True)
+
+    if score_threshold is not None:
+        ranked = [(p, s) for p, s in ranked if s >= score_threshold]
+
+    if ranked and score_ratio and score_ratio > 0:
+        floor = ranked[0][1] * score_ratio
+        ranked = [(p, s) for p, s in ranked if s >= floor]
+
+    if limit is not None:
+        ranked = ranked[:limit]
+    return ranked
+
+
 async def _search_vector_db_ann(
     file_id: str,
     config: Dict[str, Any],
     query_texts: List[str],
-    index: FileVectorIndex,
+    index: Optional[FileVectorIndex] = None,
     *,
+    parents: Optional[Mapping[str, Any]] = None,
     candidate_only: bool = False,
 ) -> List[Dict[str, Any]]:
-    """降级路径：子块数超全量打分上限时走 Milvus ANN。
+    """Milvus 过滤 ANN 路径（用于大文件降级与 Agent 多文件无常驻矩阵检索）。
 
-    命中的是子块，仍按 parent_chunk_id 映射回父块，返回形态与全量路径一致。
+    扩大子块候选拉取量后按 parent_chunk_id 去重取最高子块分，再依次应用
+    绝对 score_threshold、相对 score_ratio 与 top_k/max_results 截断，
+    与精确路径 select_parent_hits 语义保持一致。
     """
     vectors = await get_embeddings(query_texts)
     if not vectors or len(vectors) != len(query_texts):
         return []
 
     milvus_cfg = get_config().milvus
-    top_k = config.get("top_k") or milvus_cfg.max_results
+    explicit_top_k = config.get("top_k")
+    max_results = getattr(milvus_cfg, "max_results", 20)
+    final_limit = explicit_top_k if explicit_top_k else max_results
+    subchunk_limit = min(max(final_limit * 8, 64), 2000)
     score_threshold = config.get("score_threshold")
+    score_ratio = config.get("score_ratio", getattr(milvus_cfg, "score_ratio", 0.0))
+    ann_nprobe = max(64, int(getattr(milvus_cfg, "ann_nprobe", 64)))
+    parent_map = parents if parents is not None else (index.parents if index is not None else {})
+
     client = get_milvus_client()
+    search_accepts_nprobe = _supports_kwarg(client.search, "nprobe")
 
     results: List[Dict[str, Any]] = []
-    seen: set[tuple[str, str]] = set()
     for keyword, vector in zip(query_texts, vectors):
         if candidate_only:
-            hits = await asyncio.to_thread(
+            raw_hits = await asyncio.to_thread(
                 client.search_candidates,
                 query_vector=vector,
                 file_id=file_id,
                 score_threshold=score_threshold,
-                score_ratio=config.get("score_ratio", milvus_cfg.score_ratio),
+                score_ratio=score_ratio,
+            )
+            ranked = _rank_ann_parent_hits(
+                raw_hits,
+                parent_map,
+                score_threshold=score_threshold,
+                score_ratio=score_ratio,
+                limit=None,
             )
         else:
-            hits = await asyncio.to_thread(
-                client.search,
-                query_vector=vector,
-                top_k=top_k,
-                file_id=file_id,
+            search_kwargs: Dict[str, Any] = {
+                "query_vector": vector,
+                "top_k": subchunk_limit,
+                "file_id": file_id,
+                "score_threshold": score_threshold,
+            }
+            if search_accepts_nprobe:
+                search_kwargs["nprobe"] = ann_nprobe
+            raw_hits = await asyncio.to_thread(client.search, **search_kwargs)
+            ranked = _rank_ann_parent_hits(
+                raw_hits,
+                parent_map,
                 score_threshold=score_threshold,
+                score_ratio=score_ratio,
+                limit=final_limit,
             )
-        for hit in hits:
-            parent_id = hit.get("parent_chunk_id")
-            parent = index.parents.get(parent_id)
-            if parent is None or (keyword, parent_id) in seen:
+        for parent_id, score in ranked:
+            parent = parent_map.get(parent_id)
+            if parent is None:
                 continue
-            seen.add((keyword, parent_id))
-            results.append(_parent_hit_row(parent, keyword, hit.get("score", 0.0)))
+            results.append(_parent_hit_row(parent, keyword, score))
 
     return results
+
+
+async def search_vector_db_ann(
+    file_id: str,
+    config: Dict[str, Any],
+    *,
+    parents: Mapping[str, Any],
+    candidate_only: bool = False,
+) -> List[Dict[str, Any]]:
+    """无常驻向量矩阵的 Milvus 过滤 ANN 检索入口（供 Agent 等多文件场景调用）。"""
+    query_texts = normalize_query_texts(config.get("query_text"))
+    if not query_texts:
+        return []
+    return await _search_vector_db_ann(
+        file_id,
+        config,
+        query_texts,
+        index=None,
+        parents=parents,
+        candidate_only=candidate_only,
+    )
 
 
 # ── 提取主流程 ──────────────────────────────────────────────
