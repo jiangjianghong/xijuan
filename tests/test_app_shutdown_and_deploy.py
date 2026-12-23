@@ -124,6 +124,10 @@ async def test_lifespan_shutdown_order_and_task_names(monkeypatch):
     async def fake_run_init():
         events.append("run_init")
 
+    async def fake_drain_callback(timeout=5.0):
+        assert timeout == 5.0
+        events.append("drain_callback")
+
     async def fake_close_http():
         events.append("close_http")
 
@@ -152,6 +156,7 @@ async def test_lifespan_shutdown_order_and_task_names(monkeypatch):
     monkeypatch.setattr(app_module, "sampler_loop", fake_loop)
     monkeypatch.setattr(app_module, "lease_reaper_loop", fake_loop)
     monkeypatch.setattr(app_module, "mineru_poller_loop", fake_loop)
+    monkeypatch.setattr(app_module, "drain_callback_queue", fake_drain_callback)
     monkeypatch.setattr(app_module, "close_http_pools", fake_close_http)
     monkeypatch.setattr(app_module, "_close_milvus_safely", fake_close_milvus)
     monkeypatch.setattr(app_module, "get_engine", lambda: _DummyEngine(fake_dispose))
@@ -168,9 +173,10 @@ async def test_lifespan_shutdown_order_and_task_names(monkeypatch):
             "runtime-monitor-sampler",
         ]
 
-    # 严格验证清理顺序：后台任务退出 -> HTTP -> Milvus -> DB -> 认证线程池 -> logger.complete
-    tail = events[-5:]
+    # 严格验证清理顺序：后台任务退出 -> 排空回调队列 -> HTTP -> Milvus -> DB -> 认证线程池 -> logger.complete
+    tail = events[-6:]
     assert tail == [
+        "drain_callback",
         "close_http",
         "close_milvus",
         "engine_dispose",
@@ -179,7 +185,7 @@ async def test_lifespan_shutdown_order_and_task_names(monkeypatch):
     ]
     cancel_indices = [i for i, e in enumerate(events) if e.startswith("cancelled:")]
     assert len(cancel_indices) == 5
-    assert max(cancel_indices) < events.index("close_http")
+    assert max(cancel_indices) < events.index("drain_callback") < events.index("close_http")
 
 
 @pytest.mark.asyncio
@@ -188,6 +194,10 @@ async def test_lifespan_shutdown_exception_isolation(monkeypatch):
 
     async def idle_loop():
         await asyncio.sleep(60)
+
+    async def boom_drain_callback(timeout=5.0):
+        events.append("drain_callback")
+        raise RuntimeError("callback drain boom")
 
     async def boom_http():
         events.append("close_http")
@@ -219,6 +229,7 @@ async def test_lifespan_shutdown_exception_isolation(monkeypatch):
     monkeypatch.setattr(app_module, "agent_conversation_retention_loop", idle_loop)
     monkeypatch.setattr(app_module, "sampler_loop", idle_loop)
     monkeypatch.setattr(app_module, "lease_reaper_loop", idle_loop)
+    monkeypatch.setattr(app_module, "drain_callback_queue", boom_drain_callback)
     monkeypatch.setattr(app_module, "close_http_pools", boom_http)
     monkeypatch.setattr(app_module, "_close_milvus_safely", boom_milvus)
     monkeypatch.setattr(app_module, "get_engine", lambda: _DummyEngine(boom_dispose))
@@ -229,6 +240,7 @@ async def test_lifespan_shutdown_exception_isolation(monkeypatch):
         await asyncio.sleep(0)
 
     assert events == [
+        "drain_callback",
         "close_http",
         "close_milvus",
         "engine_dispose",

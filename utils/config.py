@@ -566,7 +566,19 @@ class CallbackConfig(BaseModel):
 
     # 单次回调 HTTP 超时（秒）。默认 2.5s——回调失败只记日志、不阻断主流程，
     # 故这个值宁短不长，避免接收端慢把管线拖住。
-    timeout: float = Field(2.5, gt=0)
+    timeout: float = Field(2.5, ge=0.5, le=60.0)
+    # 纯内存有界异步保序队列容量上限（best-effort 语义）。
+    queue_maxsize: int = Field(2000, ge=100, le=50000)
+    # 同一目标 host（netloc）最大并发推送数。
+    max_concurrency_per_host: int = Field(4, ge=1, le=32)
+    # 载荷估算超过该字节数时放入线程池做 JSON 序列化，避免卡住主事件循环。
+    serialize_thread_threshold_bytes: int = Field(1024 * 1024, ge=65536)
+    # 终态事件失败后的有限退避重试次数。
+    terminal_retry_count: int = Field(3, ge=0, le=5)
+    # 同一目标连续网络超时/5xx 达该次数后触发短熔断。
+    circuit_fail_threshold: int = Field(5, ge=2, le=50)
+    # 短熔断冷却时间（秒）。
+    circuit_cooldown_seconds: float = Field(15.0, ge=1.0, le=300.0)
 
 
 class StorageConfig(BaseModel):

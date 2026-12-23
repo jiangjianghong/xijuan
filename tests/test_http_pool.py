@@ -119,12 +119,14 @@ async def test_shared_pools_reuse_tcp_connections_and_disable_trust_env(
         for _ in range(50):
             assert await llm_client.chat_completion("ping") == "ok"
             await callback.notify_callback(f"{base_url}/cb", "f1", "complete")
+        await callback.flush_callback_queue(timeout=5.0)
 
         assert created == 0
         assert stats["requests"] == 100
         # 50 次 LLM + 50 次回调共两条共享池，正常仅建立 2 条 keep-alive 连接
         assert stats["connections"] <= 4
     finally:
+        await callback.drain_callback_queue(timeout=5.0)
         await http_pool.close_http_pools()
         server.close()
         await server.wait_closed()
@@ -357,6 +359,7 @@ async def test_callback_hot_timeout_passes_staged_timeout_to_shared_client(
     await callback.notify_callback("http://cb.test/hook", "f1", "parsing")
     replace_config(AppConfig(callback={"timeout": 6.0}))
     await callback.notify_callback("http://cb.test/hook", "f1", "complete")
+    await callback.flush_callback_queue(timeout=5.0)
 
     assert seen_timeouts[0] == httpx.Timeout(connect=2.0, pool=2.0, write=2.5, read=2.5)
     assert seen_timeouts[1] == httpx.Timeout(connect=2.0, pool=2.0, write=6.0, read=6.0)

@@ -24,6 +24,7 @@ from service.retention_service import retention_loop
 from service.runtime_monitor_service import sampler_loop
 from service.settings_auth_service import shutdown_auth_executor
 from utils.config import get_config
+from utils.callback import drain_callback_queue
 from utils.concurrency import bind_main_loop
 from utils.http_pool import close_http_pools, init_http_pools
 from utils.pdf_process_pool import shutdown_pdf_pool
@@ -150,6 +151,10 @@ async def lifespan(app: FastAPI):
             shutdown_pdf_pool()
         except Exception as exc:
             logger.warning("关闭 PyMuPDF 进程池异常: {}", exc)
+        try:
+            await drain_callback_queue(timeout=5.0)
+        except Exception as exc:
+            logger.warning("排空回调队列异常: {}", exc)
         try:
             await close_http_pools()
         except Exception as exc:

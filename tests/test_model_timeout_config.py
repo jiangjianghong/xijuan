@@ -224,6 +224,7 @@ async def test_notify_callback_uses_configured_timeout(monkeypatch, override_con
 
     monkeypatch.setattr(callback, "_post_callback_payload", fake_post)
     await callback.notify_callback("http://cb.local", "file-1", "analyzing")
+    await callback.flush_callback_queue(timeout=5.0)
 
     assert seen == [9.5]
 
@@ -240,6 +241,7 @@ async def test_notify_analysis_task_callback_uses_configured_timeout(
 
     monkeypatch.setattr(callback, "_post_callback_payload", fake_post)
     await callback.notify_analysis_task_callback("http://cb.local", "task-1", "complete")
+    await callback.flush_callback_queue(timeout=5.0)
 
     assert seen == [4.25]
 
@@ -257,6 +259,7 @@ async def test_explicit_callback_timeout_overrides_config(monkeypatch, override_
     await callback.notify_callback(
         "http://cb.local", "file-1", "analyzing", timeout=1.0
     )
+    await callback.flush_callback_queue(timeout=5.0)
 
     assert seen == [1.0]
 
@@ -277,6 +280,7 @@ async def test_callback_timeout_change_takes_effect_without_restart(
     await callback.notify_callback("http://cb.local", "file-1", "parsing")
     override_config(callback={"timeout": 8.0})
     await callback.notify_callback("http://cb.local", "file-1", "complete")
+    await callback.flush_callback_queue(timeout=5.0)
 
     assert seen == [2.5, 8.0]
 
