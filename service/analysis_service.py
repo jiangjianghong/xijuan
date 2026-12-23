@@ -10,7 +10,6 @@ from contextlib import aclosing
 from dataclasses import dataclass, replace
 from typing import Any, AsyncIterator, Dict, List, Mapping, Optional, Tuple
 
-import numexpr
 from loguru import logger
 from sqlalchemy import func, select, update
 from sqlalchemy.dialects.mysql import insert as mysql_insert
@@ -34,6 +33,7 @@ from utils.concurrency import (
 from utils.llm_client import chat_completion, chat_completion_stream_events
 from utils.errors import MAX_TEXT_BYTES, format_exception, truncate_utf8_bytes
 from utils.output_schema import render_schema_prompt
+from utils.safe_calc import normalize_calc_expression, safe_eval_arithmetic
 from utils.prompt_contract import REASON_FIRST_RESULT_CONSTRAINT, REASON_FIRST_VALUE_CONSTRAINT
 from utils.text_utils import normalize_cjk_quotes, salvage_reason, salvage_value_reason
 from utils.token_usage import token_usage_scope
@@ -548,7 +548,7 @@ async def execute_judge(
 
 
 async def execute_calc(resolved_expression: str, precision: int = 2) -> Tuple[str, str]:
-    """执行计算类规则：使用 numexpr 安全计算公式。
+    """执行计算类规则：使用受控 AST + Decimal 高精度求值器。
 
     Args:
         resolved_expression: 已替换占位符的数学表达式。
@@ -557,40 +557,14 @@ async def execute_calc(resolved_expression: str, precision: int = 2) -> Tuple[st
     Returns:
         (result, reason) 元组，result 为计算结果字符串。
     """
-    # 清理表达式：只保留数学运算符和数字
-    expr = resolved_expression.strip()
-
-    # 移除可能的文字描述，只保留数学表达式
-    # 尝试提取数学表达式部分
-    math_chars = set("0123456789+-*/().eE ")
-    cleaned_expr = ""
-    for char in expr:
-        if char in math_chars:
-            cleaned_expr += char
-
-    cleaned_expr = cleaned_expr.strip()
-
-    if not cleaned_expr:
-        raise ValueError(f"无法从表达式中提取有效的数学公式: {expr}")
-
     try:
-        # 使用 numexpr 进行安全计算
-        result = numexpr.evaluate(cleaned_expr)
-        result_float = float(result)
-
-        # 格式化结果
-        if result_float == int(result_float):
-            result_str = str(int(result_float))
-        else:
-            result_str = f"{result_float:.{precision}f}"
-
-        # 自动生成计算理由
+        cleaned_expr = normalize_calc_expression(resolved_expression)
+        result_str = safe_eval_arithmetic(cleaned_expr, precision=precision)
         reason = f"计算公式: {cleaned_expr} = {result_str}"
         return result_str, reason
-
-    except Exception as e:
-        logger.error("numexpr 计算失败: expr={}, error={}", cleaned_expr, e)
-        raise ValueError(f"计算失败: {e}")
+    except ValueError as e:
+        logger.error("安全计算失败: expr={}, error={}", resolved_expression, e)
+        raise
 
 
 # ── custom 自定义规则 ────────────────────────────────────────
