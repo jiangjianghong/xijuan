@@ -163,7 +163,7 @@ def fake_retrieval_and_llm(monkeypatch):
     """仅替换外部模型/检索；克隆、渲染、快照加载及提取流程均真实执行。"""
     seen = SimpleNamespace(keywords=[], prompts=[], fields={})
 
-    async def fake_search(content, config, chunks=(), *, candidate_only=False):
+    async def fake_search(content, config, chunks=(), *, candidate_only=False, chunk_projections=None):
         keywords = list(config.get("keywords") or [])
         seen.keywords.append(keywords)
         return [{

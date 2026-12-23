@@ -28,7 +28,11 @@ from service import vl_service
 from service.extraction_snapshot import (
     ChunkRow,
     FileExtractionSnapshot,
+    SnapshotRequirements,
+    _read_all_rows,
+    _read_single_row,
     load_extraction_snapshot,
+    resolve_snapshot_requirements,
 )
 from service.bm25_search import search_bm25
 from service.file_vector_index import FileVectorIndex, select_parent_hits
@@ -3936,6 +3940,26 @@ class TemporaryExtractionPlan:
     snapshot: FileExtractionSnapshot
 
 
+_EXTRACTION_FIELD_COLUMNS = tuple(c.name for c in ExtractionField.__table__.columns)
+
+
+def _detach_field(field: Any) -> Any:
+    """将 ORM ExtractionField 拷贝为脱离会话的纯 SimpleNamespace。
+
+    expire_on_commit=False 不能阻止 rollback() 过期 ORM 属性；
+    转成纯对象后再释放只读事务，避免并发段或调试流触发 DetachedInstanceError / MissingGreenlet。
+    """
+    if not hasattr(field, "_sa_instance_state"):
+        return field
+    data = {
+        name: copy.deepcopy(getattr(field, name, None))
+        for name in _EXTRACTION_FIELD_COLUMNS
+    }
+    if hasattr(field, "version"):
+        data["version"] = getattr(field, "version")
+    return SimpleNamespace(**data)
+
+
 async def build_temporary_extraction_plan(
     file_id: str,
     direct_field_ids: Sequence[str],
@@ -3949,6 +3973,7 @@ async def build_temporary_extraction_plan(
         raise ValueError(f"文件不存在: {file_id}")
 
     type_id = file_row.type_id or "default"
+    input_params = copy.deepcopy(dict(getattr(file_row, "input_params", None) or {}))
     unique_direct = tuple(dict.fromkeys(direct_field_ids))
     fields = (
         await session.execute(
@@ -3997,14 +4022,18 @@ async def build_temporary_extraction_plan(
         (field for field in selected if getattr(field, "is_advanced", 0)),
         key=order_key,
     )
-    ordered_fields = tuple(basic_fields + advanced_fields)
+    ordered_fields = tuple(_detach_field(f) for f in (basic_fields + advanced_fields))
+    reqs = resolve_snapshot_requirements(ordered_fields)
     snapshot = await load_extraction_snapshot(
         file_id,
         session,
         type_id,
-        need_vectors=needs_vector_index(ordered_fields),
-        params=(file_row.input_params or {}),
+        need_vectors=reqs.need_vectors,
+        params=input_params,
+        requirements=reqs,
+        release_transaction=True,
     )
+    await release_read_transaction(session)
     return TemporaryExtractionPlan(
         file_id=file_id,
         direct_field_ids=unique_direct,
@@ -4409,7 +4438,7 @@ async def run_extraction(
         if actual_ver is not None and int(actual_ver) != int(run_version):
             raise StaleRunError(file_id, int(run_version), int(actual_ver))
     type_id = (file_row.type_id if file_row else None) or "default"
-    input_params = (file_row.input_params if file_row else None) or {}
+    input_params = copy.deepcopy(dict(getattr(file_row, "input_params", None) or {}))
 
     effective_snapshot = (
         config_snapshot
@@ -4418,7 +4447,7 @@ async def run_extraction(
     )
     if effective_snapshot is not None and "fields" in effective_snapshot:
         all_fields = [
-            SimpleNamespace(**item)
+            SimpleNamespace(**copy.deepcopy(item))
             for item in effective_snapshot.get("fields", [])
             if item.get("enabled", 1) == 1
         ]
@@ -4430,18 +4459,25 @@ async def run_extraction(
             .order_by(ExtractionField.priority)
         )
         result = await session.execute(stmt)
-        all_fields = result.scalars().all()
+        all_fields = [_detach_field(f) for f in result.scalars().all()]
     basic_fields = [f for f in all_fields if not getattr(f, "is_advanced", 0)]
     advanced_fields = [f for f in all_fields if getattr(f, "is_advanced", 0)]
     ordered_fields = basic_fields + advanced_fields
 
-    # 并发开始前一次性取出全部只读数据：AsyncSession 非并发安全。
-    # 字段列表必须先查——快照要据此决定是否拉子块向量。
+    # 并发开始前按字段需求一次性取出只读快照并立即释放只读事务，
+    # 避免跨 LLM/VL/Milvus/Rerank 等待长期占用数据库连接。
+    reqs = resolve_snapshot_requirements(all_fields)
     snapshot = await load_extraction_snapshot(
-        file_id, session, type_id,
-        need_vectors=needs_vector_index(all_fields),
+        file_id,
+        session,
+        type_id,
+        need_vectors=reqs.need_vectors,
         params=input_params,
+        requirements=reqs,
+        release_transaction=True,
     )
+    # 兜底：若无启用字段或快照函数被桩替换，进入计算/回调前仍确保只读事务已释放
+    await release_read_transaction(session)
 
     total = len(ordered_fields)
     succeeded = 0
@@ -4523,7 +4559,7 @@ async def run_extraction_stream(
         if actual_ver is not None and int(actual_ver) != int(run_version):
             raise StaleRunError(file_id, int(run_version), int(actual_ver))
     type_id = (file_row.type_id if file_row else None) or "default"
-    input_params = (file_row.input_params if file_row else None) or {}
+    input_params = copy.deepcopy(dict(getattr(file_row, "input_params", None) or {}))
 
     effective_snapshot = (
         config_snapshot
@@ -4532,7 +4568,7 @@ async def run_extraction_stream(
     )
     if effective_snapshot is not None and "fields" in effective_snapshot:
         all_fields = [
-            SimpleNamespace(**item)
+            SimpleNamespace(**copy.deepcopy(item))
             for item in effective_snapshot.get("fields", [])
             if item.get("enabled", 1) == 1
         ]
@@ -4544,18 +4580,24 @@ async def run_extraction_stream(
             .order_by(ExtractionField.priority)
         )
         result = await session.execute(stmt)
-        all_fields = result.scalars().all()
+        all_fields = [_detach_field(f) for f in result.scalars().all()]
     basic_fields = [f for f in all_fields if not getattr(f, "is_advanced", 0)]
     advanced_fields = [f for f in all_fields if getattr(f, "is_advanced", 0)]
     ordered_fields = basic_fields + advanced_fields
 
-    # 并发开始前一次性取出全部只读数据：AsyncSession 非并发安全。
-    # 字段列表必须先查——快照要据此决定是否拉子块向量。
+    # 并发开始前按字段需求一次性取出只读快照并立即释放只读事务，
+    # 避免跨 LLM/VL/Milvus/Rerank 等待长期占用数据库连接。
+    reqs = resolve_snapshot_requirements(all_fields)
     snapshot = await load_extraction_snapshot(
-        file_id, session, type_id,
-        need_vectors=needs_vector_index(all_fields),
+        file_id,
+        session,
+        type_id,
+        need_vectors=reqs.need_vectors,
         params=input_params,
+        requirements=reqs,
+        release_transaction=True,
     )
+    await release_read_transaction(session)
 
     app_cfg = get_config()
     async for item in _iter_extraction_results(
@@ -4610,9 +4652,13 @@ async def test_field_extraction_stream(
             try:
                 field, prov = await resolve_advanced_field_from_db(file_id, field, session)
             except ValueError as e:
+                await release_read_transaction(session)
                 yield {"event": "error", "data": {"message": str(e)}}
                 return
             yield {"event": "resolved_refs", "data": prov}
+
+        # 脱离 ORM 会话，确保后续释放只读事务不会使字段属性过期
+        field = _detach_field(field)
 
         # ── VL 模式：单独走通 4 步骤，结束后直接 return ───────
         if source_type == "vl":
@@ -4623,8 +4669,13 @@ async def test_field_extraction_stream(
 
         if getattr(field, "search_type", None) == "hybrid":
             try:
+                hybrid_reqs = resolve_snapshot_requirements([field])
                 debug_snapshot = await load_extraction_snapshot(
-                    file_id, session, need_vectors=needs_vector_index([field]),
+                    file_id,
+                    session,
+                    need_vectors=hybrid_reqs.need_vectors,
+                    requirements=hybrid_reqs,
+                    release_transaction=True,
                 )
                 await release_read_transaction(session)
                 async with aclosing(_iter_hybrid_extraction(file_id, field, debug_snapshot, capture_debug=True)) as hybrid_stream:
@@ -4642,8 +4693,13 @@ async def test_field_extraction_stream(
 
         try:
             if source_type == "table":
-                # 表格检索：先投影成纯对象再释放读事务，避免跨 LLM/SSE 长持连接
-                stmt = select(FileTable).where(FileTable.file_id == file_id)
+                # 表格检索：列投影转纯对象后再释放读事务，避免跨 LLM/SSE 长持连接
+                stmt = select(
+                    FileTable.table_index,
+                    FileTable.table_name,
+                    FileTable.table_content,
+                    FileTable.page_num,
+                ).where(FileTable.file_id == file_id)
                 result = await session.execute(stmt)
                 tables = [
                     SimpleNamespace(
@@ -4652,7 +4708,7 @@ async def test_field_extraction_stream(
                         table_content=tb.table_content or "",
                         page_num=tb.page_num or "",
                     )
-                    for tb in result.scalars().all()
+                    for tb in _read_all_rows(result)
                 ]
                 await release_read_transaction(session)
 
@@ -4785,19 +4841,47 @@ async def test_field_extraction_stream(
                 search_type = field.search_type or "context"
                 search_config = field.search_config or {}
 
-                # 获取文件内容
-                stmt = select(FileContent).where(FileContent.file_id == file_id)
+                # 按需列投影获取文件内容：仅 page 检索才拉取 middle_json
+                if search_type == "page":
+                    stmt = select(
+                        FileContent.file_content,
+                        FileContent.page_mapping,
+                        FileContent.middle_json,
+                    ).where(FileContent.file_id == file_id)
+                else:
+                    stmt = select(
+                        FileContent.file_content,
+                        FileContent.page_mapping,
+                    ).where(FileContent.file_id == file_id)
                 result = await session.execute(stmt)
-                file_content = result.scalar_one_or_none()
+                file_content = _read_single_row(result)
 
                 if not file_content:
+                    await release_read_transaction(session)
                     yield {"event": "error", "data": {"message": "文件内容不存在"}}
                     return
 
                 content = file_content.file_content
-                page_mapping = file_content.page_mapping or []
-                middle_json = getattr(file_content, "middle_json", None)
+                raw_pm = file_content.page_mapping
+                page_mapping = (
+                    copy.deepcopy(raw_pm)
+                    if isinstance(raw_pm, list)
+                    else (list(raw_pm) if raw_pm else [])
+                )
+                middle_json = (
+                    getattr(file_content, "middle_json", None)
+                    if search_type == "page"
+                    else None
+                )
 
+                _chunk_only_reqs = SnapshotRequirements(
+                    need_content=False,
+                    need_page_mapping=False,
+                    need_page_projection=False,
+                    need_tables=False,
+                    need_chunks=True,
+                    need_vectors=False,
+                )
                 search_results = []
                 if search_type == "page":
                     await release_read_transaction(session)
@@ -4810,7 +4894,11 @@ async def test_field_extraction_stream(
                         max_len = (search_config or {}).get("max_length", _DEFAULT_PAGE_MAX_LENGTH)
                         if not isinstance(max_len, int) or max_len <= 0:
                             max_len = _DEFAULT_PAGE_MAX_LENGTH
-                        page_projection = build_page_projection(middle_json)
+                        page_projection = (
+                            await asyncio.to_thread(build_page_projection, middle_json)
+                            if middle_json is not None
+                            else None
+                        )
                         legacy_sliced = None
                         if page_projection is not None:
                             pages = select_page_projection(
@@ -4843,7 +4931,12 @@ async def test_field_extraction_stream(
                             results_by_label["page_content"] = legacy_sliced["text"]
                 elif search_type == "context":
                     # 调试流是串行路径，这里现取快照分块，与并发链路共用同一份检索语义
-                    debug_snapshot = await load_extraction_snapshot(file_id, session)
+                    debug_snapshot = await load_extraction_snapshot(
+                        file_id,
+                        session,
+                        requirements=_chunk_only_reqs,
+                        release_transaction=True,
+                    )
                     await release_read_transaction(session)
                     chunk_projections = (
                         await asyncio.to_thread(
@@ -4864,7 +4957,12 @@ async def test_field_extraction_stream(
                         content, search_config, candidate_only=True
                     )
                 elif search_type == "rule":
-                    debug_snapshot = await load_extraction_snapshot(file_id, session)
+                    debug_snapshot = await load_extraction_snapshot(
+                        file_id,
+                        session,
+                        requirements=_chunk_only_reqs,
+                        release_transaction=True,
+                    )
                     await release_read_transaction(session)
                     chunk_projections = (
                         await asyncio.to_thread(
@@ -4880,7 +4978,12 @@ async def test_field_extraction_stream(
                         chunk_projections=chunk_projections,
                     )
                 elif search_type == "chunk_db":
-                    debug_snapshot = await load_extraction_snapshot(file_id, session)
+                    debug_snapshot = await load_extraction_snapshot(
+                        file_id,
+                        session,
+                        requirements=_chunk_only_reqs,
+                        release_transaction=True,
+                    )
                     await release_read_transaction(session)
                     chunk_projections = (
                         await asyncio.to_thread(
@@ -4896,7 +4999,12 @@ async def test_field_extraction_stream(
                         chunk_projections=chunk_projections,
                     )
                 elif search_type == "bm25":
-                    debug_snapshot = await load_extraction_snapshot(file_id, session)
+                    debug_snapshot = await load_extraction_snapshot(
+                        file_id,
+                        session,
+                        requirements=_chunk_only_reqs,
+                        release_transaction=True,
+                    )
                     await release_read_transaction(session)
                     bm25_index = await asyncio.to_thread(debug_snapshot.get_bm25_index)
                     search_results = await asyncio.to_thread(
@@ -4908,8 +5016,20 @@ async def test_field_extraction_stream(
                         index=bm25_index,
                     )
                 elif search_type == "vector_db":
+                    _vector_reqs = SnapshotRequirements(
+                        need_content=False,
+                        need_page_mapping=False,
+                        need_page_projection=False,
+                        need_tables=False,
+                        need_chunks=True,
+                        need_vectors=True,
+                    )
                     debug_snapshot = await load_extraction_snapshot(
-                        file_id, session, need_vectors=True
+                        file_id,
+                        session,
+                        need_vectors=True,
+                        requirements=_vector_reqs,
+                        release_transaction=True,
                     )
                     await release_read_transaction(session)
                     search_results = await search_vector_db(

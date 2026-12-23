@@ -7,20 +7,135 @@ AsyncSession 非并发安全，而字段提取要并发跑，所以并发开始�
 
 from __future__ import annotations
 
+import asyncio
+import copy
 from dataclasses import dataclass, field as dataclass_field
 import threading
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from sqlalchemy import select
+from sqlalchemy.engine import Result as SAResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from loguru import logger
 
+from model.database import release_read_transaction
 from model.tables import FileChunk, FileContent, FileTable
 from service.bm25_search import BM25Index, build_bm25_index
 from service.file_vector_index import FileVectorIndex, load_file_vector_index
 from service.text_matching import TextProjection
 from utils.page_mapping import build_page_projection
+
+
+# 需要分块数据的文本检索方式（context/rule 也依赖 chunks 计算关键词 IDF 权重，
+# vector_db 依赖 chunks 构建父块查找表）。
+_CHUNK_TEXT_METHODS = frozenset({"context", "rule", "chunk_db", "bm25", "vector_db"})
+
+
+@dataclass(frozen=True)
+class SnapshotRequirements:
+    """按字段集合推导出的只读快照按需加载清单。"""
+
+    need_content: bool = True
+    need_page_mapping: bool = True
+    need_page_projection: bool = True
+    need_tables: bool = True
+    need_chunks: bool = True
+    need_vectors: bool = False
+
+
+def resolve_snapshot_requirements(
+    fields: Iterable[Any],
+    *,
+    include_middle_json: bool = True,
+) -> SnapshotRequirements:
+    """根据待执行字段集合推导快照按需加载项。
+
+    规则遵循抽取执行器真实分派（``hybrid`` 优先于 ``source_type``）：
+    - 纯 ``vl`` 字段直接读取本地 PDF，零查 ``file_content``/``file_table``/``file_chunk``；
+    - ``table`` 字段保留 ``tables`` 与 ``page_mapping``（用于 bbox 定位），不拉取 ``middle_json`` 与分块；
+    - ``text`` 字段按具体检索方法按需启用 ``page_projection`` / ``chunks`` / ``vectors``；
+    - 进阶字段解析引用后仍走同一套检索核心，按其自身配置计入需求。
+    """
+    need_content = False
+    need_page_mapping = False
+    need_page_projection = False
+    need_tables = False
+    need_chunks = False
+    need_vectors = False
+
+    def _apply_text_method(raw_method: Any) -> None:
+        nonlocal need_content, need_page_mapping, need_page_projection
+        nonlocal need_chunks, need_vectors
+        need_content = True
+        need_page_mapping = True
+        method = raw_method or "context"
+        if method == "page":
+            if include_middle_json:
+                need_page_projection = True
+        elif method == "vector_db":
+            need_chunks = True
+            need_vectors = True
+        elif method == "section":
+            # 章节检索只读正文与页映射，不使用分块或页级投影。
+            pass
+        elif method in _CHUNK_TEXT_METHODS:
+            need_chunks = True
+        else:
+            # 未知检索方法保守加载分块，避免遗漏。
+            need_chunks = True
+
+    for f in fields:
+        search_type = getattr(f, "search_type", None)
+        source_type = getattr(f, "source_type", None) or "text"
+
+        if search_type == "hybrid":
+            search_config = getattr(f, "search_config", None) or {}
+            items = search_config.get("items", []) if isinstance(search_config, Mapping) else ()
+            if not isinstance(items, (list, tuple)):
+                continue
+            for item in items:
+                if not isinstance(item, Mapping):
+                    continue
+                item_source = item.get("source_type")
+                if item_source == "table":
+                    need_tables = True
+                    need_page_mapping = True
+                elif item_source == "vl":
+                    # VL 通道直接读本地 PDF，不依赖数据库快照表。
+                    continue
+                else:
+                    _apply_text_method(item.get("method"))
+        elif source_type == "vl":
+            continue
+        elif source_type == "table":
+            need_tables = True
+            need_page_mapping = True
+        else:
+            _apply_text_method(search_type)
+
+    return SnapshotRequirements(
+        need_content=need_content,
+        need_page_mapping=need_page_mapping,
+        need_page_projection=need_page_projection,
+        need_tables=need_tables,
+        need_chunks=need_chunks,
+        need_vectors=need_vectors,
+    )
+
+
+def _read_single_row(result: Any) -> Any:
+    """兼容真实 SQLAlchemy Result（列投影需 one_or_none）与单测桩对象。"""
+    if isinstance(result, SAResult):
+        return result.one_or_none()
+    return result.scalar_one_or_none()
+
+
+def _read_all_rows(result: Any) -> Any:
+    """兼容真实 SQLAlchemy Result（列投影需 all）与单测桩对象。"""
+    if isinstance(result, SAResult):
+        return result.all()
+    return result.scalars().all()
 
 
 @dataclass(frozen=True)
@@ -138,8 +253,11 @@ async def load_extraction_snapshot(
     *,
     need_vectors: bool = False,
     params: Optional[Mapping[str, str]] = None,
+    requirements: Optional[SnapshotRequirements] = None,
+    include_middle_json: bool = True,
+    release_transaction: bool = False,
 ) -> FileExtractionSnapshot:
-    """一次性读出字段提取所需的全部只读数据（3 次查询）。
+    """按需一次性读出字段提取所需的只读数据，并转为脱离 ORM 会话的纯 dataclass。
 
     必须在并发开始之前调用。
 
@@ -152,52 +270,140 @@ async def load_extraction_snapshot(
             字段」决定，避免无谓的上百 MB 传输。
         params: 该文件的入参快照（files.input_params），用于渲染配置里的
             <param> 占位符。
+        requirements: 按需加载清单（可由 ``resolve_snapshot_requirements`` 推导）；
+            为 None 时保持默认全量加载（向后兼容 Agent 等调用方）。
+        include_middle_json: 为 False 时不查询 ``middle_json`` 列也不构建页级投影。
+        release_transaction: 为 True 时在全部 SQL 查询结束并转纯数据后立即释放只读事务，
+            确保后续 CPU 解析与 Milvus 向量拉取不再持有数据库连接。
 
     Returns:
-        冻结的 FileExtractionSnapshot。文件未解析时 content 为空串。
+        冻结的 FileExtractionSnapshot。未加载或未解析项为空串/空容器/None。
     """
-    # 延迟导入避免与 extraction_service 循环依赖
-    from service.extraction_service import split_md_by_pages
+    if requirements is None:
+        req = SnapshotRequirements(
+            need_content=True,
+            need_page_mapping=True,
+            need_page_projection=bool(include_middle_json),
+            need_tables=True,
+            need_chunks=True,
+            need_vectors=bool(need_vectors),
+        )
+    else:
+        effective_need_vectors = bool(need_vectors or requirements.need_vectors)
+        req = SnapshotRequirements(
+            need_content=bool(requirements.need_content),
+            need_page_mapping=bool(requirements.need_page_mapping),
+            need_page_projection=bool(
+                requirements.need_page_projection and include_middle_json
+            ),
+            need_tables=bool(requirements.need_tables),
+            # vector_db 需要父块构建查找表
+            need_chunks=bool(requirements.need_chunks or effective_need_vectors),
+            need_vectors=effective_need_vectors,
+        )
 
-    fc_row = (
-        await session.execute(select(FileContent).where(FileContent.file_id == file_id))
-    ).scalar_one_or_none()
-    content = (fc_row.file_content if fc_row else "") or ""
-    page_mapping = (fc_row.page_mapping if fc_row else None) or []
-    projected_pages = build_page_projection(
-        getattr(fc_row, "middle_json", None) if fc_row else None
-    )
-    page_projection = (
-        tuple(projected_pages) if projected_pages is not None else None
-    )
+    content = ""
+    page_mapping: List[Dict[str, Any]] = []
+    middle_json: Any = None
+    if req.need_content or req.need_page_mapping or req.need_page_projection:
+        cols = []
+        if req.need_content:
+            cols.append(FileContent.file_content)
+        if req.need_page_mapping:
+            cols.append(FileContent.page_mapping)
+        if req.need_page_projection:
+            cols.append(FileContent.middle_json)
+        fc_res = await session.execute(
+            select(*cols).where(FileContent.file_id == file_id)
+        )
+        fc_row = _read_single_row(fc_res)
+        if fc_row is not None:
+            if req.need_content:
+                content = getattr(fc_row, "file_content", None) or ""
+            if req.need_page_mapping:
+                raw_pm = getattr(fc_row, "page_mapping", None)
+                page_mapping = (
+                    copy.deepcopy(raw_pm)
+                    if isinstance(raw_pm, list)
+                    else (list(raw_pm) if raw_pm else [])
+                )
+            if req.need_page_projection:
+                middle_json = getattr(fc_row, "middle_json", None)
 
-    table_rows = (
-        await session.execute(select(FileTable).where(FileTable.file_id == file_id))
-    ).scalars().all()
-    chunk_rows = (
-        await session.execute(select(FileChunk).where(FileChunk.file_id == file_id))
-    ).scalars().all()
+    tables: Tuple[TableRow, ...] = ()
+    if req.need_tables:
+        table_res = await session.execute(
+            select(
+                FileTable.table_index,
+                FileTable.table_name,
+                FileTable.table_content,
+                FileTable.start_pos,
+                FileTable.end_pos,
+                FileTable.page_num,
+            ).where(FileTable.file_id == file_id)
+        )
+        table_rows = _read_all_rows(table_res)
+        tables = tuple(
+            TableRow(
+                table_index=t.table_index,
+                table_name=t.table_name,
+                table_content=t.table_content,
+                start_pos=t.start_pos,
+                end_pos=t.end_pos,
+                page_num=t.page_num,
+            )
+            for t in table_rows
+        )
+
+    chunks: Tuple[ChunkRow, ...] = ()
+    if req.need_chunks:
+        chunk_res = await session.execute(
+            select(
+                FileChunk.chunk_id,
+                FileChunk.chunk_index,
+                FileChunk.chunk_content,
+                FileChunk.start_pos,
+                FileChunk.end_pos,
+                FileChunk.page_num,
+            ).where(FileChunk.file_id == file_id)
+        )
+        chunk_rows = _read_all_rows(chunk_res)
+        chunks = tuple(
+            ChunkRow(
+                chunk_id=c.chunk_id,
+                chunk_index=c.chunk_index,
+                chunk_content=c.chunk_content,
+                start_pos=c.start_pos,
+                end_pos=c.end_pos,
+                page_num=c.page_num,
+            )
+            for c in chunk_rows
+        )
+
+    detached_params = copy.deepcopy(dict(params or {}))
+
+    # 全部 SQL 数据已拷贝为纯 Python 对象，按调用方要求立即归还 DB 连接，
+    # 避免跨后续 CPU 解析（middle_json/切页）及 Milvus 向量拉取长期占连接。
+    if release_transaction:
+        await release_read_transaction(session)
+
+    page_projection: Tuple[Dict[str, Any], ...] | None = None
+    if req.need_page_projection and middle_json is not None:
+        projected_pages = await asyncio.to_thread(build_page_projection, middle_json)
+        page_projection = (
+            tuple(projected_pages) if projected_pages is not None else None
+        )
 
     page_contents: Dict[Any, str] = {}
-    if content:
-        page_contents = {
-            p["page_num"]: p["content"] for p in split_md_by_pages(content, page_mapping)
-        }
+    if req.need_content and content:
+        # 延迟导入避免与 extraction_service 循环依赖
+        from service.extraction_service import split_md_by_pages
 
-    chunks = tuple(
-        ChunkRow(
-            chunk_id=c.chunk_id,
-            chunk_index=c.chunk_index,
-            chunk_content=c.chunk_content,
-            start_pos=c.start_pos,
-            end_pos=c.end_pos,
-            page_num=c.page_num,
-        )
-        for c in chunk_rows
-    )
+        page_items = await asyncio.to_thread(split_md_by_pages, content, page_mapping)
+        page_contents = {p["page_num"]: p["content"] for p in page_items}
 
     vector_index = None
-    if need_vectors:
+    if req.need_vectors:
         try:
             vector_index = await load_file_vector_index(file_id, chunks)
         except Exception as e:
@@ -211,19 +417,9 @@ async def load_extraction_snapshot(
         content=content,
         page_mapping=page_mapping,
         page_contents=page_contents,
-        tables=tuple(
-            TableRow(
-                table_index=t.table_index,
-                table_name=t.table_name,
-                table_content=t.table_content,
-                start_pos=t.start_pos,
-                end_pos=t.end_pos,
-                page_num=t.page_num,
-            )
-            for t in table_rows
-        ),
+        tables=tables,
         chunks=chunks,
-        params=dict(params or {}),
+        params=detached_params,
         vector_index=vector_index,
         page_projection=page_projection,
     )

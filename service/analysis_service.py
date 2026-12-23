@@ -681,13 +681,15 @@ async def _load_file_analysis_context(
     ).scalar_one_or_none()
     if run_version is not None:
         if file_row is None:
+            await release_read_transaction(session)
             raise StaleRunError(file_id, int(run_version), None)
         actual_ver = getattr(file_row, "run_version", None)
         if actual_ver is not None and int(actual_ver) != int(run_version):
+            await release_read_transaction(session)
             raise StaleRunError(file_id, int(run_version), int(actual_ver))
     type_id = (file_row.type_id if file_row else None) or "default"
     # 提交时传入的入参快照，用于渲染规则里的 <param> 占位符
-    input_params = dict(getattr(file_row, "input_params", None) or {})
+    input_params = copy.deepcopy(dict(getattr(file_row, "input_params", None) or {}))
 
     effective_snapshot = (
         config_snapshot
@@ -725,6 +727,8 @@ async def _load_file_analysis_context(
         for row in extraction_rows
         if row.source_refs
     }
+    # 全部读取已转为脱离 ORM 会话的纯数据对象，立即释放只读事务归还连接池
+    await release_read_transaction(session)
     return rules, field_values, field_source_refs, input_params
 
 
@@ -877,6 +881,8 @@ async def run_analysis(
         config_snapshot=config_snapshot,
         run_version=run_version,
     )
+    # 兜底确保进入 LLM/WebSearch 计算前只读事务已释放
+    await release_read_transaction(session)
     computed = await _compute_file_rules(
         file_id,
         rules,
@@ -952,6 +958,8 @@ async def run_analysis_stream(
         config_snapshot=config_snapshot,
         run_version=run_version,
     )
+    # 兜底确保进入 LLM/WebSearch 计算前只读事务已释放
+    await release_read_transaction(session)
     computed = await _compute_file_rules(
         file_id,
         rules,
