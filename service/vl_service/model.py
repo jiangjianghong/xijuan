@@ -2,20 +2,25 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
-
-import fitz
 
 from service.vl_service._common import (
     append_reason_first_output_instruction,
     build_image_messages,
     parse_vl_json_response,
 )
-from utils.vl_client import render_pages_to_b64, resolve_target_pages, vl_chat
+from utils.pdf_process_pool import (
+    resolve_pdf_path,
+    run_pdf_task,
+    worker_get_page_count,
+    worker_render_pages,
+)
+from utils.vl_client import resolve_target_pages, vl_chat
 
 
 async def vl_model_extract(
-    file_bytes: bytes,
+    file_bytes: bytes | Path | str,
     vl_extract_prompt: str,
     vl_system_prompt: str | None,
     *,
@@ -27,7 +32,7 @@ async def vl_model_extract(
     """VL 全量抽取：渲染 page_range 页 → 一次调 VL → 先产出 reason 再产出 value。
 
     Args:
-        file_bytes: PDF 二进制。
+        file_bytes: PDF 本地路径（推荐，零拷贝）或 PDF 二进制（兼容旧调用方）。
         vl_extract_prompt: 用户配置的最终提示词，实际发送时固定要求 VL 输出 {reason, value}。
         vl_system_prompt: 可选系统提示。
         page_range: "all" / "1-3,5" 等。
@@ -38,28 +43,34 @@ async def vl_model_extract(
         (value, reason, source_refs) — source_refs 是
         {method, total_pages, key_pages, target_pages, pages_capped, vl_total_tokens}。
     """
-    doc = fitz.open(stream=file_bytes, filetype="pdf")
-    total_pages = len(doc)
-    doc.close()
+    with resolve_pdf_path(file_bytes) as pdf_path_str:
+        total_pages = await run_pdf_task(worker_get_page_count, pdf_path_str)
 
-    pages_0idx, capped = resolve_target_pages(page_range, total_pages, max_pages)
-    pages_1idx = [p + 1 for p in pages_0idx]
-    refs: dict[str, Any] = {
-        "method": "vl_model",
-        "total_pages": total_pages,
-        "key_pages": pages_1idx,
-        "target_pages": pages_1idx,
-        "pages_capped": capped,
-        "vl_total_tokens": 0,
-    }
+        pages_0idx, capped = resolve_target_pages(page_range, total_pages, max_pages)
+        pages_1idx = [p + 1 for p in pages_0idx]
+        refs: dict[str, Any] = {
+            "method": "vl_model",
+            "total_pages": total_pages,
+            "key_pages": pages_1idx,
+            "target_pages": pages_1idx,
+            "pages_capped": capped,
+            "vl_total_tokens": 0,
+        }
 
-    if not pages_0idx:
-        # 调试调用需要明确知道没有发生最终模型调用，避免路由伪造 prompt。
-        if capture_final_prompt:
-            refs["final_prompt"] = ""
-        return "", "", refs
+        if not pages_0idx:
+            # 调试调用需要明确知道没有发生最终模型调用，避免路由伪造 prompt。
+            if capture_final_prompt:
+                refs["final_prompt"] = ""
+            return "", "", refs
 
-    b64_images = render_pages_to_b64(file_bytes, pages_0idx, scale=2.0, max_pixels=max_pixels)
+        b64_images = await run_pdf_task(
+            worker_render_pages,
+            pdf_path_str,
+            pages_0idx,
+            max_pixels,
+            2.0,
+            "png",
+        )
 
     final_prompt = append_reason_first_output_instruction(vl_extract_prompt)
     if capture_final_prompt:

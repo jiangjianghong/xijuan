@@ -33,6 +33,9 @@ from service.stage_status import StaleRunError, assert_run_active, mark_file_fai
 from service.type_config_service import get_file_type_runtime_config, resolve_effective_parser
 from utils.config import get_config
 from utils.concurrency import get_limiter
+from utils.pdf_process_pool import resolve_pdf_path, run_pdf_task, worker_fast_parse
+
+_ORIG_PARSE_PDF_FAST_FOR_PIPELINE = parse_pdf_fast_for_pipeline
 
 
 # 连接在大字段写入期间断开时，客户端无法判断服务端是否已经提交。
@@ -452,16 +455,27 @@ async def parse_file(
 
         middle_json_obj: Optional[dict] = None
         if effective_parser == "pymupdf":
-            limiter = get_limiter("pymupdf_parse", get_config().mineru.pymupdf_queue_width)
+            pymupdf_cfg = get_config().mineru
+            limiter = get_limiter("pymupdf_parse", pymupdf_cfg.pymupdf_queue_width)
             fast_source: bytes | Path = (
                 actual_pdf_path if actual_pdf_path is not None else (actual_bytes or b"")
             )
             async with limiter.context({"file_id": file_id, "stage": "parsing"}):
-                content, middle_json_str, gate = await asyncio.to_thread(
-                    parse_pdf_fast_for_pipeline,
-                    fast_source,
-                    max_parse_pages=type_cfg.max_parse_pages,
-                )
+                if parse_pdf_fast_for_pipeline is not _ORIG_PARSE_PDF_FAST_FOR_PIPELINE:
+                    # 兼容单元测试直接 monkeypatch parse_service.parse_pdf_fast_for_pipeline
+                    content, middle_json_str, gate = await asyncio.to_thread(
+                        parse_pdf_fast_for_pipeline,
+                        fast_source,
+                        max_parse_pages=type_cfg.max_parse_pages,
+                    )
+                else:
+                    with resolve_pdf_path(fast_source) as fast_pdf_path:
+                        content, middle_json_str, gate = await run_pdf_task(
+                            worker_fast_parse,
+                            fast_pdf_path,
+                            {"max_parse_pages": type_cfg.max_parse_pages},
+                            timeout=pymupdf_cfg.pdf_task_timeout,
+                        )
             if gate.get("decision") in ("warn_mixed_image_tables", "fallback_mineru"):
                 logger.warning(
                     "PyMuPDF 快速解析门控提示: file_id={}, decision={}, reason={}",

@@ -26,6 +26,7 @@ from service.settings_auth_service import shutdown_auth_executor
 from utils.config import get_config
 from utils.concurrency import bind_main_loop
 from utils.http_pool import close_http_pools, init_http_pools
+from utils.pdf_process_pool import shutdown_pdf_pool
 from utils.auth_middleware import AuthMiddleware
 from service.access_control_service import AccessControlService
 from utils.openapi_enrich import enrich, get_version
@@ -145,6 +146,10 @@ async def lifespan(app: FastAPI):
             if pending:
                 pending_names = ", ".join(task.get_name() for task in pending)
                 logger.warning("后台任务在 10s 关闭超时内未退出: {}", pending_names)
+        try:
+            shutdown_pdf_pool()
+        except Exception as exc:
+            logger.warning("关闭 PyMuPDF 进程池异常: {}", exc)
         try:
             await close_http_pools()
         except Exception as exc:

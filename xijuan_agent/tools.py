@@ -9,8 +9,6 @@ from dataclasses import dataclass, field as dataclass_field
 from html.parser import HTMLParser
 from typing import Any
 
-import fitz
-
 from service.bm25_search import search_bm25
 from service.extraction_service import (
     parse_sections,
@@ -23,7 +21,8 @@ from service.extraction_snapshot import FileExtractionSnapshot
 from service.file_vector_index import FileVectorIndex, load_file_vector_index
 from utils.config import get_config
 from utils.tokenizer import count_tokens
-from utils.vl_client import pdf_path, render_pages_to_b64
+from utils.pdf_process_pool import run_pdf_task, worker_render_pages
+from utils.vl_client import pdf_path
 from utils.web_search import bocha_web_search
 from xijuan_agent.calculator import evaluate_expression
 
@@ -489,14 +488,6 @@ def _selected_file(args: dict[str, Any], context: AgentToolContext) -> AgentFile
     return context.get_file(file_id)
 
 
-def _read_pdf_page_count(data: bytes) -> int:
-    document = fitz.open(stream=data, filetype="pdf")
-    try:
-        return document.page_count
-    finally:
-        document.close()
-
-
 async def _execute_pdf_reader(file_context: AgentFileContext, args: dict[str, Any]) -> ToolOutput:
     start = _bounded_int(args.get("start_page"), "start_page", 1, 1, 10_000_000)
     end = _bounded_int(args.get("end_page"), "end_page", start, 1, 10_000_000)
@@ -508,19 +499,18 @@ async def _execute_pdf_reader(file_context: AgentFileContext, args: dict[str, An
     source = pdf_path(file_context.file_id)
     if not source.is_file():
         raise ValueError("该文件的原始 PDF 不存在，可能已按存储保留策略清理")
-    pdf_bytes = await asyncio.to_thread(source.read_bytes)
-    total_pages = await asyncio.to_thread(_read_pdf_page_count, pdf_bytes)
-    if end > total_pages:
-        raise ValueError(f"请求页码超出 PDF 总页数（共 {total_pages} 页）")
 
     page_indexes = list(range(start - 1, end))
-    images_b64 = await asyncio.to_thread(
-        render_pages_to_b64,
-        pdf_bytes,
+    total_pages, images_b64 = await run_pdf_task(
+        worker_render_pages,
+        str(source),
         page_indexes,
-        scale=1.6,
-        max_pixels=1_500_000,
+        1_500_000,
+        1.6,
+        "jpeg",
         jpeg_quality=88,
+        return_total_pages=True,
+        check_bounds=True,
     )
     images = tuple(
         {

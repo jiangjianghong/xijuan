@@ -8,7 +8,6 @@ import io
 from pathlib import Path
 from typing import Any, Optional
 
-import fitz
 import httpx
 from loguru import logger
 from PIL import Image
@@ -18,6 +17,7 @@ from utils.config import get_config, merge_extra_params
 from utils.http_pool import build_httpx_timeout, compute_retry_delay, get_model_client
 from utils.model_config import metric_extra_params, model_override, resolve_model_config
 from utils.empty_retry import is_empty_retry_active, retry_temperature
+from utils.pdf_process_pool import resolve_pdf_path, run_pdf_task_sync, worker_render_pages
 from utils.token_usage import estimate_multimodal_messages_tokens, has_token_usage_scope, record_token_usage
 from utils.tokenizer import count_tokens, encoding_name_for
 
@@ -209,56 +209,50 @@ def _compute_safe_scale(
 
 
 def render_pages_to_b64(
-    file_bytes: bytes,
+    file_bytes: bytes | Path | str,
     pages: list[int],
     *,
     scale: float = 2.0,
     max_pixels: int | None = None,
     jpeg_quality: int | None = None,
 ) -> list[str]:
-    """渲染指定页为 base64 字符串列表。
+    """渲染指定页为 base64 字符串列表（经隔离进程池执行）。
 
     - jpeg_quality=None：输出 PNG（推荐用于含文字 PDF）
     - jpeg_quality 给数值：输出 JPEG（仅彩色扫描件用，省体积）
     """
-    doc = fitz.open(stream=file_bytes, filetype="pdf")
-    try:
-        results: list[str] = []
-        for page_idx in pages:
-            page = doc.load_page(page_idx)
-            rect = page.rect
-            actual_scale = _compute_safe_scale(rect.width, rect.height, scale, max_pixels)
-            pix = page.get_pixmap(matrix=fitz.Matrix(actual_scale, actual_scale))
-
-            if jpeg_quality is None:
-                img_bytes = pix.tobytes("png")
-            else:
-                img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-                buf = io.BytesIO()
-                img.save(buf, format="JPEG", quality=jpeg_quality, optimize=True)
-                img_bytes = buf.getvalue()
-
-            results.append(base64.b64encode(img_bytes).decode("ascii"))
-        return results
-    finally:
-        doc.close()
+    fmt = "jpeg" if jpeg_quality is not None else "png"
+    with resolve_pdf_path(file_bytes) as pdf_path_str:
+        return run_pdf_task_sync(
+            worker_render_pages,
+            pdf_path_str,
+            list(pages),
+            max_pixels,
+            scale,
+            fmt,
+            jpeg_quality=jpeg_quality,
+        )
 
 
-def render_thumbnail(doc: fitz.Document, page_idx: int, *, scale: float = 0.75) -> Image.Image:
-    """渲染单页为低清 PIL Image（vl_locate 第一轮用）。"""
+def render_thumbnail(doc: Any, page_idx: int, *, scale: float = 0.75) -> Image.Image:
+    """渲染单页为低清 PIL Image（保留供单元测试兼容性调用）。"""
+    import fitz
+
     page = doc.load_page(page_idx)
     pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale))
     return Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
 
 
 def render_hires(
-    doc: fitz.Document,
+    doc: Any,
     page_idx: int,
     *,
     scale: float = 2.0,
     max_pixels: int | None = None,
 ) -> str:
-    """渲染单页为高清 base64 PNG（vl_locate 第二轮 / 通用高清场景）。"""
+    """渲染单页为高清 base64 PNG（保留供单元测试兼容性调用）。"""
+    import fitz
+
     page = doc.load_page(page_idx)
     rect = page.rect
     actual_scale = _compute_safe_scale(rect.width, rect.height, scale, max_pixels)

@@ -2885,10 +2885,7 @@ async def extract_vl_field(
     if not pdf_file.exists():
         return "", "PDF 原始文件不存在，无法 VL 抽取", None, []
 
-    try:
-        file_bytes = pdf_file.read_bytes()
-    except OSError as e:
-        return "", f"PDF 文件读取失败: {e}", None, []
+
 
     cfg = field.vl_config or {}
     fixed_vl_prompt = append_reason_first_output_instruction(field.vl_extract_prompt or "")
@@ -2900,7 +2897,7 @@ async def extract_vl_field(
         max_pages = cfg.get("max_pages")
         if method == "vl_model":
             value, reason, refs = await vl_service.vl_model_extract(
-                file_bytes,
+                pdf_file,
                 fixed_vl_prompt,
                 field.vl_system_prompt,
                 page_range=page_range,
@@ -2910,7 +2907,7 @@ async def extract_vl_field(
             )
         elif method == "vl_progressive":
             value, reason, refs = await vl_service.vl_progressive_extract(
-                file_bytes,
+                pdf_file,
                 fixed_vl_prompt,
                 field.vl_system_prompt,
                 field_hints=cfg.get("field_hints", ""),
@@ -2923,7 +2920,7 @@ async def extract_vl_field(
             )
         elif method == "vl_locate":
             value, reason, refs = await vl_service.vl_locate_extract(
-                file_bytes,
+                pdf_file,
                 fixed_vl_prompt,
                 field.vl_system_prompt,
                 field_hints=cfg.get("field_hints", ""),
@@ -2961,7 +2958,7 @@ async def _vl_field_extraction_stream(
     """
     import asyncio as _asyncio
 
-    import fitz as _fitz
+    from utils.pdf_process_pool import run_pdf_task, worker_get_page_count
 
     pdf_file = vl_client.pdf_path(file_id)
     if not pdf_file.exists():
@@ -2969,14 +2966,13 @@ async def _vl_field_extraction_stream(
         return
 
     try:
-        file_bytes = pdf_file.read_bytes()
+        total_pages = await run_pdf_task(worker_get_page_count, str(pdf_file))
     except OSError as e:
         yield {"event": "error", "data": {"step": "pdf_load", "message": f"PDF 读取失败: {e}"}}
         return
-
-    doc = _fitz.open(stream=file_bytes, filetype="pdf")
-    total_pages = len(doc)
-    doc.close()
+    except Exception as e:
+        yield {"event": "error", "data": {"step": "pdf_load", "message": f"PDF 打开失败: {e}"}}
+        return
 
     cfg = field.vl_config or {}
     fixed_vl_prompt = append_reason_first_output_instruction(field.vl_extract_prompt or "")
@@ -3011,7 +3007,7 @@ async def _vl_field_extraction_stream(
         try:
             if method == "vl_model":
                 return await vl_service.vl_model_extract(
-                    file_bytes,
+                    pdf_file,
                     fixed_vl_prompt,
                     field.vl_system_prompt,
                     page_range=page_range,
@@ -3021,7 +3017,7 @@ async def _vl_field_extraction_stream(
                 )
             elif method == "vl_progressive":
                 return await vl_service.vl_progressive_extract(
-                    file_bytes,
+                    pdf_file,
                     fixed_vl_prompt,
                     field.vl_system_prompt,
                     field_hints=cfg.get("field_hints", ""),
@@ -3035,7 +3031,7 @@ async def _vl_field_extraction_stream(
                 )
             elif method == "vl_locate":
                 return await vl_service.vl_locate_extract(
-                    file_bytes,
+                    pdf_file,
                     fixed_vl_prompt,
                     field.vl_system_prompt,
                     field_hints=cfg.get("field_hints", ""),
