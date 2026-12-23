@@ -9,6 +9,7 @@ import json
 import time
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, AsyncGenerator, Dict, List
 
 import anyio
@@ -50,25 +51,55 @@ EMBEDDING_DISABLED_MESSAGE = "配置已关闭此文件的向量化，直接进�
 
 
 def _build_page_mapping_with_metrics(
-    file_id: str, content: str, middle_json: str | None
+    file_id: str, content: str, middle_json: str | dict | None
 ) -> list:
     """构建页码映射并记录耗时，帮助区分 CPU 计算与数据库写入耗时。"""
     started = time.perf_counter()
     page_mapping = build_page_mapping(content, middle_json)
     elapsed = time.perf_counter() - started
-    middle_json_bytes = (
-        len(middle_json.encode("utf-8")) if isinstance(middle_json, str) else 0
-    )
+    if isinstance(middle_json, dict):
+        middle_json_kind = "dict"
+        middle_json_size = len(middle_json)
+    elif isinstance(middle_json, str):
+        middle_json_kind = "str"
+        middle_json_size = len(middle_json)
+    else:
+        middle_json_kind = "none"
+        middle_json_size = 0
     logger.info(
         "页码映射构建完成: file_id={}, elapsed_seconds={:.3f}, mapping_items={}, "
-        "content_bytes={}, middle_json_bytes={}",
+        "content_chars={}, middle_json_type={}, middle_json_size={}",
         file_id,
         elapsed,
         len(page_mapping),
-        len(content.encode("utf-8")),
-        middle_json_bytes,
+        len(content),
+        middle_json_kind,
+        middle_json_size,
     )
     return page_mapping
+
+
+def _unpack_parse_result(
+    result: tuple[Any, ...],
+) -> tuple[str, str, dict | None]:
+    """兼容旧二元组 (content, middle_json_str) 与新三元组 (..., middle_json_obj)。"""
+    if len(result) == 3:
+        content, middle_json_str, middle_json_obj = result
+        return content, middle_json_str, middle_json_obj if isinstance(middle_json_obj, dict) else None
+    content, middle_json_str = result
+    return content, middle_json_str, None
+
+
+def _supports_kwarg(fn: Any, name: str) -> bool:
+    """检测目标函数是否接受指定关键字参数（兼容轻量测试替身）。"""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return name in sig.parameters or any(
+        param.kind == inspect.Parameter.VAR_KEYWORD
+        for param in sig.parameters.values()
+    )
 
 
 def _sse_event(event: str, data: Dict[str, Any]) -> str:
@@ -114,6 +145,8 @@ async def _parse_file_with_stream_progress(
                 extra_kwargs["mark_on_failure"] = False
             if force_reparse and ("force_reparse" in sig.parameters or has_varkw):
                 extra_kwargs["force_reparse"] = True
+            if "return_parsed_middle" in sig.parameters or has_varkw:
+                extra_kwargs["return_parsed_middle"] = True
             return await parse_file(
                 file_path,
                 file_content_bytes,
@@ -601,7 +634,7 @@ async def run_pipeline_stream(
             "message": "开始 MinerU 解析",
         })
 
-        content, middle_json_str = "", ""
+        content, middle_json_str, middle_json_obj = "", "", None
         async with contextlib.aclosing(
             _parse_file_with_stream_progress(
                 file_path, file_content_bytes, file_id, session, parser=parser,
@@ -612,10 +645,16 @@ async def run_pipeline_stream(
                 if kind == "event":
                     yield payload
                 else:
-                    content, middle_json_str = payload
-        page_mapping = _build_page_mapping_with_metrics(
-            file_id, content, middle_json_str
+                    content, middle_json_str, middle_json_obj = _unpack_parse_result(payload)
+        middle_for_mapping = middle_json_obj if isinstance(middle_json_obj, dict) else middle_json_str
+        page_mapping = await asyncio.to_thread(
+            _build_page_mapping_with_metrics,
+            file_id,
+            content,
+            middle_for_mapping,
         )
+        middle_json_obj = None
+        middle_for_mapping = None
         yield _sse_event("parsing", {
             "file_id": file_id,
             "stage": "parsing",
@@ -969,14 +1008,26 @@ async def run_pipeline(
         )
         # ── 阶段 1: 解析 ──────────────────────────────────────────
         await notify_callback(callback_url, file_id, "parsing")
-        content, middle_json_str = await parse_file(
-            file_path, file_content_bytes, file_id, session, parser=parser,
-            mark_on_failure=False,
+        parse_extra_kwargs: Dict[str, Any] = {
+            "mark_on_failure": False,
             **_version_kwarg(effective_run_version),
+        }
+        if _supports_kwarg(parse_file, "return_parsed_middle"):
+            parse_extra_kwargs["return_parsed_middle"] = True
+        parse_res = await parse_file(
+            file_path, file_content_bytes, file_id, session, parser=parser,
+            **parse_extra_kwargs,
         )
-        page_mapping = _build_page_mapping_with_metrics(
-            file_id, content, middle_json_str
+        content, middle_json_str, middle_json_obj = _unpack_parse_result(parse_res)
+        middle_for_mapping = middle_json_obj if isinstance(middle_json_obj, dict) else middle_json_str
+        page_mapping = await asyncio.to_thread(
+            _build_page_mapping_with_metrics,
+            file_id,
+            content,
+            middle_for_mapping,
         )
+        middle_json_obj = None
+        middle_for_mapping = None
         await save_file_content(
             file_id, content, session, middle_json=middle_json_str,
             page_mapping=page_mapping, **_version_kwarg(effective_run_version),
@@ -1257,7 +1308,7 @@ async def run_from_stage_stream(
                 "message": "开始文档解析",
             })
 
-            content, middle_json_str = "", ""
+            content, middle_json_str, middle_json_obj = "", "", None
             async with contextlib.aclosing(
                 _parse_file_with_stream_progress(
                     orig_name, pdf_source, file_id, session, parser=parser,
@@ -1269,8 +1320,16 @@ async def run_from_stage_stream(
                     if kind == "event":
                         yield payload
                     else:
-                        content, middle_json_str = payload
-            page_mapping = _build_page_mapping_with_metrics(file_id, content, middle_json_str)
+                        content, middle_json_str, middle_json_obj = _unpack_parse_result(payload)
+            middle_for_mapping = middle_json_obj if isinstance(middle_json_obj, dict) else middle_json_str
+            page_mapping = await asyncio.to_thread(
+                _build_page_mapping_with_metrics,
+                file_id,
+                content,
+                middle_for_mapping,
+            )
+            middle_json_obj = None
+            middle_for_mapping = None
             yield _sse_event("parsing", {
                 "file_id": file_id,
                 "stage": "parsing",
@@ -1282,9 +1341,7 @@ async def run_from_stage_stream(
                 file_id, content, session, middle_json=middle_json_str,
                 page_mapping=page_mapping, **_version_kwarg(effective_run_version),
             )
-            file_content = (
-                await session.execute(select(FileContent).where(FileContent.file_id == file_id))
-            ).scalar_one_or_none()
+            file_content = SimpleNamespace(file_content=content, page_mapping=page_mapping)
             yield _sse_event("content_saved", {
                 "file_id": file_id,
                 "stage": "content_saved",
@@ -1670,20 +1727,32 @@ async def run_from_stage(
             pdf_source = pdf_file if pdf_file.exists() else None
 
             await notify_callback(callback_url, file_id, "parsing")
-            content, middle_json_str = await parse_file(
-                orig_name, pdf_source, file_id, session, parser=parser,
-                mark_on_failure=False,
-                force_reparse=force_reparse,
+            parse_extra_kwargs: Dict[str, Any] = {
+                "mark_on_failure": False,
+                "force_reparse": force_reparse,
                 **_version_kwarg(effective_run_version),
+            }
+            if _supports_kwarg(parse_file, "return_parsed_middle"):
+                parse_extra_kwargs["return_parsed_middle"] = True
+            parse_res = await parse_file(
+                orig_name, pdf_source, file_id, session, parser=parser,
+                **parse_extra_kwargs,
             )
-            page_mapping = _build_page_mapping_with_metrics(file_id, content, middle_json_str)
+            content, middle_json_str, middle_json_obj = _unpack_parse_result(parse_res)
+            middle_for_mapping = middle_json_obj if isinstance(middle_json_obj, dict) else middle_json_str
+            page_mapping = await asyncio.to_thread(
+                _build_page_mapping_with_metrics,
+                file_id,
+                content,
+                middle_for_mapping,
+            )
+            middle_json_obj = None
+            middle_for_mapping = None
             await save_file_content(
                 file_id, content, session, middle_json=middle_json_str,
                 page_mapping=page_mapping, **_version_kwarg(effective_run_version),
             )
-            file_content = (
-                await session.execute(select(FileContent).where(FileContent.file_id == file_id))
-            ).scalar_one_or_none()
+            file_content = SimpleNamespace(file_content=content, page_mapping=page_mapping)
             await notify_callback(
                 callback_url,
                 file_id,

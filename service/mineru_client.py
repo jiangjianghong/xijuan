@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import hashlib
 import inspect
 import io
 import json
+import tempfile
 import time
 import zipfile
 from pathlib import Path
@@ -127,6 +129,11 @@ _RESULT_RETRY_DELAYS = (1.0, 2.0)
 _PROBE_RETRY_DELAYS = (0.5, 1.0)
 _LOG_HEARTBEAT_SECONDS = 30.0
 _MAX_UNKNOWN_STATES = 3
+_SPOOL_CHUNK_SIZE = 1024 * 1024
+_ZIP_READ_CHUNK_SIZE = 64 * 1024
+_ZIP_MAGIC = b"PK\x03\x04"
+_DEFAULT_SPOOL_THRESHOLD_BYTES = 32 * 1024 * 1024
+_DEFAULT_ZIP_WARN_RATIO = 50.0
 
 
 def _parse_json_safe(resp: Any) -> Any:
@@ -210,7 +217,41 @@ def _stringify_middle_json(middle_json_raw: Any) -> str:
     return middle_json_raw or ""
 
 
-def _extract_parse_result(payload: Any) -> Dict[str, str]:
+def _build_parse_result_dict(
+    md_content: Any,
+    middle_json_raw: Any,
+    *,
+    return_parsed_middle: bool = False,
+) -> Dict[str, Any]:
+    """构建标准解析结果字典；按需携带已解析的 middle_json dict 以消除二次反序列化。"""
+    middle_json_obj = middle_json_raw if isinstance(middle_json_raw, dict) else None
+    middle_json_str = _stringify_middle_json(middle_json_raw)
+    if (
+        return_parsed_middle
+        and middle_json_obj is None
+        and isinstance(middle_json_raw, str)
+        and middle_json_raw
+    ):
+        try:
+            parsed = json.loads(middle_json_raw)
+            if isinstance(parsed, dict):
+                middle_json_obj = parsed
+        except (ValueError, json.JSONDecodeError):
+            middle_json_obj = None
+    result: Dict[str, Any] = {
+        "md_content": md_content or "",
+        "middle_json": middle_json_str,
+    }
+    if return_parsed_middle:
+        result["middle_json_obj"] = middle_json_obj
+    return result
+
+
+def _extract_parse_result(
+    payload: Any,
+    *,
+    return_parsed_middle: bool = False,
+) -> Dict[str, Any]:
     """从 MinerU 返回 JSON 中提取 md_content 和 middle_json。"""
     if not isinstance(payload, dict):
         preview = repr(payload)[:300]
@@ -220,49 +261,120 @@ def _extract_parse_result(payload: Any) -> Dict[str, str]:
     if isinstance(results, dict) and results:
         first_result = next(iter(results.values()), None)
         if isinstance(first_result, dict):
-            return {
-                "md_content": first_result.get("md_content", "") or "",
-                "middle_json": _stringify_middle_json(first_result.get("middle_json")),
-            }
+            return _build_parse_result_dict(
+                first_result.get("md_content", ""),
+                first_result.get("middle_json"),
+                return_parsed_middle=return_parsed_middle,
+            )
 
     # 顶层兜底（兼容部分包装器或任务结果结构）
     if "md_content" in payload or "middle_json" in payload:
-        return {
-            "md_content": payload.get("md_content", "") or "",
-            "middle_json": _stringify_middle_json(payload.get("middle_json")),
-        }
+        return _build_parse_result_dict(
+            payload.get("md_content", ""),
+            payload.get("middle_json"),
+            return_parsed_middle=return_parsed_middle,
+        )
 
     preview = repr(payload)[:300]
     raise RuntimeError(f"MinerU 返回了无法识别的结果结构（缺少 results/md_content/middle_json）: {preview}")
 
 
-def _extract_parse_result_from_zip(raw_bytes: bytes) -> Dict[str, str]:
-    """从 MinerU 返回的 ZIP 压缩包中提取首个 .md 与 middle_json。"""
+def _extract_zip_stream(
+    file_obj: Any,
+    zip_warn_ratio: float = _DEFAULT_ZIP_WARN_RATIO,
+    *,
+    downloaded_bytes: int = 0,
+    return_parsed_middle: bool = False,
+) -> Dict[str, Any]:
+    """从 ZIP 文件对象流式提取首个 .md 与 middle_json；高膨胀比仅打 WARNING，绝不拒收。"""
     md_content = ""
     middle_json_str = ""
-    with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
-        names = [n for n in zf.namelist() if not n.endswith("/")]
-        md_name = next((n for n in names if n.lower().endswith(".md")), None)
-        middle_name = next(
+    middle_json_obj: Optional[Dict[str, Any]] = None
+    total_uncompressed = 0
+    total_compressed = 0
+    warned = False
+
+    def _check_ratio() -> None:
+        nonlocal warned
+        if warned or zip_warn_ratio <= 0:
+            return
+        denom = max(total_compressed if total_compressed > 0 else downloaded_bytes, 1)
+        ratio = total_uncompressed / denom
+        if ratio > zip_warn_ratio:
+            warned = True
+            logger.warning(
+                "MinerU 返回 ZIP 解压膨胀比较高（已告警但继续正常处理，不拒收）: "
+                "ratio={:.1f}, uncompressed_bytes={}, compressed_bytes={}, warn_ratio={}",
+                ratio,
+                total_uncompressed,
+                denom,
+                zip_warn_ratio,
+            )
+
+    def _read_member(zf: zipfile.ZipFile, info: zipfile.ZipInfo) -> str:
+        nonlocal total_uncompressed, total_compressed
+        total_compressed += max(int(getattr(info, "compress_size", 0) or 0), 0)
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        parts: list[str] = []
+        with zf.open(info, "r") as member_fp:
+            while True:
+                chunk = member_fp.read(_ZIP_READ_CHUNK_SIZE)
+                if not chunk:
+                    break
+                total_uncompressed += len(chunk)
+                _check_ratio()
+                decoded = decoder.decode(chunk, final=False)
+                if decoded:
+                    parts.append(decoded)
+        tail = decoder.decode(b"", final=True)
+        if tail:
+            parts.append(tail)
+        return "".join(parts)
+
+    with zipfile.ZipFile(file_obj) as zf:
+        infos = [info for info in zf.infolist() if not info.filename.endswith("/")]
+        md_info = next((info for info in infos if info.filename.lower().endswith(".md")), None)
+        middle_info = next(
             (
-                n
-                for n in names
-                if n.lower().endswith("_middle.json")
-                or Path(n).name.lower() == "middle.json"
+                info
+                for info in infos
+                if info.filename.lower().endswith("_middle.json")
+                or Path(info.filename).name.lower() == "middle.json"
             ),
             None,
         )
-        if md_name:
-            md_content = zf.read(md_name).decode("utf-8", errors="replace")
-        if middle_name:
-            middle_json_str = zf.read(middle_name).decode("utf-8", errors="replace")
-    return {
+        if md_info is not None:
+            md_content = _read_member(zf, md_info)
+        if middle_info is not None:
+            middle_json_str = _read_member(zf, middle_info)
+            if return_parsed_middle and middle_json_str:
+                try:
+                    parsed = json.loads(middle_json_str)
+                    if isinstance(parsed, dict):
+                        middle_json_obj = parsed
+                except (ValueError, json.JSONDecodeError):
+                    middle_json_obj = None
+
+    result: Dict[str, Any] = {
         "md_content": md_content,
         "middle_json": middle_json_str,
     }
+    if return_parsed_middle:
+        result["middle_json_obj"] = middle_json_obj
+    return result
 
 
-def _parse_response_payload(resp: Any) -> Dict[str, str]:
+def _extract_parse_result_from_zip(raw_bytes: bytes) -> Dict[str, str]:
+    """从 MinerU 返回的 ZIP 压缩包中提取首个 .md 与 middle_json。"""
+    return _extract_zip_stream(io.BytesIO(raw_bytes), downloaded_bytes=len(raw_bytes))
+
+
+def _parse_response_payload(
+    resp: Any,
+    *,
+    zip_warn_ratio: float = _DEFAULT_ZIP_WARN_RATIO,
+    return_parsed_middle: bool = False,
+) -> Dict[str, Any]:
     """自动识别 JSON / ZIP 响应并提取解析结果（兼容轻量测试 FakeResponse）。"""
     headers = getattr(resp, "headers", None) or {}
     content_type = ""
@@ -270,11 +382,168 @@ def _parse_response_payload(resp: Any) -> Dict[str, str]:
         content_type = str(headers.get("content-type", "") or "").lower()
     raw_content = getattr(resp, "content", None)
     is_zip = "zip" in content_type or (
-        isinstance(raw_content, (bytes, bytearray)) and bytes(raw_content).startswith(b"PK\x03\x04")
+        isinstance(raw_content, (bytes, bytearray)) and bytes(raw_content).startswith(_ZIP_MAGIC)
     )
     if is_zip and isinstance(raw_content, (bytes, bytearray)):
-        return _extract_parse_result_from_zip(bytes(raw_content))
-    return _extract_parse_result(resp.json())
+        raw_bytes = bytes(raw_content)
+        return _extract_zip_stream(
+            io.BytesIO(raw_bytes),
+            zip_warn_ratio=zip_warn_ratio,
+            downloaded_bytes=len(raw_bytes),
+            return_parsed_middle=return_parsed_middle,
+        )
+    return _extract_parse_result(resp.json(), return_parsed_middle=return_parsed_middle)
+
+
+def _get_content_type(resp: Any) -> str:
+    headers = getattr(resp, "headers", None) or {}
+    if hasattr(headers, "get"):
+        return str(headers.get("content-type", "") or "").lower()
+    return ""
+
+
+async def _read_error_preview(resp: Any, limit: int = 300) -> str:
+    """安全读取非 2xx 流式响应的简短错误文本，不吞掉主错误逻辑。"""
+    aread = getattr(resp, "aread", None)
+    if callable(aread):
+        try:
+            await aread()
+        except Exception:
+            return ""
+    return (getattr(resp, "text", "") or "")[:limit]
+
+
+async def _drain_response_to_spool(
+    resp: Any,
+    spool_threshold: int,
+) -> tuple[tempfile.SpooledTemporaryFile[bytes], str, int, bytes]:
+    """将已打开的响应流式写入 SpooledTemporaryFile（超出阈值自动溢出磁盘，零拒收）。"""
+    content_type = _get_content_type(resp)
+    spool: tempfile.SpooledTemporaryFile[bytes] = tempfile.SpooledTemporaryFile(
+        max_size=spool_threshold
+    )
+    downloaded_bytes = 0
+    head = b""
+    try:
+        aiter_bytes = getattr(resp, "aiter_bytes", None)
+        if callable(aiter_bytes):
+            async for chunk in aiter_bytes(chunk_size=_SPOOL_CHUNK_SIZE):
+                if not chunk:
+                    continue
+                if len(head) < 4:
+                    head += chunk[: 4 - len(head)]
+                downloaded_bytes += len(chunk)
+                if getattr(spool, "_rolled", False) or downloaded_bytes > spool_threshold:
+                    await asyncio.to_thread(spool.write, chunk)
+                else:
+                    spool.write(chunk)
+        else:
+            raw = getattr(resp, "content", b"") or b""
+            if raw:
+                head = bytes(raw[:4])
+                downloaded_bytes = len(raw)
+                if downloaded_bytes > spool_threshold:
+                    await asyncio.to_thread(spool.write, raw)
+                else:
+                    spool.write(raw)
+        spool.seek(0)
+        return spool, content_type, downloaded_bytes, head
+    except BaseException:
+        spool.close()
+        raise
+
+
+async def _download_to_spool(
+    client: Any,
+    method: str,
+    url: str,
+    *,
+    timeout: Any = None,
+    spool_threshold: int = _DEFAULT_SPOOL_THRESHOLD_BYTES,
+    **request_kwargs: Any,
+) -> tuple[tempfile.SpooledTemporaryFile[bytes], str, int, bytes]:
+    """使用 client.stream 流式下载响应体到 SpooledTemporaryFile（自动溢出磁盘，零拒收）。"""
+    stream_fn = getattr(client, "stream", None)
+    if callable(stream_fn):
+        call_kwargs = dict(request_kwargs)
+        if timeout is not None:
+            call_kwargs["timeout"] = timeout
+        async with stream_fn(method, url, **call_kwargs) as resp:
+            resp.raise_for_status()
+            return await _drain_response_to_spool(resp, spool_threshold)
+
+    # 兼容无 stream() 方法的轻量测试客户端（FakeResponse fallback）
+    http_fn = getattr(client, method.lower())
+    call_kwargs = dict(request_kwargs)
+    if timeout is not None:
+        call_kwargs["timeout"] = timeout
+    resp = await http_fn(url, **call_kwargs)
+    resp.raise_for_status()
+    return await _drain_response_to_spool(resp, spool_threshold)
+
+
+def _parse_spool_sync(
+    spool_file: tempfile.SpooledTemporaryFile[bytes],
+    content_type: str = "",
+    zip_warn_ratio: float = _DEFAULT_ZIP_WARN_RATIO,
+    *,
+    head: bytes = b"",
+    downloaded_bytes: int = 0,
+    return_parsed_middle: bool = False,
+) -> Dict[str, Any]:
+    """在工作线程中解析已落盘/内存缓冲的 MinerU 响应体，并在 finally 中关闭释放临时文件。"""
+    try:
+        if not head:
+            spool_file.seek(0)
+            head = spool_file.read(4)
+        spool_file.seek(0)
+        is_zip = "zip" in (content_type or "").lower() or head.startswith(_ZIP_MAGIC)
+        if is_zip:
+            return _extract_zip_stream(
+                spool_file,
+                zip_warn_ratio=zip_warn_ratio,
+                downloaded_bytes=downloaded_bytes,
+                return_parsed_middle=return_parsed_middle,
+            )
+        payload = json.load(spool_file)
+        return _extract_parse_result(
+            payload,
+            return_parsed_middle=return_parsed_middle,
+        )
+    finally:
+        spool_file.close()
+
+
+async def _parse_spool_in_thread(
+    spool_file: tempfile.SpooledTemporaryFile[bytes],
+    content_type: str,
+    zip_warn_ratio: float,
+    *,
+    head: bytes = b"",
+    downloaded_bytes: int = 0,
+    return_parsed_middle: bool = False,
+) -> Dict[str, Any]:
+    """将 spool 解析提交至工作线程；若调度前即被取消或抛错则由主线程兜底关闭。"""
+    started = False
+
+    def _run() -> Dict[str, Any]:
+        nonlocal started
+        started = True
+        return _parse_spool_sync(
+            spool_file,
+            content_type,
+            zip_warn_ratio,
+            head=head,
+            downloaded_bytes=downloaded_bytes,
+            return_parsed_middle=return_parsed_middle,
+        )
+
+    try:
+        return await asyncio.to_thread(_run)
+    except BaseException:
+        if not started:
+            spool_file.close()
+        raise
 
 
 def _extract_task_id(payload: Any) -> str:
@@ -331,8 +600,11 @@ async def _parse_pdf_sync(
     timeout: int,
     max_parse_pages: Optional[int],
     backend: Optional[str],
-) -> Dict[str, str]:
-    """同步调用 MinerU POST /file_parse 解析 PDF（支持路径流式读取）。"""
+    result_spool_threshold_bytes: int = _DEFAULT_SPOOL_THRESHOLD_BYTES,
+    zip_warn_ratio: float = _DEFAULT_ZIP_WARN_RATIO,
+    return_parsed_middle: bool = False,
+) -> Dict[str, Any]:
+    """同步调用 MinerU POST /file_parse 解析 PDF（支持路径流式读取与结果流式落盘）。"""
     url = f"{base_url.rstrip('/')}/file_parse"
     data = _build_parse_form_data(file_id, max_parse_pages, backend)
     actual_bytes, actual_path = _ensure_pdf_source(file_content, pdf_path)
@@ -341,6 +613,33 @@ async def _parse_pdf_sync(
     logger.info("调用 MinerU 同步解析: file_name={}, page_limit={}", file_name, page_limit)
 
     async with httpx.AsyncClient(timeout=build_httpx_timeout(timeout)) as client:
+        stream_fn = getattr(client, "stream", None)
+        if callable(stream_fn):
+            fh = open(actual_path, "rb") if actual_path is not None else None
+            try:
+                source = fh if fh is not None else actual_bytes
+                files = {"files": (file_name, source, "application/pdf")}
+                spool, content_type, downloaded_bytes, head = await _download_to_spool(
+                    client,
+                    "POST",
+                    url,
+                    spool_threshold=result_spool_threshold_bytes,
+                    files=files,
+                    data=data,
+                )
+            finally:
+                if fh is not None:
+                    fh.close()
+            return await _parse_spool_in_thread(
+                spool,
+                content_type,
+                zip_warn_ratio,
+                head=head,
+                downloaded_bytes=downloaded_bytes,
+                return_parsed_middle=return_parsed_middle,
+            )
+
+        # 兼容无 stream() 方法的轻量测试客户端
         if actual_path is not None:
             fh = open(actual_path, "rb")
             try:
@@ -352,7 +651,11 @@ async def _parse_pdf_sync(
             files = {"files": (file_name, actual_bytes, "application/pdf")}
             resp = await client.post(url, files=files, data=data)
         resp.raise_for_status()
-        return _parse_response_payload(resp)
+        return _parse_response_payload(
+            resp,
+            zip_warn_ratio=zip_warn_ratio,
+            return_parsed_middle=return_parsed_middle,
+        )
 
 
 async def _submit_async_task(
@@ -454,17 +757,82 @@ async def _fetch_async_result(
     task_id: str,
     result_timeout: int,
     deadline: Optional[float] = None,
-) -> Dict[str, str]:
-    """幂等拉取 MinerU GET /tasks/{task_id}/result 解析结果。"""
+    result_spool_threshold_bytes: int = _DEFAULT_SPOOL_THRESHOLD_BYTES,
+    zip_warn_ratio: float = _DEFAULT_ZIP_WARN_RATIO,
+    return_parsed_middle: bool = False,
+) -> Dict[str, Any]:
+    """幂等拉取 MinerU GET /tasks/{task_id}/result 解析结果（支持流式落盘防 OOM）。"""
     result_url = f"{base_url.rstrip('/')}/tasks/{quote(task_id, safe='')}/result"
     max_attempts = len(_RESULT_RETRY_DELAYS) + 1
     timeout_msg = f"MinerU 异步解析超时（拉取结果阶段）(task_id={task_id})"
+    stream_fn = getattr(client, "stream", None)
 
     for attempt in range(1, max_attempts + 1):
         req_timeout = _resolve_deadline_timeout(result_timeout, deadline, timeout_msg)
+        should_retry = False
+        spool_payload: Optional[tuple[tempfile.SpooledTemporaryFile[bytes], str, int, bytes]] = None
+        legacy_resp: Any = None
         try:
-            resp = await client.get(result_url, timeout=req_timeout)
+            if callable(stream_fn):
+                async with stream_fn("GET", result_url, timeout=req_timeout) as resp:
+                    status_code = resp.status_code
+                    if status_code in (401, 403):
+                        body_preview = await _read_error_preview(resp)
+                        raise MineruAuthError(
+                            f"拉取 MinerU 异步结果鉴权失败 (task_id={task_id}, HTTP {status_code}): {body_preview}"
+                        )
+                    if status_code == 404:
+                        raise MineruTaskTerminalError(
+                            f"MinerU 异步任务结果不存在或已过期 (task_id={task_id}, HTTP 404)",
+                            status_code=404,
+                        )
+                    if status_code in _RETRYABLE_STATUS_CODES:
+                        if attempt >= max_attempts:
+                            resp.raise_for_status()
+                        should_retry = True
+                        retry_status = status_code
+                    elif 400 <= status_code < 500:
+                        body_preview = await _read_error_preview(resp)
+                        raise MineruTaskTerminalError(
+                            f"拉取 MinerU 异步结果失败 (task_id={task_id}, HTTP {status_code}): {body_preview}",
+                            status_code=status_code,
+                        )
+                    else:
+                        resp.raise_for_status()
+                        spool_payload = await _drain_response_to_spool(
+                            resp,
+                            result_spool_threshold_bytes,
+                        )
+            else:
+                resp = await client.get(result_url, timeout=req_timeout)
+                status_code = resp.status_code
+                if status_code in (401, 403):
+                    body_preview = getattr(resp, "text", "") or ""
+                    raise MineruAuthError(
+                        f"拉取 MinerU 异步结果鉴权失败 (task_id={task_id}, HTTP {status_code}): {body_preview[:300]}"
+                    )
+                if status_code == 404:
+                    raise MineruTaskTerminalError(
+                        f"MinerU 异步任务结果不存在或已过期 (task_id={task_id}, HTTP 404)",
+                        status_code=404,
+                    )
+                if status_code in _RETRYABLE_STATUS_CODES:
+                    if attempt >= max_attempts:
+                        resp.raise_for_status()
+                    should_retry = True
+                    retry_status = status_code
+                elif 400 <= status_code < 500:
+                    body_preview = getattr(resp, "text", "") or ""
+                    raise MineruTaskTerminalError(
+                        f"拉取 MinerU 异步结果失败 (task_id={task_id}, HTTP {status_code}): {body_preview[:300]}",
+                        status_code=status_code,
+                    )
+                else:
+                    resp.raise_for_status()
+                    legacy_resp = resp
         except httpx.HTTPError as exc:
+            if isinstance(exc, httpx.HTTPStatusError):
+                raise
             if attempt >= max_attempts:
                 raise RuntimeError(
                     f"拉取 MinerU 异步结果失败 (task_id={task_id}): {exc}"
@@ -481,25 +849,11 @@ async def _fetch_async_result(
             await _sleep_with_deadline(delay, deadline, timeout_msg)
             continue
 
-        if resp.status_code in (401, 403):
-            body_preview = getattr(resp, "text", "") or ""
-            raise MineruAuthError(
-                f"拉取 MinerU 异步结果鉴权失败 (task_id={task_id}, HTTP {resp.status_code}): {body_preview[:300]}"
-            )
-
-        if resp.status_code == 404:
-            raise MineruTaskTerminalError(
-                f"MinerU 异步任务结果不存在或已过期 (task_id={task_id}, HTTP 404)",
-                status_code=404,
-            )
-
-        if resp.status_code in _RETRYABLE_STATUS_CODES:
-            if attempt >= max_attempts:
-                resp.raise_for_status()
+        if should_retry:
             delay = _RESULT_RETRY_DELAYS[attempt - 1]
             logger.warning(
                 "拉取 MinerU 异步结果返回 HTTP {}，{}s 后重试 ({}/{}): task_id={}",
-                resp.status_code,
+                retry_status,
                 delay,
                 attempt,
                 max_attempts,
@@ -508,15 +862,22 @@ async def _fetch_async_result(
             await _sleep_with_deadline(delay, deadline, timeout_msg)
             continue
 
-        if 400 <= resp.status_code < 500:
-            body_preview = getattr(resp, "text", "") or ""
-            raise MineruTaskTerminalError(
-                f"拉取 MinerU 异步结果失败 (task_id={task_id}, HTTP {resp.status_code}): {body_preview[:300]}",
-                status_code=resp.status_code,
+        if spool_payload is not None:
+            spool, content_type, downloaded_bytes, head = spool_payload
+            return await _parse_spool_in_thread(
+                spool,
+                content_type,
+                zip_warn_ratio,
+                head=head,
+                downloaded_bytes=downloaded_bytes,
+                return_parsed_middle=return_parsed_middle,
             )
 
-        resp.raise_for_status()
-        return _parse_response_payload(resp)
+        return _parse_response_payload(
+            legacy_resp,
+            zip_warn_ratio=zip_warn_ratio,
+            return_parsed_middle=return_parsed_middle,
+        )
 
     raise RuntimeError(f"拉取 MinerU 异步结果失败：重试耗尽 (task_id={task_id})")
 
@@ -665,7 +1026,10 @@ async def _parse_pdf_async(
     on_task_submitted: Optional[Callable[[str], Any]] = None,
     on_task_cleared: Optional[Callable[[], Any]] = None,
     on_progress: Optional[Callable[[str, str], Any]] = None,
-) -> Dict[str, str]:
+    result_spool_threshold_bytes: int = _DEFAULT_SPOOL_THRESHOLD_BYTES,
+    zip_warn_ratio: float = _DEFAULT_ZIP_WARN_RATIO,
+    return_parsed_middle: bool = False,
+) -> Dict[str, Any]:
     """异步调用 MinerU：提交 /tasks → 轮询 /tasks/{id} → 拉取 /tasks/{id}/result。"""
     deadline = time.monotonic() + timeout
     loop_deadline = asyncio.get_running_loop().time() + timeout
@@ -704,6 +1068,9 @@ async def _parse_pdf_async(
                                 task_id=resume_task_id,
                                 result_timeout=result_timeout,
                                 deadline=deadline,
+                                result_spool_threshold_bytes=result_spool_threshold_bytes,
+                                zip_warn_ratio=zip_warn_ratio,
+                                return_parsed_middle=return_parsed_middle,
                             )
                         except MineruTaskTerminalError as exc:
                             if not _is_not_found_terminal_error(exc):
@@ -909,6 +1276,9 @@ async def _parse_pdf_async(
                     task_id=task_id,
                     result_timeout=result_timeout,
                     deadline=deadline,
+                    result_spool_threshold_bytes=result_spool_threshold_bytes,
+                    zip_warn_ratio=zip_warn_ratio,
+                    return_parsed_middle=return_parsed_middle,
                 )
     except TimeoutError as exc:
         if str(exc):
@@ -938,12 +1308,25 @@ async def parse_pdf(
     on_task_submitted: Optional[Callable[[str], Any]] = None,
     on_task_cleared: Optional[Callable[[], Any]] = None,
     on_progress: Optional[Callable[[str, str], Any]] = None,
-) -> Dict[str, str]:
+    result_spool_threshold_bytes: Optional[int] = None,
+    zip_warn_ratio: Optional[float] = None,
+    return_parsed_middle: bool = False,
+) -> Dict[str, Any]:
     """调用 MinerU 服务解析 PDF 文件，按配置在 sync / async 两种请求模式间分流。"""
     cfg = get_config().mineru
     effective_base_url = cfg.base_url if base_url is None else base_url
     effective_timeout = cfg.parse_timeout if timeout is None else timeout
     effective_backend = cfg.backend if backend is None else backend
+    effective_spool_threshold = (
+        result_spool_threshold_bytes
+        if result_spool_threshold_bytes is not None
+        else getattr(cfg, "result_spool_threshold_bytes", _DEFAULT_SPOOL_THRESHOLD_BYTES)
+    )
+    effective_zip_warn_ratio = (
+        zip_warn_ratio
+        if zip_warn_ratio is not None
+        else getattr(cfg, "zip_warn_ratio", _DEFAULT_ZIP_WARN_RATIO)
+    )
     if max_parse_pages is not None and max_parse_pages <= 0:
         max_parse_pages = None
 
@@ -988,6 +1371,9 @@ async def parse_pdf(
             on_task_submitted=on_task_submitted,
             on_task_cleared=on_task_cleared,
             on_progress=on_progress,
+            result_spool_threshold_bytes=effective_spool_threshold,
+            zip_warn_ratio=effective_zip_warn_ratio,
+            return_parsed_middle=return_parsed_middle,
         )
 
     return await _parse_pdf_sync(
@@ -999,4 +1385,7 @@ async def parse_pdf(
         timeout=effective_timeout,
         max_parse_pages=max_parse_pages,
         backend=effective_backend,
+        result_spool_threshold_bytes=effective_spool_threshold,
+        zip_warn_ratio=effective_zip_warn_ratio,
+        return_parsed_middle=return_parsed_middle,
     )

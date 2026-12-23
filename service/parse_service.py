@@ -131,8 +131,22 @@ async def _persist_mineru_task_state(
             await asyncio.sleep(delay)
 
 
+_LARGE_MIDDLE_JSON_WARN_CHARS = 16 * 1024 * 1024
+
+
+def _payload_chars(value: object) -> int:
+    """返回字段的近似长度（字符数或条数），避免大字段主循环全量 UTF-8 编码与重复 JSON 序列化。"""
+    if value is None:
+        return 0
+    if isinstance(value, (str, bytes, bytearray)):
+        return len(value)
+    if isinstance(value, (list, tuple, dict, set)):
+        return len(value)
+    return len(str(value))
+
+
 def _payload_bytes(value: object) -> int:
-    """返回发送到 MySQL 前的 UTF-8 字节数，用于诊断大字段写入。"""
+    """返回发送到 MySQL 前的 UTF-8 字节数，仅用于按需调试诊断。"""
     if value is None:
         return 0
     if isinstance(value, str):
@@ -237,11 +251,14 @@ async def parse_file(
     mark_on_failure: bool = True,
     pdf_path: Optional[Path] = None,
     force_reparse: bool = False,
-) -> Tuple[str, str]:
+    return_parsed_middle: bool = False,
+) -> Tuple[str, str] | Tuple[str, str, Optional[dict]]:
     """调用 MinerU 或 PyMuPDF 解析文件，返回 Markdown 内容和 middle_json。
 
     支持传入 `pdf_path`（或直接把 `Path` 作为第二个参数传入）进行流式读盘解析，
     同时兼容旧调用方直接传入 `bytes`。
+    当 `return_parsed_middle=True` 时，返回 `(content, middle_json_str, middle_json_obj)`
+    以消除下游构建页码映射时的二次 `json.loads`。
     """
     logger.info("开始解析文件: {}", file_id)
 
@@ -325,6 +342,7 @@ async def parse_file(
                 type_cfg.max_parse_pages,
             )
 
+        middle_json_obj: Optional[dict] = None
         if effective_parser == "pymupdf":
             limiter = get_limiter("pymupdf_parse", get_config().mineru.pymupdf_queue_width)
             fast_source: bytes | Path = (
@@ -394,6 +412,9 @@ async def parse_file(
                         desc="清理",
                     )
 
+                extra_pdf_kwargs: dict[str, Any] = {}
+                if return_parsed_middle:
+                    extra_pdf_kwargs["return_parsed_middle"] = True
                 result = await parse_pdf(
                     file_name=file_path,
                     **parse_pdf_source_kwargs,
@@ -412,15 +433,21 @@ async def parse_file(
                     on_task_submitted=_save_mineru_task_id,
                     on_task_cleared=_clear_mineru_task_id,
                     on_progress=on_progress,
+                    **extra_pdf_kwargs,
                 )
             content = result["md_content"]
             middle_json_str = result["middle_json"]
+            raw_obj = result.get("middle_json_obj")
+            middle_json_obj = raw_obj if isinstance(raw_obj, dict) else None
         else:
             # 解析请求独立限流；排队与请求期间不占用数据库连接，响应后即释放令牌。
             limiter = get_limiter("mineru_parse", get_config().mineru.queue_width)
             async with limiter.context({"file_id": file_id, "stage": "parsing"}):
                 # 拿到令牌后一次性抓取完整配置快照，消除排队前后配置撕裂。
                 run_cfg = get_config().mineru
+                extra_pdf_kwargs = {}
+                if return_parsed_middle:
+                    extra_pdf_kwargs["return_parsed_middle"] = True
                 result = await parse_pdf(
                     file_name=file_path,
                     **parse_pdf_source_kwargs,
@@ -430,9 +457,12 @@ async def parse_file(
                     timeout=run_cfg.parse_timeout,
                     max_parse_pages=type_cfg.max_parse_pages,
                     request_mode="sync",
+                    **extra_pdf_kwargs,
                 )
             content = result["md_content"]
             middle_json_str = result["middle_json"]
+            raw_obj = result.get("middle_json_obj")
+            middle_json_obj = raw_obj if isinstance(raw_obj, dict) else None
 
         end_conditions = [File.file_id == file_id]
         if run_version is not None:
@@ -455,6 +485,8 @@ async def parse_file(
             file_id,
             len(content),
         )
+        if return_parsed_middle:
+            return content, middle_json_str, middle_json_obj
         return content, middle_json_str
 
     except StaleRunError:
@@ -504,21 +536,26 @@ async def save_file_content(
     第一次 COMMIT 的结果不确定也不会重复产生行。其它数据错误不重试，避免
     把不可恢复的约束/字段错误误认为网络问题。
     """
-    payload_sizes = {
-        "content_bytes": _payload_bytes(content),
-        "middle_json_bytes": _payload_bytes(middle_json),
-        "page_mapping_bytes": _payload_bytes(page_mapping),
-    }
-    payload_sizes["total_bytes"] = sum(payload_sizes.values())
+    content_chars = _payload_chars(content)
+    middle_json_chars = _payload_chars(middle_json)
+    page_mapping_items = _payload_chars(page_mapping)
+    approx_total_chars = content_chars + middle_json_chars
     started_at = time.perf_counter()
+    if middle_json_chars >= _LARGE_MIDDLE_JSON_WARN_CHARS:
+        logger.warning(
+            "middle_json 体积较大，写入 MySQL 前请确保 max_allowed_packet 足够（不会截断数据）: "
+            "file_id={}, middle_json_chars={}",
+            file_id,
+            middle_json_chars,
+        )
     logger.info(
-        "开始保存文件解析结果: file_id={}, content_bytes={}, middle_json_bytes={}, "
-        "page_mapping_bytes={}, total_bytes={}",
+        "开始保存文件解析结果: file_id={}, content_chars={}, middle_json_chars={}, "
+        "page_mapping_items={}, approx_total_chars={}",
         file_id,
-        payload_sizes["content_bytes"],
-        payload_sizes["middle_json_bytes"],
-        payload_sizes["page_mapping_bytes"],
-        payload_sizes["total_bytes"],
+        content_chars,
+        middle_json_chars,
+        page_mapping_items,
+        approx_total_chars,
     )
 
     try:
@@ -572,11 +609,11 @@ async def save_file_content(
                     )
                 logger.warning(
                     "file_content 写入因 MySQL 连接断开后重试成功: file_id={}, "
-                    "attempt={}, delay={}s, payload_bytes={}, elapsed_ms={}",
+                    "attempt={}, delay={}s, approx_total_chars={}, elapsed_ms={}",
                     file_id,
                     retry_index + 1,
                     delay,
-                    payload_sizes["total_bytes"],
+                    approx_total_chars,
                     int((time.perf_counter() - started_at) * 1000),
                 )
                 return
@@ -592,29 +629,29 @@ async def save_file_content(
                     raise retry_exc from first_exc
                 logger.warning(
                     "file_content 写入连接断开，{} 秒后重试: file_id={}, "
-                    "attempt={}/{}, payload_bytes={}, error={}",
+                    "attempt={}/{}, approx_total_chars={}, error={}",
                     delay,
                     file_id,
                     retry_index + 1,
                     len(_FILE_CONTENT_RETRY_DELAYS) + 1,
-                    payload_sizes["total_bytes"],
+                    approx_total_chars,
                     retry_exc,
                 )
 
         logger.error(
             "file_content 写入因 MySQL 连接断开重试耗尽: file_id={}, attempts={}, "
-            "payload_bytes={}, elapsed_ms={}, original_error={}",
+            "approx_total_chars={}, elapsed_ms={}, original_error={}",
             file_id,
             len(_FILE_CONTENT_RETRY_DELAYS) + 1,
-            payload_sizes["total_bytes"],
+            approx_total_chars,
             int((time.perf_counter() - started_at) * 1000),
             first_exc,
         )
         raise
 
     logger.info(
-        "文件内容已保存: file_id={}, payload_bytes={}, elapsed_ms={}",
+        "文件内容已保存: file_id={}, approx_total_chars={}, elapsed_ms={}",
         file_id,
-        payload_sizes["total_bytes"],
+        approx_total_chars,
         int((time.perf_counter() - started_at) * 1000),
     )

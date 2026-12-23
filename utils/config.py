@@ -105,6 +105,8 @@ class MineruConfig(BaseModel):
     result_timeout: int = Field(120, ge=1)
     poll_max_consecutive_errors: int = Field(8, ge=1, le=50)
     max_file_size: int = Field(104857600, ge=1)
+    result_spool_threshold_bytes: int = Field(32 * 1024 * 1024, ge=1048576)
+    zip_warn_ratio: float = Field(50.0, ge=2.0)
 
     @model_validator(mode="after")
     def validate_async_polling(self) -> "MineruConfig":
