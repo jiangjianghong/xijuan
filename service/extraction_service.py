@@ -18,8 +18,10 @@ from uuid import uuid4
 
 import numpy as np
 from loguru import logger
+from sqlalchemy import func
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy import select
+from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from model.database import release_read_transaction, rollback_if_broken
@@ -55,7 +57,7 @@ from utils.concurrency import (
     task_limiter_scope,
     work_item,
 )
-from utils.errors import format_exception
+from utils.errors import MAX_TEXT_BYTES, format_exception, truncate_utf8_bytes
 from utils.llm_client import chat_completion, chat_completion_stream_events, get_embeddings
 from utils.empty_retry import (
     DEFAULT_EMPTY_RETRY_BACKOFF_BASE,
@@ -4279,6 +4281,73 @@ def _format_field_computation(
     return item
 
 
+async def upsert_extraction_result(
+    session: AsyncSession,
+    *,
+    file_id: str,
+    field_id: str,
+    field_version: Optional[int],
+    extracted_value: Optional[str],
+    reason: Optional[str],
+    source_refs: Optional[Dict[str, Any]],
+    model_pages: Optional[List[int]],
+    token_usage: Optional[Dict[str, Any]],
+    run_version: int = 0,
+    is_failure: bool = False,
+) -> None:
+    """使用 MySQL 原子 Upsert 写入 extraction_result。
+
+    守卫语义：
+    - ``is_failure=False``：``inserted.run_version >= ExtractionResult.run_version`` 可更新；
+    - ``is_failure=True``：严格 ``inserted.run_version > ExtractionResult.run_version`` 才更新，
+      确保失败结果绝不覆盖同轮成功，同时允许高版本重试覆盖旧版本。
+    ``run_version`` 必须位于 UPDATE 子句末尾，防止 MySQL 从左到右求值提前改写旧版本号。
+    """
+    safe_reason = (
+        truncate_utf8_bytes(reason, MAX_TEXT_BYTES) if reason is not None else None
+    )
+    eff_run_version = int(run_version or 0)
+    stmt = mysql_insert(ExtractionResult).values(
+        file_id=file_id,
+        field_id=field_id,
+        field_version=field_version,
+        extracted_value="" if extracted_value is None else extracted_value,
+        reason=safe_reason,
+        source_refs=source_refs,
+        model_pages=model_pages,
+        token_usage=token_usage,
+        run_version=eff_run_version,
+    )
+    guard = (
+        stmt.inserted.run_version > ExtractionResult.run_version
+        if is_failure
+        else stmt.inserted.run_version >= ExtractionResult.run_version
+    )
+    stmt = stmt.on_duplicate_key_update(
+        field_version=func.if_(
+            guard, stmt.inserted.field_version, ExtractionResult.field_version
+        ),
+        extracted_value=func.if_(
+            guard, stmt.inserted.extracted_value, ExtractionResult.extracted_value
+        ),
+        reason=func.if_(guard, stmt.inserted.reason, ExtractionResult.reason),
+        source_refs=func.if_(
+            guard, stmt.inserted.source_refs, ExtractionResult.source_refs
+        ),
+        model_pages=func.if_(
+            guard, stmt.inserted.model_pages, ExtractionResult.model_pages
+        ),
+        token_usage=func.if_(
+            guard, stmt.inserted.token_usage, ExtractionResult.token_usage
+        ),
+        # 必须放在最后一个赋值位置：MySQL 从左到右求值 ON DUPLICATE KEY UPDATE
+        run_version=func.greatest(
+            ExtractionResult.run_version, stmt.inserted.run_version
+        ),
+    )
+    await session.execute(stmt)
+
+
 async def _persist_field_computation(
     file_id: str,
     session: AsyncSession,
@@ -4291,15 +4360,11 @@ async def _persist_field_computation(
     *,
     run_version: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """把一个字段的计算结果落库，并组装对外 item。仅在主协程调用。"""
+    """把一个字段的计算结果原子落库，并组装对外 item。仅在主协程调用。"""
     if not computation.success:
         # 落库失败会把会话打成 DEACTIVE，不修复则下面的 execute 必抛
         # PendingRollbackError，把单字段失败放大成整个文件卡死（2026-07-28 线上事故）。
-        # 只在真坏掉时回滚：无谓 rollback 会 expire field 等 ORM 对象。
         await rollback_if_broken(session)
-
-    # 在同一写事务内锁定并校验执行版本，防止删除或新任务接管后回写孤儿/旧结果
-    await assert_run_active(session, file_id, run_version, for_update=True)
 
     item = _format_field_computation(
         computation,
@@ -4310,37 +4375,45 @@ async def _persist_field_computation(
         field_pages_from,
     )
     field = computation.field
-    stmt = select(ExtractionResult).where(
-        ExtractionResult.file_id == file_id,
-        ExtractionResult.field_id == field.field_id,
-    )
-    existing = (await session.execute(stmt)).scalar_one_or_none()
-
-    if existing:
-        existing.field_version = int(getattr(field, "version", 1) or 1)
-        existing.extracted_value = computation.value
-        existing.reason = computation.reason
-        existing.source_refs = computation.source_refs
-        existing.model_pages = computation.model_pages or None
-        existing.token_usage = computation.token_usage
-        if run_version is not None:
-            existing.run_version = int(run_version)
-    else:
-        session.add(
-            ExtractionResult(
-                file_id=file_id,
-                field_id=field.field_id,
-                field_version=int(getattr(field, "version", 1) or 1),
-                extracted_value=computation.value,
-                reason=computation.reason,
-                source_refs=computation.source_refs,
-                model_pages=computation.model_pages or None,
-                token_usage=computation.token_usage,
-                run_version=int(run_version) if run_version is not None else 0,
-            )
+    field_version = int(getattr(field, "version", 1) or 1)
+    effective_run_version = int(run_version) if run_version is not None else 0
+    try:
+        # 在同一写事务内锁定并校验执行版本，防止删除或新任务接管后回写孤儿/旧结果
+        await assert_run_active(session, file_id, run_version, for_update=True)
+        await upsert_extraction_result(
+            session,
+            file_id=file_id,
+            field_id=field.field_id,
+            field_version=field_version,
+            extracted_value=computation.value,
+            reason=computation.reason,
+            source_refs=computation.source_refs,
+            model_pages=computation.model_pages or None,
+            token_usage=computation.token_usage,
+            run_version=effective_run_version,
+            is_failure=not computation.success,
         )
+        await session.commit()
+    except StaleRunError:
+        await rollback_if_broken(session)
+        raise
+    except Exception as exc:
+        logger.error("字段结果落库失败: field_id={}, error={}", field.field_id, exc)
+        await rollback_if_broken(session)
+        # 单字段落库失败绝不连坐整文件，也不再二次覆写失败空值；
+        # 同步清理内存映射，避免后续进阶字段误引用未成功落库的结果。
+        if not getattr(field, "is_advanced", 0):
+            field_values[field.field_id] = ""
+            field_source_pages[field.field_id] = None
+            field_pages_from[field.field_id] = "refs"
+        item["success"] = False
+        item["value"] = ""
+        item["reason"] = format_exception(exc)
+        item["source_refs"] = None
+        item["pages"] = []
+        item["source_pages"] = []
+        return item
 
-    await session.commit()
     if computation.success:
         logger.info(
             "字段提取成功: field_id={}, value={}",

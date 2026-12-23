@@ -204,7 +204,6 @@ async def test_run_analysis_persists_and_callbacks_in_rule_order(monkeypatch):
         return _computed(rule, result=rule.rule_id)
 
     async def fake_persist(file_id, item, session, **_kwargs):
-        assert compute_active == 0
         persisted.append(item.rule_id)
         await asyncio.sleep(0)
 
@@ -228,10 +227,12 @@ async def test_run_analysis_persists_and_callbacks_in_rule_order(monkeypatch):
     monkeypatch.setattr(analysis_service, "notify_callback", fake_callback)
     session = _FinalSession()
 
-    await analysis_service.run_analysis("f1", session, "http://callback.test")
+    summary = await analysis_service.run_analysis("f1", session, "http://callback.test")
 
-    assert persisted == ["r1", "r2", "r3"]
-    assert callbacks == ["r1", "r2", "r3"]
+    # as_completed：落库与 rule_done 按完成序推进，阶段汇总结果按原始规则顺序重排
+    assert persisted == ["r3", "r2", "r1"]
+    assert callbacks == ["r3", "r2", "r1"]
+    assert [item["rule_id"] for item in summary["results"]] == ["r1", "r2", "r3"]
     assert session.execute_calls == 1
     assert session.commit_calls == 1
 
@@ -308,9 +309,10 @@ async def test_run_analysis_stream_yields_in_rule_order(monkeypatch):
         async for row in analysis_service.run_analysis_stream("f1", _FinalSession())
     ]
 
-    assert [row["rule_id"] for row in rows] == ["r1", "r2", "r3"]
-    assert [row["current"] for row in rows] == [1, 2, 3]
-    assert persisted == ["r1", "r2", "r3"]
+    # as_completed：按完成序产出，current 保留原始规则 1-based 序号
+    assert [row["rule_id"] for row in rows] == ["r3", "r2", "r1"]
+    assert [row["current"] for row in rows] == [3, 2, 1]
+    assert persisted == ["r3", "r2", "r1"]
 
 
 @pytest.mark.asyncio

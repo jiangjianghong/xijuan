@@ -12,7 +12,8 @@ from typing import Any, AsyncIterator, Dict, List, Mapping, Optional, Tuple
 
 import numexpr
 from loguru import logger
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
+from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from model.database import release_read_transaction, rollback_if_broken
@@ -31,6 +32,7 @@ from utils.concurrency import (
     work_item,
 )
 from utils.llm_client import chat_completion, chat_completion_stream_events
+from utils.errors import MAX_TEXT_BYTES, format_exception, truncate_utf8_bytes
 from utils.output_schema import render_schema_prompt
 from utils.prompt_contract import REASON_FIRST_RESULT_CONSTRAINT, REASON_FIRST_VALUE_CONSTRAINT
 from utils.text_utils import normalize_cjk_quotes, salvage_reason, salvage_value_reason
@@ -169,14 +171,17 @@ async def _compute_file_rule(
         return finish("", str(exc), False)
 
 
-async def _compute_file_rules(
+async def _iter_file_rules(
     file_id: str,
     rules: list[FileRuleSnapshot],
     field_values: dict[str, str],
     field_source_refs: dict[str, dict],
     calc_precision: int,
     params: Optional[Mapping[str, str]] = None,
-) -> list[FileRuleComputation]:
+) -> AsyncIterator[tuple[int, FileRuleComputation]]:
+    """并发计算文件规则，按 asyncio.as_completed 完成序产出 (config_index, computation)。"""
+    if not rules:
+        return
     limits = get_config().concurrency
     total_limiter = get_limiter("global_analysis", limits.global_analysis)
 
@@ -187,7 +192,7 @@ async def _compute_file_rules(
         limits.task_file_analysis,
         {"file_id": file_id, "stage": "analyzing"},
     ) as file_limiter:
-        async def guarded(rule: FileRuleSnapshot) -> FileRuleComputation:
+        async def guarded(index: int, rule: FileRuleSnapshot) -> tuple[int, FileRuleComputation]:
             nonlocal cancelling
             context = {
                 "file_id": file_id,
@@ -214,21 +219,44 @@ async def _compute_file_rules(
                                 except asyncio.CancelledError:
                                     cancelling = True
                                     raise
-                        return replace(computation, token_usage=usage.snapshot())
+                        return index, replace(computation, token_usage=usage.snapshot())
             except asyncio.CancelledError:
                 cancelling = True
                 raise
 
-        tasks = [asyncio.create_task(guarded(rule)) for rule in rules]
+        tasks = [
+            asyncio.create_task(guarded(index, rule))
+            for index, rule in enumerate(rules, start=1)
+        ]
         try:
-            return [await task for task in tasks]
-        except BaseException:
-            cancelling = True
-            for task in tasks:
-                if not task.done():
+            for completed in asyncio.as_completed(tasks):
+                yield await completed
+        finally:
+            pending = [task for task in tasks if not task.done()]
+            if pending:
+                cancelling = True
+                for task in pending:
                     task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            raise
+                await asyncio.gather(*pending, return_exceptions=True)
+
+
+async def _compute_file_rules(
+    file_id: str,
+    rules: list[FileRuleSnapshot],
+    field_values: dict[str, str],
+    field_source_refs: dict[str, dict],
+    calc_precision: int,
+    params: Optional[Mapping[str, str]] = None,
+) -> list[FileRuleComputation]:
+    """_iter_file_rules 的收集封装，返回按原始配置顺序排列的规则结果。"""
+    async with aclosing(
+        _iter_file_rules(
+            file_id, rules, field_values, field_source_refs, calc_precision, params
+        )
+    ) as stream:
+        items = [pair async for pair in stream]
+    items.sort(key=lambda pair: pair[0])
+    return [comp for _, comp in items]
 
 
 def resolve_expression(
@@ -732,6 +760,73 @@ async def _load_file_analysis_context(
     return rules, field_values, field_source_refs, input_params
 
 
+async def upsert_analysis_result(
+    session: AsyncSession,
+    *,
+    file_id: str,
+    rule_id: str,
+    rule_version: Optional[int],
+    result_value: Optional[str],
+    input_values: Optional[Dict[str, Any]],
+    reason: Optional[str],
+    source_refs: Optional[Dict[str, Any]],
+    token_usage: Optional[Dict[str, Any]],
+    run_version: int = 0,
+    is_failure: bool = False,
+) -> None:
+    """使用 MySQL 原子 Upsert 写入 analysis_result（供 Bug 44 复用）。
+
+    守卫语义：
+    - ``is_failure=False``：``inserted.run_version >= AnalysisResult.run_version`` 可更新；
+    - ``is_failure=True``：严格 ``inserted.run_version > AnalysisResult.run_version`` 才更新，
+      确保失败结果绝不覆盖同轮成功，同时允许高版本重试覆盖旧版本。
+    ``run_version`` 必须位于 UPDATE 子句末尾，防止 MySQL 从左到右求值提前改写旧版本号。
+    """
+    safe_reason = (
+        truncate_utf8_bytes(reason, MAX_TEXT_BYTES) if reason is not None else None
+    )
+    eff_run_version = int(run_version or 0)
+    stmt = mysql_insert(AnalysisResult).values(
+        file_id=file_id,
+        rule_id=rule_id,
+        rule_version=rule_version,
+        result_value="" if result_value is None else result_value,
+        input_values=input_values,
+        reason=safe_reason,
+        source_refs=source_refs,
+        token_usage=token_usage,
+        run_version=eff_run_version,
+    )
+    guard = (
+        stmt.inserted.run_version > AnalysisResult.run_version
+        if is_failure
+        else stmt.inserted.run_version >= AnalysisResult.run_version
+    )
+    stmt = stmt.on_duplicate_key_update(
+        rule_version=func.if_(
+            guard, stmt.inserted.rule_version, AnalysisResult.rule_version
+        ),
+        result_value=func.if_(
+            guard, stmt.inserted.result_value, AnalysisResult.result_value
+        ),
+        input_values=func.if_(
+            guard, stmt.inserted.input_values, AnalysisResult.input_values
+        ),
+        reason=func.if_(guard, stmt.inserted.reason, AnalysisResult.reason),
+        source_refs=func.if_(
+            guard, stmt.inserted.source_refs, AnalysisResult.source_refs
+        ),
+        token_usage=func.if_(
+            guard, stmt.inserted.token_usage, AnalysisResult.token_usage
+        ),
+        # 必须放在最后一个赋值位置：MySQL 从左到右求值 ON DUPLICATE KEY UPDATE
+        run_version=func.greatest(
+            AnalysisResult.run_version, stmt.inserted.run_version
+        ),
+    )
+    await session.execute(stmt)
+
+
 async def _persist_file_computation(
     file_id: str,
     item: FileRuleComputation,
@@ -741,37 +836,19 @@ async def _persist_file_computation(
 ) -> None:
     # 同一写事务内锁定并校验执行版本，防止删除或新任务接管后回写孤儿/旧结果
     await assert_run_active(session, file_id, run_version, for_update=True)
-    existing = (
-        await session.execute(
-            select(AnalysisResult).where(
-                AnalysisResult.file_id == file_id,
-                AnalysisResult.rule_id == item.rule_id,
-            )
-        )
-    ).scalar_one_or_none()
-    values = {
-        "rule_version": item.version,
-        "result_value": item.result,
-        "input_values": item.input_values,
-        "reason": item.reason,
-        "source_refs": item.source_refs,
-        "token_usage": item.token_usage,
-    }
-    if run_version is not None:
-        values["run_version"] = int(run_version)
-    if existing:
-        for key, value in values.items():
-            setattr(existing, key, value)
-    else:
-        if run_version is None:
-            values["run_version"] = 0
-        session.add(
-            AnalysisResult(
-                file_id=file_id,
-                rule_id=item.rule_id,
-                **values,
-            )
-        )
+    await upsert_analysis_result(
+        session,
+        file_id=file_id,
+        rule_id=item.rule_id,
+        rule_version=item.version,
+        result_value=item.result,
+        input_values=item.input_values,
+        reason=item.reason,
+        source_refs=item.source_refs,
+        token_usage=item.token_usage,
+        run_version=int(run_version) if run_version is not None else 0,
+        is_failure=not item.success,
+    )
     await session.commit()
 
 
@@ -793,28 +870,14 @@ async def _persist_file_computation_safely(
     except Exception as exc:
         logger.error("分析结果落库失败: rule_id={}, error={}", item.rule_id, exc)
         await rollback_if_broken(session)
-        failed = replace(
+        # 彻底移除失败空值二次覆写，防止并发冲突后覆盖已提交的成功结果（E14）
+        return replace(
             item,
             result="",
-            reason=str(exc),
+            reason=format_exception(exc),
             source_refs=None,
             success=False,
         )
-        try:
-            await _persist_file_computation(
-                file_id, failed, session, run_version=run_version
-            )
-        except StaleRunError:
-            await rollback_if_broken(session)
-            raise
-        except Exception as retry_exc:
-            logger.error(
-                "失败结果落库失败: rule_id={}, error={}",
-                item.rule_id,
-                retry_exc,
-            )
-            await rollback_if_broken(session)
-        return failed
 
 
 def _callback_item(
@@ -870,7 +933,7 @@ async def run_analysis(
     emit_stage_done: bool = True,
     mark_complete: bool = True,
 ) -> Dict[str, Any]:
-    """并发计算文件规则，并按配置顺序落库和发送回调。
+    """并发计算文件规则，按完成顺序落库和发送 rule_done，汇总与 stage_done 按配置顺序重排。
 
     callback_mode=simple 时跳过全部 rule_done，只发一次 stage_done。
     """
@@ -883,34 +946,39 @@ async def run_analysis(
     )
     # 兜底确保进入 LLM/WebSearch 计算前只读事务已释放
     await release_read_transaction(session)
-    computed = await _compute_file_rules(
-        file_id,
-        rules,
-        field_values,
-        field_source_refs,
-        resolve_model_config(get_config()).analysis.calc_precision,
-        input_params,
-    )
-    total = len(computed)
+    total = len(rules)
     aggregated: list[dict[str, Any]] = []
     simple_cb = is_simple_callback(callback_mode)
-    for index, computation in enumerate(computed, start=1):
-        settled = await _persist_file_computation_safely(
+    calc_precision = resolve_model_config(get_config()).analysis.calc_precision
+    async with aclosing(
+        _iter_file_rules(
             file_id,
-            computation,
-            session,
-            run_version=run_version,
+            rules,
+            field_values,
+            field_source_refs,
+            calc_precision,
+            input_params,
         )
-        outward = _callback_item(settled, index, total)
-        aggregated.append(outward)
-        if not simple_cb:
-            await notify_callback(
-                callback_url,
+    ) as rule_stream:
+        async for index, computation in rule_stream:
+            settled = await _persist_file_computation_safely(
                 file_id,
-                "analyzing",
-                event="rule_done",
-                data=outward,
+                computation,
+                session,
+                run_version=run_version,
             )
+            outward = _callback_item(settled, index, total)
+            aggregated.append(outward)
+            if not simple_cb:
+                await notify_callback(
+                    callback_url,
+                    file_id,
+                    "analyzing",
+                    event="rule_done",
+                    data=outward,
+                )
+    # rule_done 按完成序推送，汇总返回与 stage_done.results 按原始规则顺序重排
+    aggregated.sort(key=lambda item: item["index"])
 
     if mark_complete:
         complete_conds = [File.file_id == file_id]
@@ -950,7 +1018,7 @@ async def run_analysis_stream(
     emit_stage_done: bool = True,
     mark_complete: bool = True,
 ):
-    """并发计算文件规则，并按配置顺序落库和流式输出。"""
+    """并发计算文件规则，并按完成顺序落库和流式输出（current 为原始规则序号）。"""
     logger.info("开始流式逻辑分析: {}", file_id)
     rules, field_values, field_source_refs, input_params = await _load_file_analysis_context(
         file_id,
@@ -960,23 +1028,26 @@ async def run_analysis_stream(
     )
     # 兜底确保进入 LLM/WebSearch 计算前只读事务已释放
     await release_read_transaction(session)
-    computed = await _compute_file_rules(
-        file_id,
-        rules,
-        field_values,
-        field_source_refs,
-        resolve_model_config(get_config()).analysis.calc_precision,
-        input_params,
-    )
-    total = len(computed)
-    for index, computation in enumerate(computed, start=1):
-        settled = await _persist_file_computation_safely(
+    total = len(rules)
+    calc_precision = resolve_model_config(get_config()).analysis.calc_precision
+    async with aclosing(
+        _iter_file_rules(
             file_id,
-            computation,
-            session,
-            run_version=run_version,
+            rules,
+            field_values,
+            field_source_refs,
+            calc_precision,
+            input_params,
         )
-        yield _stream_item(settled, index, total)
+    ) as rule_stream:
+        async for index, computation in rule_stream:
+            settled = await _persist_file_computation_safely(
+                file_id,
+                computation,
+                session,
+                run_version=run_version,
+            )
+            yield _stream_item(settled, index, total)
 
     if mark_complete:
         complete_conds = [File.file_id == file_id]
