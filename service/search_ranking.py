@@ -16,14 +16,17 @@ IDF 语料用该文件的 chunks（extraction_snapshot 已加载，零额外查�
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, List, Sequence
+from typing import Any, Dict, List, Mapping, Sequence
 from service.text_matching import TextProjection
 
 
 def compute_keyword_weights(
     keywords: Sequence[str],
     chunks: Sequence[Any],
-    *, ignore_whitespace: bool = False, case_sensitive: bool = False,
+    *,
+    ignore_whitespace: bool = False,
+    case_sensitive: bool = False,
+    projections: Sequence[TextProjection] | None = None,
 ) -> Dict[str, float]:
     """按 IDF 计算每个关键词的权重，罕见词权重高。
 
@@ -35,6 +38,8 @@ def compute_keyword_weights(
     Args:
         keywords: 配置的关键词列表，空串会被跳过。
         chunks: 该文件的分块快照，元素需有 chunk_content 属性。
+        projections: 可选的只读分块投影缓存（与 chunks 一一对应），
+            传入后直接复用而不再重复构建 TextProjection。
 
     Returns:
         {关键词原文: 权重}。chunks 为空时全部为 1.0，此时相关度退化为
@@ -44,30 +49,47 @@ def compute_keyword_weights(
     total = len(chunks)
     if total == 0:
         return {kw: 1.0 for kw in valid}
+    if not valid:
+        return {}
 
-    projections = [TextProjection.build(getattr(c, "chunk_content", "") or "", ignore_whitespace) for c in chunks]
+    if projections is not None and len(projections) == total:
+        chunk_projections = projections
+    else:
+        chunk_projections = [
+            TextProjection.build(getattr(c, "chunk_content", "") or "", ignore_whitespace)
+            for c in chunks
+        ]
 
     weights: Dict[str, float] = {}
     for kw in valid:
-        df = sum(1 for text in projections if next(text.spans(kw, case_sensitive), None) is not None)
+        df = sum(1 for text in chunk_projections if text.has_match(kw, case_sensitive))
         weights[kw] = math.log(1 + total / (1 + df))
     return weights
 
 
-def score_segment(segment: str, weights: Dict[str, float], *, ignore_whitespace: bool = False, case_sensitive: bool = False) -> float:
+def score_segment(
+    segment: str,
+    weights: Dict[str, float],
+    *,
+    ignore_whitespace: bool = False,
+    case_sensitive: bool = False,
+    projection: TextProjection | None = None,
+) -> float:
     """片段的相关度：其中出现的**不同**关键词的权重之和。
 
     Args:
         segment: 命中片段正文。
         weights: compute_keyword_weights 的输出。
+        projection: 可选的已构建投影；传入时直接复用。
 
     Returns:
         相关度分数，无命中为 0.0。
     """
     if not segment:
         return 0.0
-    projection = TextProjection.build(segment, ignore_whitespace)
-    return sum(w for kw, w in weights.items() if next(projection.spans(kw, case_sensitive), None) is not None)
+    if projection is None:
+        projection = TextProjection.build(segment, ignore_whitespace)
+    return sum(w for kw, w in weights.items() if projection.has_match(kw, case_sensitive))
 
 
 def rank_and_truncate(
@@ -81,6 +103,8 @@ def rank_and_truncate(
     sort_order: str = "relevance",
     ignore_whitespace: bool = False,
     case_sensitive: bool = False,
+    segment_projections: Mapping[Any, TextProjection] | None = None,
+    projection_key: str | None = None,
 ) -> List[Dict[str, Any]]:
     """按关键词分组排序 → 每组限额 → 轮转合并到总量上限。
 
@@ -110,7 +134,19 @@ def rank_and_truncate(
     # asc/desc 不需要分数，省掉一次全量扫描
     if sort_order == "relevance":
         for r in results:
-            r["_score"] = score_segment(r.get(segment_key, "") or "", weights, ignore_whitespace=ignore_whitespace, case_sensitive=case_sensitive)
+            segment = r.get(segment_key, "") or ""
+            cached_proj = None
+            if segment_projections is not None and projection_key is not None:
+                candidate = segment_projections.get(r.get(projection_key))
+                if candidate is not None and candidate.original == segment:
+                    cached_proj = candidate
+            r["_score"] = score_segment(
+                segment,
+                weights,
+                ignore_whitespace=ignore_whitespace,
+                case_sensitive=case_sensitive,
+                projection=cached_proj,
+            )
 
     groups: Dict[str, List[Dict[str, Any]]] = {}
     for r in results:

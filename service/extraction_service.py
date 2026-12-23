@@ -1480,29 +1480,14 @@ def _default_max_total_results(max_results: int, keywords: Optional[Sequence[str
     return max_results * max(keyword_count, 1)
 
 
-async def search_context(
+def _search_context_sync(
     content: str,
     config: Dict[str, Any],
     chunks: Sequence["ChunkRow"] = (),
     *,
     candidate_only: bool = False,
+    chunk_projections: Optional[Sequence[TextProjection]] = None,
 ) -> List[Dict[str, Any]]:
-    """上下文检索：定位关键词，补齐表格并合并重叠窗口后排序截断。
-
-    Args:
-        content: 文档全文。
-        config: search_config 配置，包含:
-            - keywords: 关键词列表
-            - context_before: 关键词前取的字符数（默认 200）
-            - context_after: 关键词后取的字符数（默认 200）
-            - max_results: **每个关键词**最大返回条数（默认 5）
-            - max_total_results: 总条数上限（缺省 = max_results × 关键词数；显式 0 = 不限）
-            - sort_order: relevance（默认）/ asc / desc
-        chunks: 该文件的分块快照，仅用于算 IDF；缺省时相关度退化为覆盖度计数。
-
-    Returns:
-        检索结果列表，每项包含 keyword, position, context。
-    """
     keywords = config.get("keywords", [])
     context_before = config.get("context_before", 200)
     context_after = config.get("context_after", 200)
@@ -1512,9 +1497,10 @@ async def search_context(
     if max_total is None:
         max_total = _default_max_total_results(max_results, keywords)
     sort_order = config.get("sort_order", "relevance")
+    ignore_whitespace = bool(config.get("ignore_whitespace", False))
 
     results = []
-    projection = TextProjection.build(content, config.get("ignore_whitespace", False))
+    projection = TextProjection.build(content, ignore_whitespace)
     for keyword in keywords:
         for pos, match_end in projection.spans(keyword):
             start = max(0, pos - context_before)
@@ -1533,13 +1519,53 @@ async def search_context(
     # 分组排序 + 每关键词限额 + 轮转合并到总量上限
     return rank_and_truncate(
         results,
-        weights=compute_keyword_weights(keywords, chunks, ignore_whitespace=config.get("ignore_whitespace", False)),
+        weights=compute_keyword_weights(
+            keywords,
+            chunks,
+            ignore_whitespace=ignore_whitespace,
+            projections=chunk_projections,
+        ),
         segment_key="context",
-        ignore_whitespace=config.get("ignore_whitespace", False),
+        ignore_whitespace=ignore_whitespace,
         order_key="position",
         max_results=max_results,
         max_total=0 if candidate_only else max_total,
         sort_order=sort_order,
+    )
+
+
+async def search_context(
+    content: str,
+    config: Dict[str, Any],
+    chunks: Sequence["ChunkRow"] = (),
+    *,
+    candidate_only: bool = False,
+    chunk_projections: Optional[Sequence[TextProjection]] = None,
+) -> List[Dict[str, Any]]:
+    """上下文检索：定位关键词，补齐表格并合并重叠窗口后排序截断。
+
+    Args:
+        content: 文档全文。
+        config: search_config 配置，包含:
+            - keywords: 关键词列表
+            - context_before: 关键词前取的字符数（默认 200）
+            - context_after: 关键词后取的字符数（默认 200）
+            - max_results: **每个关键词**最大返回条数（默认 5）
+            - max_total_results: 总条数上限（缺省 = max_results × 关键词数；显式 0 = 不限）
+            - sort_order: relevance（默认）/ asc / desc
+        chunks: 该文件的分块快照，仅用于算 IDF；缺省时相关度退化为覆盖度计数。
+        chunk_projections: 可选的快照分块投影缓存，避免重复构建 TextProjection。
+
+    Returns:
+        检索结果列表，每项包含 keyword, position, context。
+    """
+    return await asyncio.to_thread(
+        _search_context_sync,
+        content,
+        config,
+        chunks,
+        candidate_only=candidate_only,
+        chunk_projections=chunk_projections,
     )
 
 
@@ -1608,25 +1634,32 @@ async def search_section(
             logger.warning("LLM 章节匹配失败: {}", e)
             mark_retry_failure()
     elif match_type != "llm":
-        # 非 LLM 匹配：逐章节匹配
-        for section in sections:
-            section = body_aliases.get(section.index, section)
-            matched = False
+        # 非 LLM 匹配：移出事件循环避免大文档或慢正则阻塞协程
+        ignore_whitespace = bool(config.get("ignore_whitespace", False))
 
-            matched = matches_text(section.title, section_pattern, match_type=match_type,
-                                   ignore_whitespace=config.get("ignore_whitespace", False), threshold=threshold)
+        def _match_sections_sync() -> List[Dict[str, Any]]:
+            matched_rows: List[Dict[str, Any]] = []
+            for section in sections:
+                target = body_aliases.get(section.index, section)
+                if matches_text(
+                    target.title,
+                    section_pattern,
+                    match_type=match_type,
+                    ignore_whitespace=ignore_whitespace,
+                    threshold=threshold,
+                ):
+                    matched_rows.append({
+                        "section_number": target.number,
+                        "section_title": target.title,
+                        "section_index": target.index,
+                        "level": target.level,
+                        "content": content[target.start_pos:target.tree_end_pos],
+                        "start_pos": target.start_pos,
+                        "end_pos": target.tree_end_pos,
+                    })
+            return matched_rows
 
-            if matched:
-                section_content = content[section.start_pos:section.tree_end_pos]
-                results.append({
-                    "section_number": section.number,
-                    "section_title": section.title,
-                    "section_index": section.index,
-                    "level": section.level,
-                    "content": section_content,
-                    "start_pos": section.start_pos,
-                    "end_pos": section.tree_end_pos,
-                })
+        results = await asyncio.to_thread(_match_sections_sync)
 
     # 目录命中已映射到正文；按节点去重，不丢掉不同章中同名的“保障措施”等。
     deduped: Dict[int, Dict[str, Any]] = {}
@@ -1646,32 +1679,14 @@ async def search_section(
     return results if candidate_only else results[:max_results]
 
 
-async def search_rule(
+def _search_rule_sync(
     content: str,
     config: Dict[str, Any],
     chunks: Sequence["ChunkRow"] = (),
     *,
     candidate_only: bool = False,
+    chunk_projections: Optional[Sequence[TextProjection]] = None,
 ) -> List[Dict[str, Any]]:
-    """规则检索：关键词 + 停用词边界扩展。
-
-    Args:
-        content: 文档全文。
-        config: search_config 配置，包含:
-            - keywords: 关键词列表
-            - stop_words: 停用词列表（默认 ["#", "##", "###", "\\n\\n", "\\n", "。", ".", "；", ";"]）
-            - direction: 扩展方向。forward=向关键词【后文】扩展；
-              backward=向关键词【前文】扩展；both=双向（默认 forward）
-            - min_length: 最小提取长度（默认 2）
-            - max_length: 最大提取长度（默认 200）
-            - max_results: **每个关键词**最大返回条数（默认 5）
-            - max_total_results: 总条数上限（缺省 = max_results × 关键词数；显式 0 = 不限）
-            - sort_order: relevance（默认）/ asc / desc
-        chunks: 该文件的分块快照，仅用于算 IDF；缺省时相关度退化为覆盖度计数。
-
-    Returns:
-        检索结果列表，每项包含 keyword, position, extracted_text。
-    """
     keywords = config.get("keywords", [])
     # 设计文档指定的默认停用词
     default_stop_words = ["#", "##", "###", "\n\n", "\n", "。", ".", "；", ";"]
@@ -1685,10 +1700,11 @@ async def search_rule(
     if max_total is None:
         max_total = _default_max_total_results(max_results, keywords)
     sort_order = config.get("sort_order", "relevance")
+    ignore_whitespace = bool(config.get("ignore_whitespace", False))
 
     results = []
 
-    projection = TextProjection.build(content, config.get("ignore_whitespace", False))
+    projection = TextProjection.build(content, ignore_whitespace)
     for keyword in keywords:
         for pos, end_pos in projection.spans(keyword):
 
@@ -1754,9 +1770,14 @@ async def search_rule(
     # 分组排序 + 每关键词限额 + 轮转合并到总量上限
     return rank_and_truncate(
         results,
-        weights=compute_keyword_weights(keywords, chunks, ignore_whitespace=config.get("ignore_whitespace", False)),
+        weights=compute_keyword_weights(
+            keywords,
+            chunks,
+            ignore_whitespace=ignore_whitespace,
+            projections=chunk_projections,
+        ),
         segment_key="extracted_text",
-        ignore_whitespace=config.get("ignore_whitespace", False),
+        ignore_whitespace=ignore_whitespace,
         order_key="position",
         max_results=max_results,
         max_total=0 if candidate_only else max_total,
@@ -1764,27 +1785,52 @@ async def search_rule(
     )
 
 
-async def search_chunk_db(
+async def search_rule(
+    content: str,
+    config: Dict[str, Any],
+    chunks: Sequence["ChunkRow"] = (),
+    *,
+    candidate_only: bool = False,
+    chunk_projections: Optional[Sequence[TextProjection]] = None,
+) -> List[Dict[str, Any]]:
+    """规则检索：关键词 + 停用词边界扩展。
+
+    Args:
+        content: 文档全文。
+        config: search_config 配置，包含:
+            - keywords: 关键词列表
+            - stop_words: 停用词列表（默认 ["#", "##", "###", "\\n\\n", "\\n", "。", ".", "；", ";"]）
+            - direction: 扩展方向。forward=向关键词【后文】扩展；
+              backward=向关键词【前文】扩展；both=双向（默认 forward）
+            - min_length: 最小提取长度（默认 2）
+            - max_length: 最大提取长度（默认 200）
+            - max_results: **每个关键词**最大返回条数（默认 5）
+            - max_total_results: 总条数上限（缺省 = max_results × 关键词数；显式 0 = 不限）
+            - sort_order: relevance（默认）/ asc / desc
+        chunks: 该文件的分块快照，仅用于算 IDF；缺省时相关度退化为覆盖度计数。
+        chunk_projections: 可选的快照分块投影缓存，避免重复构建 TextProjection。
+
+    Returns:
+        检索结果列表，每项包含 keyword, position, extracted_text。
+    """
+    return await asyncio.to_thread(
+        _search_rule_sync,
+        content,
+        config,
+        chunks,
+        candidate_only=candidate_only,
+        chunk_projections=chunk_projections,
+    )
+
+
+def _search_chunk_db_sync(
     file_id: str,
     config: Dict[str, Any],
     chunks: Sequence["ChunkRow"],
     *,
     candidate_only: bool = False,
+    chunk_projections: Optional[Sequence[TextProjection]] = None,
 ) -> List[Dict[str, Any]]:
-    """关系数据库检索：从快照的分块集合按关键词过滤。
-
-    Args:
-        file_id: 文件 ID（仅用于日志）。
-        config: search_config 配置，包含:
-            - keyword_filter 或 keywords: 关键词（单个字符串或列表）
-            - max_results 或 top_k: **每个关键词**返回条数（默认 10）
-            - max_total_results: 总条数上限（缺省 = max_results × 关键词数；显式 0 = 不限）
-            - sort_order: relevance（默认）/ asc / desc
-        chunks: 快照中的分块集合（并发安全的只读快照）。
-
-    Returns:
-        检索结果列表，每项包含 chunk_id, chunk_index, chunk_content。
-    """
     # 统一优先读 keywords（数组），兼容旧 keyword_filter（逗号分隔字符串）
     keywords = config.get("keywords", [])
     if not keywords:
@@ -1798,10 +1844,22 @@ async def search_chunk_db(
     if max_total is None:
         max_total = _default_max_total_results(max_results, keywords)
     sort_order = config.get("sort_order", "relevance")
+    ignore_whitespace = bool(config.get("ignore_whitespace", False))
 
     # 快照是不可变元组，故用 sorted 而非原地 sort。这里恒按 chunk_index 升序，
-    # 倒序/相关度由 rank_and_truncate 统一处理
-    ordered_chunks = sorted(chunks, key=lambda x: x.chunk_index)
+    # 倒序/相关度由 rank_and_truncate 统一处理。
+    has_cached_projections = (
+        chunk_projections is not None and len(chunk_projections) == len(chunks)
+    )
+    if has_cached_projections:
+        paired = sorted(
+            zip(chunks, chunk_projections), key=lambda item: item[0].chunk_index
+        )
+        ordered_chunks = [c for c, _ in paired]
+        ordered_projections: Optional[Sequence[TextProjection]] = [p for _, p in paired]
+    else:
+        ordered_chunks = sorted(chunks, key=lambda x: x.chunk_index)
+        ordered_projections = None
 
     def _row(chunk, keyword: str = "") -> Dict[str, Any]:
         row = {
@@ -1818,15 +1876,21 @@ async def search_chunk_db(
 
     # 收集**全部**命中后再排序截断：早停会让相关度只能在前 N 条里排，等于没排
     results: List[Dict[str, Any]] = []
+    proj_by_index: Optional[Dict[Any, TextProjection]] = None
     if keywords:
-        # 分块正文只小写一次跨关键词复用。去掉早停后每个关键词都要全量扫，
-        # 把 .lower() 留在内层会让开销随关键词数线性翻倍（实测 4000 分块 ×
-        # 10 关键词：138ms → 77ms）。这是纯 CPU 操作且跑在事件循环里，会
-        # 阻塞并发协程。
-        projections = [TextProjection.build(c.chunk_content or "", config.get("ignore_whitespace", False)) for c in ordered_chunks]
+        # 只构建一次分块投影，跨过滤、compute_keyword_weights 与 score_segment 三处复用。
+        if ordered_projections is None:
+            ordered_projections = [
+                TextProjection.build(c.chunk_content or "", ignore_whitespace)
+                for c in ordered_chunks
+            ]
+        proj_by_index = {
+            chunk.chunk_index: proj
+            for chunk, proj in zip(ordered_chunks, ordered_projections)
+        }
         for kw in keywords:
-            for chunk, projection in zip(ordered_chunks, projections):
-                if next(projection.spans(kw, False), None) is not None:
+            for chunk, projection in zip(ordered_chunks, ordered_projections):
+                if projection.has_match(kw, False):
                     results.append(_row(chunk, kw))
     else:
         # 无关键词时全部纳入候选，由截断层取前 max_results 个
@@ -1834,13 +1898,53 @@ async def search_chunk_db(
 
     return rank_and_truncate(
         results,
-        weights=compute_keyword_weights(keywords, chunks, ignore_whitespace=config.get("ignore_whitespace", False)),
+        weights=compute_keyword_weights(
+            keywords,
+            ordered_chunks,
+            ignore_whitespace=ignore_whitespace,
+            projections=ordered_projections,
+        ),
         segment_key="chunk_content",
-        ignore_whitespace=config.get("ignore_whitespace", False),
+        ignore_whitespace=ignore_whitespace,
         order_key="chunk_index",
         max_results=max_results,
         max_total=0 if candidate_only else max_total,
         sort_order=sort_order,
+        segment_projections=proj_by_index,
+        projection_key="chunk_index",
+    )
+
+
+async def search_chunk_db(
+    file_id: str,
+    config: Dict[str, Any],
+    chunks: Sequence["ChunkRow"],
+    *,
+    candidate_only: bool = False,
+    chunk_projections: Optional[Sequence[TextProjection]] = None,
+) -> List[Dict[str, Any]]:
+    """关系数据库检索：从快照的分块集合按关键词过滤。
+
+    Args:
+        file_id: 文件 ID（仅用于日志）。
+        config: search_config 配置，包含:
+            - keyword_filter 或 keywords: 关键词（单个字符串或列表）
+            - max_results 或 top_k: **每个关键词**返回条数（默认 10）
+            - max_total_results: 总条数上限（缺省 = max_results × 关键词数；显式 0 = 不限）
+            - sort_order: relevance（默认）/ asc / desc
+        chunks: 快照中的分块集合（并发安全的只读快照）。
+        chunk_projections: 可选的快照分块投影缓存，避免跨阶段/跨字段重复构建。
+
+    Returns:
+        检索结果列表，每项包含 chunk_id, chunk_index, chunk_content。
+    """
+    return await asyncio.to_thread(
+        _search_chunk_db_sync,
+        file_id,
+        config,
+        chunks,
+        candidate_only=candidate_only,
+        chunk_projections=chunk_projections,
     )
 
 
@@ -2936,9 +3040,22 @@ async def extract_text_field(
 
     # 调用对应的检索方法
     search_results = []
+    has_keywords = bool(search_config.get("keywords") or search_config.get("keyword_filter"))
+    chunk_projections = (
+        await asyncio.to_thread(
+            snapshot.get_chunk_projections,
+            bool(search_config.get("ignore_whitespace", False)),
+        )
+        if has_keywords and search_type in ("context", "rule", "chunk_db")
+        else None
+    )
     if search_type == "context":
         search_results = await search_context(
-            content, search_config, snapshot.chunks, candidate_only=True
+            content,
+            search_config,
+            snapshot.chunks,
+            candidate_only=True,
+            chunk_projections=chunk_projections,
         )
     elif search_type == "section":
         search_results = await search_section(
@@ -2946,11 +3063,19 @@ async def extract_text_field(
         )
     elif search_type == "rule":
         search_results = await search_rule(
-            content, search_config, snapshot.chunks, candidate_only=True
+            content,
+            search_config,
+            snapshot.chunks,
+            candidate_only=True,
+            chunk_projections=chunk_projections,
         )
     elif search_type == "chunk_db":
         search_results = await search_chunk_db(
-            file_id, search_config, snapshot.chunks, candidate_only=True
+            file_id,
+            search_config,
+            snapshot.chunks,
+            candidate_only=True,
+            chunk_projections=chunk_projections,
         )
     elif search_type == "bm25":
         bm25_index = await asyncio.to_thread(snapshot.get_bm25_index)
@@ -4712,9 +4837,18 @@ async def test_field_extraction_stream(
                     # 调试流是串行路径，这里现取快照分块，与并发链路共用同一份检索语义
                     debug_snapshot = await load_extraction_snapshot(file_id, session)
                     await release_read_transaction(session)
+                    chunk_projections = (
+                        await asyncio.to_thread(
+                            debug_snapshot.get_chunk_projections,
+                            bool(search_config.get("ignore_whitespace", False)),
+                        )
+                        if (search_config.get("keywords") or search_config.get("keyword_filter"))
+                        else None
+                    )
                     search_results = await search_context(
                         content, search_config, debug_snapshot.chunks,
                         candidate_only=True,
+                        chunk_projections=chunk_projections,
                     )
                 elif search_type == "section":
                     await release_read_transaction(session)
@@ -4724,16 +4858,34 @@ async def test_field_extraction_stream(
                 elif search_type == "rule":
                     debug_snapshot = await load_extraction_snapshot(file_id, session)
                     await release_read_transaction(session)
+                    chunk_projections = (
+                        await asyncio.to_thread(
+                            debug_snapshot.get_chunk_projections,
+                            bool(search_config.get("ignore_whitespace", False)),
+                        )
+                        if (search_config.get("keywords") or search_config.get("keyword_filter"))
+                        else None
+                    )
                     search_results = await search_rule(
                         content, search_config, debug_snapshot.chunks,
                         candidate_only=True,
+                        chunk_projections=chunk_projections,
                     )
                 elif search_type == "chunk_db":
                     debug_snapshot = await load_extraction_snapshot(file_id, session)
                     await release_read_transaction(session)
+                    chunk_projections = (
+                        await asyncio.to_thread(
+                            debug_snapshot.get_chunk_projections,
+                            bool(search_config.get("ignore_whitespace", False)),
+                        )
+                        if (search_config.get("keywords") or search_config.get("keyword_filter"))
+                        else None
+                    )
                     search_results = await search_chunk_db(
                         file_id, search_config, debug_snapshot.chunks,
                         candidate_only=True,
+                        chunk_projections=chunk_projections,
                     )
                 elif search_type == "bm25":
                     debug_snapshot = await load_extraction_snapshot(file_id, session)

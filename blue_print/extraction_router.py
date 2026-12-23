@@ -784,7 +784,20 @@ async def test_extraction(
             elif search_type == "rule":
                 search_results = await search_rule(content, search_config)
             elif search_type == "chunk_db":
-                search_results = await search_chunk_db(file_id, search_config, snapshot.chunks)
+                chunk_projections = (
+                    await asyncio.to_thread(
+                        snapshot.get_chunk_projections,
+                        bool(search_config.get("ignore_whitespace", False)),
+                    )
+                    if (search_config.get("keywords") or search_config.get("keyword_filter"))
+                    else None
+                )
+                search_results = await search_chunk_db(
+                    file_id,
+                    search_config,
+                    snapshot.chunks,
+                    chunk_projections=chunk_projections,
+                )
             elif search_type == "bm25":
                 bm25_index = await asyncio.to_thread(snapshot.get_bm25_index)
                 search_results = await asyncio.to_thread(

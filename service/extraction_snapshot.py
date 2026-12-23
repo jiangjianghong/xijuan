@@ -19,6 +19,7 @@ from loguru import logger
 from model.tables import FileChunk, FileContent, FileTable
 from service.bm25_search import BM25Index, build_bm25_index
 from service.file_vector_index import FileVectorIndex, load_file_vector_index
+from service.text_matching import TextProjection
 from utils.page_mapping import build_page_projection
 
 
@@ -77,6 +78,13 @@ class FileExtractionSnapshot:
     _bm25_lock: threading.Lock = dataclass_field(
         default_factory=threading.Lock, init=False, repr=False, compare=False
     )
+    # 懒构建的只读分块投影缓存，按 ignore_whitespace 区分（线程安全双检锁）。
+    _chunk_projections: Dict[bool, Tuple[TextProjection, ...]] = dataclass_field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+    _chunk_projections_lock: threading.Lock = dataclass_field(
+        default_factory=threading.Lock, init=False, repr=False, compare=False
+    )
 
     def get_bm25_index(self) -> BM25Index:
         """懒构建并缓存当前快照的只读 BM25Index（线程安全）。"""
@@ -94,6 +102,33 @@ class FileExtractionSnapshot:
     def bm25_index(self) -> BM25Index:
         """返回缓存的只读 BM25Index（首次访问时懒构建）。"""
         return self.get_bm25_index()
+
+    def get_chunk_projections(
+        self, ignore_whitespace: bool = False
+    ) -> Tuple[TextProjection, ...]:
+        """懒构建并缓存按 ignore_whitespace 区分的只读分块投影（线程安全）。
+
+        按需构建：仅当存在 ignore_whitespace=True 的检索需求时才建立空白压缩投影。
+        返回元组与 ``self.chunks`` 按位置严格一一对应。
+        """
+        key = bool(ignore_whitespace)
+        cached = self._chunk_projections.get(key)
+        if cached is not None:
+            return cached
+        with self._chunk_projections_lock:
+            cached = self._chunk_projections.get(key)
+            if cached is None:
+                cached = tuple(
+                    TextProjection.build(c.chunk_content or "", key)
+                    for c in self.chunks
+                )
+                self._chunk_projections[key] = cached
+            return cached
+
+    @property
+    def chunk_projections(self) -> Tuple[TextProjection, ...]:
+        """返回默认（ignore_whitespace=False）的只读分块投影缓存。"""
+        return self.get_chunk_projections(False)
 
 
 async def load_extraction_snapshot(
