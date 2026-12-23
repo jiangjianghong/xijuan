@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import datetime
 from types import SimpleNamespace
@@ -785,7 +786,14 @@ async def test_extraction(
             elif search_type == "chunk_db":
                 search_results = await search_chunk_db(file_id, search_config, snapshot.chunks)
             elif search_type == "bm25":
-                search_results = search_bm25(file_id, search_config, snapshot.chunks)
+                bm25_index = await asyncio.to_thread(snapshot.get_bm25_index)
+                search_results = await asyncio.to_thread(
+                    search_bm25,
+                    file_id,
+                    search_config,
+                    snapshot.chunks,
+                    index=bm25_index,
+                )
             elif search_type == "vector_db":
                 search_results = await search_vector_db(file_id, search_config)
 

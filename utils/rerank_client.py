@@ -30,6 +30,7 @@ async def rerank_indices(query: str, documents: list[str], top_n: int) -> list[i
     api_key = model_override("rerank", "api_key", cfg.api_key)
     timeout = model_override("rerank", "timeout", cfg.timeout)
     retry_count = model_override("rerank", "retry_count", cfg.retry_count)
+    attempts = max(1, int(retry_count or 1))
     if not base_url or not model:
         raise RerankNotConfiguredError("Rerank 尚未配置服务地址或模型名称")
 
@@ -47,7 +48,7 @@ async def rerank_indices(query: str, documents: list[str], top_n: int) -> list[i
     client = get_model_client()
     req_timeout = build_httpx_timeout(timeout)
 
-    for attempt in range(retry_count):
+    for attempt in range(attempts):
         try:
             async with limiter.context({
                 "stage": "rerank",
@@ -76,22 +77,22 @@ async def rerank_indices(query: str, documents: list[str], top_n: int) -> list[i
             if status is not None and 400 <= status < 500 and status != 429:
                 detail = (exc.response.text or "")[:500] if exc.response else ""
                 raise RuntimeError(f"Rerank 请求失败: HTTP {status}\n{detail}") from exc
-            if attempt + 1 == retry_count:
+            if attempt + 1 == attempts:
                 raise
             retry_after = exc.response.headers.get("retry-after") if exc.response is not None else None
             wait_time = compute_retry_delay(attempt, retry_after)
             logger.warning(
                 "Rerank 请求失败(HTTP)，尝试 {}/{}，status={}，等待 {:.2f}s 后重试",
-                attempt + 1, retry_count, status, wait_time,
+                attempt + 1, attempts, status, wait_time,
             )
             await asyncio.sleep(wait_time)
         except httpx.RequestError as exc:
-            if attempt + 1 == retry_count:
+            if attempt + 1 == attempts:
                 raise
             wait_time = compute_retry_delay(attempt)
             logger.warning(
                 "Rerank 请求失败(Request)，尝试 {}/{}，type={}，等待 {:.2f}s 后重试",
-                attempt + 1, retry_count, type(exc).__name__, wait_time,
+                attempt + 1, attempts, type(exc).__name__, wait_time,
             )
             await asyncio.sleep(wait_time)
 

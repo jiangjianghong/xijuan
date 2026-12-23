@@ -27,7 +27,7 @@ async def search(
     Returns:
         检索结果列表。
     """
-    logger.info("执行向量检索: query={}, top_k={}", query, top_k)
+    logger.info("执行向量检索: query={}, top_k={}", query[:200], top_k)
 
     if not query.strip():
         return []

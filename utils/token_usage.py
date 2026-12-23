@@ -97,6 +97,37 @@ def _valid_count(value: Any) -> int | None:
     return count if count >= 0 else None
 
 
+def _extract_actual_usage(usage: Mapping[str, Any] | None) -> dict[str, int]:
+    """从上游 usage 字典提取规范化实际 token 字段（兼容 input/output_tokens 别名）。"""
+    raw = usage if isinstance(usage, Mapping) else {}
+    actual: dict[str, int] = {}
+    aliases = {
+        "prompt_tokens": ("prompt_tokens", "input_tokens"),
+        "completion_tokens": ("completion_tokens", "output_tokens"),
+        "total_tokens": ("total_tokens",),
+    }
+    for field, candidates in aliases.items():
+        value = next(
+            (_valid_count(raw.get(key)) for key in candidates if _valid_count(raw.get(key)) is not None),
+            None,
+        )
+        if value is not None:
+            actual[field] = value
+    if "total_tokens" not in actual and all(
+        key in actual for key in ("prompt_tokens", "completion_tokens")
+    ):
+        actual["total_tokens"] = actual["prompt_tokens"] + actual["completion_tokens"]
+    return actual
+
+
+def has_complete_usage(usage: Mapping[str, Any] | None) -> bool:
+    """判断上游 usage 是否已包含完整真实统计，用于调用点惰性跳过本地 token 估算。"""
+    actual = _extract_actual_usage(usage)
+    return bool(actual) and all(
+        key in actual for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+    )
+
+
 def record_token_usage(
     category: str,
     usage: Mapping[str, Any] | None = None,
@@ -109,19 +140,7 @@ def record_token_usage(
     if not scopes:
         return
 
-    raw = usage if isinstance(usage, Mapping) else {}
-    actual: dict[str, int] = {}
-    aliases = {
-        "prompt_tokens": ("prompt_tokens", "input_tokens"),
-        "completion_tokens": ("completion_tokens", "output_tokens"),
-        "total_tokens": ("total_tokens",),
-    }
-    for field, candidates in aliases.items():
-        value = next((_valid_count(raw.get(key)) for key in candidates if _valid_count(raw.get(key)) is not None), None)
-        if value is not None:
-            actual[field] = value
-    if "total_tokens" not in actual and all(key in actual for key in ("prompt_tokens", "completion_tokens")):
-        actual["total_tokens"] = actual["prompt_tokens"] + actual["completion_tokens"]
+    actual = _extract_actual_usage(usage)
 
     if actual:
         values = actual

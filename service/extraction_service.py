@@ -2913,8 +2913,14 @@ async def extract_text_field(
             file_id, search_config, snapshot.chunks, candidate_only=True
         )
     elif search_type == "bm25":
-        search_results = search_bm25(
-            file_id, search_config, snapshot.chunks, candidate_only=True
+        bm25_index = await asyncio.to_thread(snapshot.get_bm25_index)
+        search_results = await asyncio.to_thread(
+            search_bm25,
+            file_id,
+            search_config,
+            snapshot.chunks,
+            candidate_only=True,
+            index=bm25_index,
         )
     elif search_type == "vector_db":
         search_results = await search_vector_db(
@@ -4605,9 +4611,14 @@ async def test_field_extraction_stream(
                 elif search_type == "bm25":
                     debug_snapshot = await load_extraction_snapshot(file_id, session)
                     await release_read_transaction(session)
-                    search_results = search_bm25(
-                        file_id, search_config, debug_snapshot.chunks,
+                    bm25_index = await asyncio.to_thread(debug_snapshot.get_bm25_index)
+                    search_results = await asyncio.to_thread(
+                        search_bm25,
+                        file_id,
+                        search_config,
+                        debug_snapshot.chunks,
                         candidate_only=True,
+                        index=bm25_index,
                     )
                 elif search_type == "vector_db":
                     debug_snapshot = await load_extraction_snapshot(

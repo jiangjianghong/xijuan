@@ -18,7 +18,12 @@ from utils.http_pool import build_httpx_timeout, compute_retry_delay, get_model_
 from utils.model_config import metric_extra_params, model_override, resolve_model_config
 from utils.empty_retry import is_empty_retry_active, retry_temperature
 from utils.pdf_process_pool import resolve_pdf_path, run_pdf_task_sync, worker_render_pages
-from utils.token_usage import estimate_multimodal_messages_tokens, has_token_usage_scope, record_token_usage
+from utils.token_usage import (
+    estimate_multimodal_messages_tokens,
+    has_complete_usage,
+    has_token_usage_scope,
+    record_token_usage,
+)
 from utils.tokenizer import count_tokens, encoding_name_for
 
 
@@ -99,12 +104,16 @@ async def vl_chat(
                     if isinstance(part, dict)
                 )
             if has_token_usage_scope():
-                encoding_name = encoding_name_for(base_config)
-                record_token_usage(
-                    "vl", data.get("usage"),
-                    estimated_prompt_tokens=estimate_multimodal_messages_tokens(messages, encoding_name),
-                    estimated_completion_tokens=count_tokens(str(content), encoding_name),
-                )
+                usage = data.get("usage")
+                if has_complete_usage(usage):
+                    record_token_usage("vl", usage)
+                else:
+                    encoding_name = encoding_name_for(base_config)
+                    record_token_usage(
+                        "vl", usage,
+                        estimated_prompt_tokens=estimate_multimodal_messages_tokens(messages, encoding_name),
+                        estimated_completion_tokens=count_tokens(str(content), encoding_name),
+                    )
             return data
         except httpx.HTTPStatusError as e:
             status = e.response.status_code if e.response else None

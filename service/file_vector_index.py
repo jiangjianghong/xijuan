@@ -19,7 +19,7 @@ import numpy as np
 from loguru import logger
 
 from utils.config import get_config
-from utils.milvus_client import get_milvus_client, run_in_milvus_executor
+from utils.milvus_client import _file_id_expr, get_milvus_client, run_in_milvus_executor
 
 # 全量拉取只要打分与映射需要的三个字段。**绝不能带 chunk_content**——
 # 子块存了完整文本，1.2 万子块的文本会让传输量雪崩；父块文本从快照取。
@@ -208,7 +208,7 @@ def _load_and_build_sync(
     collection = get_milvus_client().ensure_collection()
     iterator = collection.query_iterator(
         batch_size=_QUERY_BATCH_SIZE,
-        expr=f'file_id == "{file_id}"',
+        expr=_file_id_expr(file_id),
         output_fields=LOAD_OUTPUT_FIELDS,
     )
     rows, exceeded = _drain_iterator(iterator, limit=limit)

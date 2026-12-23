@@ -25,6 +25,20 @@ SUBCHUNK_SIZE = 128
 SUBCHUNK_SEPARATORS = ["\n", "。", "；", "！", "？", "，", " "]
 
 
+# Milvus chunk_content 列上限为 VARCHAR(65535) 字节，子块写入前必须按 UTF-8 字节安全截断。
+MAX_CHUNK_CONTENT_BYTES = 65535
+
+
+def truncate_utf8_bytes(text: str, max_bytes: int = MAX_CHUNK_CONTENT_BYTES) -> str:
+    """按 UTF-8 字节上限安全截断字符串，绝不截断多字节 UTF-8 字符中间。"""
+    if max_bytes <= 0 or not text:
+        return ""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
 def _is_table_chunk(chunk_content: str) -> bool:
     """表格块判定：含 <table> 标签。
 
@@ -75,6 +89,7 @@ def split_into_subchunks(
             ]
 
         for index, piece in enumerate(pieces):
+            safe_piece = truncate_utf8_bytes(piece)
             subs.append({
                 "chunk_id": f"{parent_id}_s{index}",
                 "parent_chunk_id": parent_id,
@@ -84,7 +99,7 @@ def split_into_subchunks(
                 "file_id": parent.get("file_id"),
                 "chunk_index": parent.get("chunk_index", 0),
                 "total_chunks": parent.get("total_chunks", 0),
-                "chunk_content": piece,
+                "chunk_content": safe_piece,
                 "start_pos": parent.get("start_pos", 0),
                 "end_pos": parent.get("end_pos", 0),
                 "page_num": parent.get("page_num", ""),

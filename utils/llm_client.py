@@ -20,7 +20,12 @@ from utils.config import get_config, merge_extra_params
 from utils.http_pool import build_httpx_timeout, compute_retry_delay, get_model_client
 from utils.model_config import metric_extra_params, model_override, resolve_model_config
 from utils.empty_retry import is_empty_retry_active, retry_temperature
-from utils.token_usage import estimate_messages_tokens, has_token_usage_scope, record_token_usage
+from utils.token_usage import (
+    estimate_messages_tokens,
+    has_complete_usage,
+    has_token_usage_scope,
+    record_token_usage,
+)
 from utils.tokenizer import count_tokens, encoding_name_for, truncate_text_to_tokens
 
 
@@ -144,12 +149,16 @@ async def chat_completion(
                 data = resp.json()
                 content = data["choices"][0]["message"]["content"]
                 if has_token_usage_scope():
-                    encoding_name = encoding_name_for(app_cfg)
-                    record_token_usage(
-                        "chat", data.get("usage"),
-                        estimated_prompt_tokens=estimate_messages_tokens(messages, encoding_name),
-                        estimated_completion_tokens=count_tokens(content or "", encoding_name),
-                    )
+                    usage = data.get("usage")
+                    if has_complete_usage(usage):
+                        record_token_usage("chat", usage)
+                    else:
+                        encoding_name = encoding_name_for(app_cfg)
+                        record_token_usage(
+                            "chat", usage,
+                            estimated_prompt_tokens=estimate_messages_tokens(messages, encoding_name),
+                            estimated_completion_tokens=count_tokens(content or "", encoding_name),
+                        )
                 return content
             except httpx.HTTPStatusError as e:
                 status_code = e.response.status_code if e.response else None
@@ -277,12 +286,15 @@ async def chat_completion_stream_events(
                         if not data or data == "[DONE]":
                             if data == "[DONE]":
                                 if has_token_usage_scope():
-                                    encoding_name = encoding_name_for(app_cfg)
-                                    record_token_usage(
-                                        "chat", reported_usage,
-                                        estimated_prompt_tokens=estimate_messages_tokens(messages, encoding_name),
-                                        estimated_completion_tokens=count_tokens("".join(response_parts), encoding_name),
-                                    )
+                                    if has_complete_usage(reported_usage):
+                                        record_token_usage("chat", reported_usage)
+                                    else:
+                                        encoding_name = encoding_name_for(app_cfg)
+                                        record_token_usage(
+                                            "chat", reported_usage,
+                                            estimated_prompt_tokens=estimate_messages_tokens(messages, encoding_name),
+                                            estimated_completion_tokens=count_tokens("".join(response_parts), encoding_name),
+                                        )
                                 return
                             continue
                         try:
@@ -311,12 +323,15 @@ async def chat_completion_stream_events(
                             response_parts.append(content)
                             yield {"type": "content", "content": content}
                     if (response_parts or reported_usage) and has_token_usage_scope():
-                        encoding_name = encoding_name_for(app_cfg)
-                        record_token_usage(
-                            "chat", reported_usage,
-                            estimated_prompt_tokens=estimate_messages_tokens(messages, encoding_name),
-                            estimated_completion_tokens=count_tokens("".join(response_parts), encoding_name),
-                        )
+                        if has_complete_usage(reported_usage):
+                            record_token_usage("chat", reported_usage)
+                        else:
+                            encoding_name = encoding_name_for(app_cfg)
+                            record_token_usage(
+                                "chat", reported_usage,
+                                estimated_prompt_tokens=estimate_messages_tokens(messages, encoding_name),
+                                estimated_completion_tokens=count_tokens("".join(response_parts), encoding_name),
+                            )
         except httpx.HTTPStatusError as e:
             status_code = e.response.status_code if e.response else None
             if status_code is not None and 400 <= status_code < 500 and status_code != 429:

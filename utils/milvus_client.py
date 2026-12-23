@@ -61,6 +61,20 @@ def _supports_kwarg(func: Any, name: str) -> bool:
     return False
 
 
+def _file_id_expr(file_id: str) -> str:
+    """使用 JSON 双引号转义构造安全的 Milvus file_id 等值过滤表达式。"""
+    return f"file_id == {json.dumps(str(file_id), ensure_ascii=False)}"
+
+
+def _file_ids_expr(file_ids: List[str]) -> str:
+    """使用 JSON 双引号转义构造安全的 Milvus file_id 列表过滤表达式。"""
+    cleaned = [str(fid) for fid in file_ids if fid]
+    if len(cleaned) == 1:
+        return _file_id_expr(cleaned[0])
+    values = ", ".join(json.dumps(fid, ensure_ascii=False) for fid in cleaned)
+    return f"file_id in [{values}]"
+
+
 def _extract_single_file_id(data: List[Dict[str, Any]]) -> Optional[str]:
     """从待插入行列表提取唯一非空 file_id；为空或跨多个文件时返回 None。"""
     file_ids = {str(row.get("file_id") or "").strip() for row in data}
@@ -495,7 +509,7 @@ class MilvusClient:
             "metric_type": cfg.metric_type,
             "params": {"nprobe": effective_nprobe},
         }
-        expr = f'file_id == "{file_id}"' if file_id else None
+        expr = _file_id_expr(file_id) if file_id else None
         rpc_timeout = cfg.rpc_timeout
         consistency_level = getattr(cfg, "consistency_level", "Bounded")
 
@@ -538,7 +552,7 @@ class MilvusClient:
         """按阈值分批收集 ANN 候选，避免单次 search 的 top-k 上限。"""
         cfg = self._live_config()
         effective_nprobe = max(1, int(nprobe if nprobe is not None else getattr(cfg, "ann_nprobe", 64)))
-        expr = f'file_id == "{file_id}"' if file_id else None
+        expr = _file_id_expr(file_id) if file_id else None
         rpc_timeout = cfg.rpc_timeout
         consistency_level = getattr(cfg, "consistency_level", "Bounded")
         param = {
@@ -619,11 +633,7 @@ class MilvusClient:
         rpc_timeout = self._live_config().rpc_timeout
         for start in range(0, len(cleaned), _DELETE_BATCH_SIZE):
             batch = cleaned[start : start + _DELETE_BATCH_SIZE]
-            if len(batch) == 1:
-                expr = f"file_id == {json.dumps(batch[0])}"
-            else:
-                values = ", ".join(json.dumps(fid) for fid in batch)
-                expr = f"file_id in [{values}]"
+            expr = _file_ids_expr(batch)
             self._run_with_collection(lambda col, e=expr: col.delete(e, timeout=rpc_timeout))
         logger.info("Milvus 批量删除 {} 个文件的所有记录", len(cleaned))
 
@@ -640,7 +650,7 @@ class MilvusClient:
         rpc_timeout = self._live_config().rpc_timeout
         kwargs: Dict[str, Any] = {
             "batch_size": batch_size,
-            "expr": f'file_id == {json.dumps(str(file_id))}',
+            "expr": _file_id_expr(file_id),
             "output_fields": output_fields,
         }
         if _supports_kwarg(collection.query_iterator, "timeout"):

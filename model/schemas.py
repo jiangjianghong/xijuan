@@ -1064,11 +1064,28 @@ class AnalysisTestResponse(BaseModel):
 
 # ── 向量检索 ────────────────────────────────────────────────
 
+_SEARCH_FILE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+
+
 class SearchRequest(BaseModel):
-    query: str
-    file_id: Optional[str] = None
-    top_k: int = 10
+    query: str = Field(..., min_length=1, max_length=4000)
+    file_id: Optional[str] = Field(None, pattern=r"^[a-zA-Z0-9_-]{1,64}$")
+    top_k: int = Field(10, ge=1, le=100)
     score_threshold: Optional[float] = None
+
+    @field_validator("file_id")
+    @classmethod
+    def _validate_file_id(cls, value: Optional[str]) -> Optional[str]:
+        if value is not None and not _SEARCH_FILE_ID_RE.fullmatch(value):
+            raise ValueError("file_id 仅允许字母、数字、下划线或短横线（1-64 位）")
+        return value
+
+    @field_validator("score_threshold")
+    @classmethod
+    def _validate_score_threshold(cls, value: Optional[float]) -> Optional[float]:
+        if value is not None and not math.isfinite(value):
+            raise ValueError("score_threshold 必须是有限数字")
+        return value
 
 
 class SearchResultItem(BaseModel):

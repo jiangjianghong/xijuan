@@ -8,6 +8,7 @@ AsyncSession 非并发安全，而字段提取要并发跑，所以并发开始�
 from __future__ import annotations
 
 from dataclasses import dataclass, field as dataclass_field
+import threading
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from sqlalchemy import select
@@ -16,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from loguru import logger
 
 from model.tables import FileChunk, FileContent, FileTable
+from service.bm25_search import BM25Index, build_bm25_index
 from service.file_vector_index import FileVectorIndex, load_file_vector_index
 from utils.page_mapping import build_page_projection
 
@@ -68,6 +70,30 @@ class FileExtractionSnapshot:
     # middle_json 的页级文本投影。None 表示存量记录缺失或结构数据损坏；
     # 空 tuple 表示结构有效但所请求页面没有可提取文本。
     page_projection: Tuple[Dict[str, Any], ...] | None = None
+    # 懒构建的只读 BM25 索引缓存（线程安全双检锁）。
+    _bm25_index: BM25Index | None = dataclass_field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _bm25_lock: threading.Lock = dataclass_field(
+        default_factory=threading.Lock, init=False, repr=False, compare=False
+    )
+
+    def get_bm25_index(self) -> BM25Index:
+        """懒构建并缓存当前快照的只读 BM25Index（线程安全）。"""
+        cached = self._bm25_index
+        if cached is not None:
+            return cached
+        with self._bm25_lock:
+            cached = self._bm25_index
+            if cached is None:
+                cached = build_bm25_index(self.chunks)
+                object.__setattr__(self, "_bm25_index", cached)
+            return cached
+
+    @property
+    def bm25_index(self) -> BM25Index:
+        """返回缓存的只读 BM25Index（首次访问时懒构建）。"""
+        return self.get_bm25_index()
 
 
 async def load_extraction_snapshot(

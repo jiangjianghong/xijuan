@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -76,8 +77,11 @@ def available_encodings() -> list[dict[str, str]]:
     return available
 
 
+_encoding_lock = threading.Lock()
+
+
 @lru_cache(maxsize=8)
-def get_encoding(name: str) -> Encoding:
+def _load_encoding_cached(name: str) -> Encoding:
     """Load a local encoding without network access."""
     entry = _encoding_catalog().get(name)
     if entry is None:
@@ -95,6 +99,16 @@ def get_encoding(name: str) -> Encoding:
         special_tokens=special_tokens,
         explicit_n_vocab=metadata.get("explicit_n_vocab"),
     )
+
+
+def get_encoding(name: str) -> Encoding:
+    """Load a local encoding without network access (thread-safe cold load)."""
+    with _encoding_lock:
+        return _load_encoding_cached(name)
+
+
+get_encoding.cache_clear = _load_encoding_cached.cache_clear  # type: ignore[attr-defined]
+get_encoding.cache_info = _load_encoding_cached.cache_info  # type: ignore[attr-defined]
 
 
 def validate_encoding(name: str) -> None:
@@ -147,9 +161,24 @@ def truncate_text_to_tokens(
     if len(token_ids) <= max_tokens:
         return text
     selected = token_ids[:max_tokens] if side == "start" else token_ids[-max_tokens:]
-    while selected:
-        candidate = encoding.decode_bytes(selected).decode("utf-8", errors="ignore")
-        if len(encoding.encode_ordinary(candidate)) <= max_tokens:
-            return candidate
-        selected = selected[:-1] if side == "start" else selected[1:]
-    return ""
+    candidate = encoding.decode_bytes(selected).decode("utf-8", errors="ignore")
+    if len(encoding.encode_ordinary(candidate)) <= max_tokens:
+        return candidate
+
+    # 极少数 UTF-8 边界丢字节后重编码 token 数可能略超 max_tokens，用二分搜索替代线性退格。
+    low = 0
+    high = len(selected) - 1
+    best = ""
+    while low <= high:
+        mid = (low + high) // 2
+        if mid == 0:
+            low = mid + 1
+            continue
+        piece = selected[:mid] if side == "start" else selected[-mid:]
+        decoded = encoding.decode_bytes(piece).decode("utf-8", errors="ignore")
+        if len(encoding.encode_ordinary(decoded)) <= max_tokens:
+            best = decoded
+            low = mid + 1
+        else:
+            high = mid - 1
+    return best
