@@ -7,6 +7,8 @@ import re
 from bisect import bisect_left, bisect_right
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
+from loguru import logger
+
 
 def _parse_middle_json(middle_json_raw: Union[str, dict]) -> dict:
     """安全解析 middle_json，兼容字符串和 dict。"""
@@ -28,6 +30,78 @@ def _extract_block_text(block: dict) -> str:
 
 # 完整探针优先；渲染差异导致全文不匹配时，再从长到短尝试前缀。
 _PROBE_LENS = (160, 80, 40, 25)
+_MIN_PROBE_LEN = 8
+_MAX_EXTRA_PROBES = 5
+_CURSOR_BACK_WINDOW = 2048
+_CURSOR_FORWARD_WINDOW = 65536
+
+
+def _iter_block_texts(block: dict):
+    """惰性遍历块内所有非空 content / html 片段，避免中间全量拼接。"""
+    stack: List[Any] = [block]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            # 逆序入栈以保持与递归 DFS 完全一致的前序遍历顺序
+            for key in ("spans", "lines", "blocks"):
+                if key in node:
+                    stack.append(node[key])
+            html = node.get("html")
+            if isinstance(html, str) and html:
+                yield html
+            content = node.get("content")
+            if isinstance(content, str) and content:
+                yield content
+        elif isinstance(node, list):
+            for item in reversed(node):
+                stack.append(item)
+
+
+def _extract_block_full_text(block: dict) -> str:
+    """提取块内所有非空 content/html 的单空格拼接文本（仅用于页级投影）。"""
+    return " ".join(_iter_block_texts(block)).strip()
+
+
+def _has_nonempty_block_text(block: dict) -> bool:
+    """惰性判断块内是否存在任意非空白 content/html，命中首个即短路返回。"""
+    return any(text.strip() for text in _iter_block_texts(block))
+
+
+def _collect_block_probes(block: dict) -> Tuple[List[str], Any, bool]:
+    """收集块探针候选 (整体探针 + 最多 5 个最长有效片段)，返回 (probes, bbox, truncated)。
+
+    保留整体探针 probes[0]（历史口径，也是固定窗口补锚边界校验依据）。
+    额外片段仅保留 strip 后长度 >= 8 的去重片段；若超出 5 个，选取最长的前 5 个
+    并恢复其在块内的原始出现顺序（保证 caption 仍优先于后续 table_body），同时
+    返回 truncated=True 供调用方报告截断并保留锚点回退。
+    """
+    frags = list(_iter_block_texts(block))
+    full_probe = " ".join(frags).strip()
+    probes = [full_probe]
+    truncated = False
+
+    if len(frags) > 1:
+        unique_long_frags: List[Tuple[int, str]] = []
+        seen = set()
+        for idx, raw in enumerate(frags):
+            stripped = raw.strip()
+            if len(stripped) < _MIN_PROBE_LEN or stripped in seen:
+                continue
+            seen.add(stripped)
+            unique_long_frags.append((idx, stripped))
+        if len(unique_long_frags) > _MAX_EXTRA_PROBES:
+            truncated = True
+            # 先按长度降序（等长按原序）选前 5，再按原始索引升序保序
+            top_frags = sorted(
+                unique_long_frags,
+                key=lambda item: (-len(item[1]), item[0]),
+            )[:_MAX_EXTRA_PROBES]
+            top_frags.sort(key=lambda item: item[0])
+            probes.extend(text for _, text in top_frags)
+        else:
+            probes.extend(text for _, text in unique_long_frags)
+
+    return probes, block.get("bbox"), truncated
 
 
 def _block_probes_and_bbox(block: dict):
@@ -35,36 +109,10 @@ def _block_probes_and_bbox(block: dict):
 
     text/title/list 块取 span content;table 块取 caption 的 content 与 table_body
     span 的 html。probes[0] 是所有片段单空格拼接的整体探针(历史口径),其后依次是
-    各片段自身。
-
-    之所以要逐片段兜底:MinerU 渲染 markdown 时片段之间未必是单空格——表格上方的
-    若干 table_caption 在 md 里由硬换行 `  \\n` 分隔,拼接探针一旦跨过片段边界就与
-    md 逐字不符,count 恒为 0,整块产不出锚点。首片段短于 _PROBE_LENS 时必然跨界,
-    单页表格 PDF 因而 page_mapping 全空。
+    受上限约束并保序的有效片段。
     """
-    texts: List[str] = []
-
-    def walk(node: Any) -> None:
-        if isinstance(node, dict):
-            content = node.get("content")
-            if isinstance(content, str) and content:
-                texts.append(content)
-            html = node.get("html")
-            if isinstance(html, str) and html:
-                texts.append(html)
-            for key in ("blocks", "lines", "spans"):
-                if key in node:
-                    walk(node[key])
-        elif isinstance(node, list):
-            for item in node:
-                walk(item)
-
-    walk(block)
-    frags = [t for t in texts if t]
-    probes = [" ".join(frags).strip()]
-    if len(frags) > 1:
-        probes.extend(f.strip() for f in frags)
-    return probes, block.get("bbox")
+    probes, bbox, _ = _collect_block_probes(block)
+    return probes, bbox
 
 
 def _unique_find(
@@ -74,28 +122,83 @@ def _unique_find(
     start: int = 0,
     end: Optional[int] = None,
     full_only: bool = False,
+    hint_pos: Optional[int] = None,
 ):
     """找范围内唯一探针，返回 (pos, used_len)，有歧义时返回 (-1, 0)。
 
     完整正文/HTML 可以区分前缀相同的投资说明和表格。局部补锚只允许完整探针，
     避免窗口把原本有歧义的短前缀变成假唯一；不复制窗口字符串，位置始终相对全文。
+
+    传入 hint_pos 时优先在 [hint_pos - 2048, hint_pos + 65536] 邻域内查找，
+    但任何命中都会继续校验整个 [start, end)（含窗口跨界重叠区）无二义性，
+    绝不把局部唯一误判为全文唯一。
     """
     if end is None:
         end = len(md_content)
+    if start >= end:
+        return -1, 0
+
+    use_window = False
+    win_start = start
+    win_end = end
+    if hint_pos is not None:
+        win_start = max(start, hint_pos - _CURSOR_BACK_WINDOW)
+        win_end = min(end, hint_pos + _CURSOR_FORWARD_WINDOW)
+        use_window = (win_start < win_end) and (win_start > start or win_end < end)
+
     for probe in probes:
         lengths = (len(probe),) if full_only else (len(probe), *_PROBE_LENS)
         seen = set()
         for length in lengths:
             candidate = probe[:length].strip()
-            if len(candidate) < 8 or candidate in seen:
+            clen = len(candidate)
+            if clen < _MIN_PROBE_LEN or candidate in seen:
                 continue
             seen.add(candidate)
+
+            if use_window:
+                overlap = clen - 1
+                left_end = min(end, win_start + overlap)
+                right_start = max(start, win_end - overlap)
+                pos = md_content.find(candidate, win_start, win_end)
+                if pos >= 0:
+                    # 窗口内重复或窗口外存在其他匹配（含跨界重叠区）均属歧义
+                    if md_content.find(candidate, pos + 1, win_end) >= 0:
+                        break
+                    if win_start > start and md_content.find(
+                        candidate, start, min(pos + overlap, left_end)
+                    ) >= 0:
+                        break
+                    if win_end < end and md_content.find(
+                        candidate, max(pos + 1, right_start), end
+                    ) >= 0:
+                        break
+                    return pos, clen
+
+                # 窗口内已确证无完整匹配，仅扫窗口外两侧（含跨界重叠区）
+                p1 = md_content.find(candidate, start, left_end) if win_start > start else -1
+                if p1 >= 0:
+                    if md_content.find(candidate, p1 + 1, left_end) >= 0:
+                        break
+                    if win_end < end and md_content.find(
+                        candidate, max(p1 + 1, right_start), end
+                    ) >= 0:
+                        break
+                    return p1, clen
+
+                p2 = md_content.find(candidate, right_start, end) if win_end < end else -1
+                if p2 >= 0:
+                    if md_content.find(candidate, p2 + 1, end) >= 0:
+                        break
+                    return p2, clen
+                continue
+
             pos = md_content.find(candidate, start, end)
             if pos < 0:
                 continue
             # 从 pos + 1 起查，重叠出现同样属于歧义。
             if md_content.find(candidate, pos + 1, end) < 0:
-                return pos, len(candidate)
+                return pos, clen
             # 长探针已经重复，它的所有更短前缀必然也重复。
             break
     return -1, 0
@@ -103,7 +206,48 @@ def _unique_find(
 
 # 与 table_service 的表格枚举口径保持一致——两处必须数出同样多、同样顺序的表格，
 # 否则「第 i 个表格组 ↔ md 中第 i 张表」的配对会错位。
-_TABLE_RE = re.compile(r"<table>.*?</table>", re.DOTALL | re.IGNORECASE)
+_TABLE_OPEN_TAG = "<table>"
+_TABLE_CLOSE_TAG = "</table>"
+_TABLE_OPEN_RE = re.compile(r"<table>", re.IGNORECASE)
+_TABLE_CLOSE_RE = re.compile(r"</table>", re.IGNORECASE)
+
+
+def _iter_table_end_positions(md_content: str) -> List[int]:
+    """线性扫描非重叠 <table>...</table> 结束位置，避免未闭合标签下正则二次退化。"""
+    if not md_content or "<" not in md_content:
+        return []
+    ends: List[int] = []
+    md_lower = md_content.lower()
+    if len(md_lower) == len(md_content):
+        # 绝大多数文档大小写折叠后下标 1:1 对齐，直接用线性 str.find
+        pos = 0
+        open_len = len(_TABLE_OPEN_TAG)
+        close_len = len(_TABLE_CLOSE_TAG)
+        while True:
+            open_pos = md_lower.find(_TABLE_OPEN_TAG, pos)
+            if open_pos < 0:
+                break
+            close_pos = md_lower.find(_TABLE_CLOSE_TAG, open_pos + open_len)
+            if close_pos < 0:
+                break
+            end = close_pos + close_len
+            ends.append(end)
+            pos = end
+        return ends
+
+    # 极端 Unicode 字符 lower() 长度变化时退回纯字面量正则，依然 O(N) 无回溯且下标精确
+    pos = 0
+    while True:
+        open_match = _TABLE_OPEN_RE.search(md_content, pos)
+        if open_match is None:
+            break
+        close_match = _TABLE_CLOSE_RE.search(md_content, open_match.end())
+        if close_match is None:
+            break
+        end = close_match.end()
+        ends.append(end)
+        pos = end
+    return ends
 
 
 def _is_continuation_table_block(block: dict) -> bool:
@@ -119,7 +263,7 @@ def _is_continuation_table_block(block: dict) -> bool:
     """
     if block.get("type") != "table":
         return False
-    if _block_probes_and_bbox(block)[0][0].strip():
+    if _has_nonempty_block_text(block):
         return False
     return any(
         isinstance(b, dict) and b.get("type") == "table_body"
@@ -269,7 +413,7 @@ def build_page_projection(
                 group = owner_groups.get((page_num, block_index))
                 if not group:
                     continue
-                content = _block_probes_and_bbox(group["owner_block"])[0][0].strip()
+                content = _extract_block_full_text(group["owner_block"])
                 if not content:
                     continue
                 source_pages = list(range(group["first_page"], group["last_page"] + 1))
@@ -292,7 +436,7 @@ def build_page_projection(
                 )
                 continue
 
-            content = _block_probes_and_bbox(block)[0][0].strip()
+            content = _extract_block_full_text(block)
             if not content:
                 continue
             pending_text.append(content)
@@ -333,7 +477,7 @@ def _cross_page_table_anchors(
     位置画出表格高亮。组数与 md 中表格数对不上时整体放弃——宁可不补，也不错位污染。
     """
     groups = _collect_table_groups(pdf_info)
-    spans = [m.end() for m in _TABLE_RE.finditer(md_content)]
+    spans = _iter_table_end_positions(md_content)
     if not groups or len(groups) != len(spans):
         return []
     return [
@@ -347,7 +491,6 @@ def _longest_nondecreasing_keep(pages: List[int]) -> List[int]:
     """返回要保留的下标(page_num 的最长非降子序列),剔除破坏单调的假唯一锚。"""
     if not pages:
         return []
-    from bisect import bisect_right
 
     tails_val: List[int] = []   # tails_val[k] = 长度 k+1 的非降子序列的最小结尾值
     tails_idx: List[int] = []   # 对应 pages 下标
@@ -417,48 +560,50 @@ def _bounded_block_anchors(md_content: str, blocks: list, anchors: list) -> list
     return additions
 
 
-def build_page_mapping(
+def build_page_mapping_with_meta(
     md_content: str,
     middle_json_raw: Union[str, dict],
-) -> List[Dict[str, Any]]:
-    """构建 markdown 文本位置 → 页码的映射表（全局唯一锚 + 固定窗口补锚）。
-
-    优先用完整探针/长前缀构建全局唯一锚，经 LIS 单调清洗后，在前后固定锚
-    限定的窗口内用完整探针补遗漏块；跨页表格补末页锚，最终仍作单调清洗。
-    产出 schema 与历史版本一致，lookup_page_num/lookup_bboxes 无需改动。
-
-    Args:
-        md_content: MinerU 返回的 markdown 全文。
-        middle_json_raw: MinerU 返回的 middle_json（字符串或 dict）。
-
-    Returns:
-        按 start_pos 排序的映射列表，每项: {"start_pos", "end_pos", "page_num",
-        "bbox"(可选), "page_size"(可选)}。
-    """
+) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+    """构建页码映射并返回诊断统计（truncated_blocks / fallback_anchors）。"""
+    meta = {"truncated_blocks": 0, "fallback_anchors": 0}
     if not md_content or not middle_json_raw:
-        return []
+        return [], meta
     middle = _parse_middle_json(middle_json_raw)
     pdf_info = middle.get("pdf_info", [])
     if not pdf_info:
-        return []
+        return [], meta
 
-    # 1) 候选：每块取全局唯一锚
+    # 1) 候选：每块取全局唯一锚（游标邻域优先，命中/未命中均校验全文唯一性）
     blocks = []
     candidates = []  # (pos, used_len, page_num, bbox, page_size, block_index)
+    last_cursor = 0
     for page in pdf_info:
         page_num = page.get("page_idx", 0) + 1
         page_size = page.get("page_size")
         for block in page.get("para_blocks", []):
-            probes, bbox = _block_probes_and_bbox(block)
+            probes, bbox, truncated = _collect_block_probes(block)
+            if truncated:
+                meta["truncated_blocks"] += 1
             block_index = len(blocks)
-            blocks.append((probes, page_num, bbox, page_size))
-            pos, used_len = _unique_find(md_content, probes)
+            pos, used_len = _unique_find(md_content, probes, hint_pos=last_cursor)
             if pos < 0:
+                # 仅未命中块保留受限片段探针，供后续固定双锚窗口回退补锚
+                blocks.append((probes, page_num, bbox, page_size))
                 continue
+            # 已命中块仅保留整体探针用于固定窗口边界校验，降低驻留内存
+            blocks.append(([probes[0]], page_num, bbox, page_size))
             candidates.append((pos, used_len, page_num, bbox, page_size, block_index))
+            if pos >= last_cursor - _CURSOR_BACK_WINDOW:
+                last_cursor = pos + used_len
+
+    if meta["truncated_blocks"]:
+        logger.debug(
+            f"page_mapping 探针触发截断: {meta['truncated_blocks']} 个块超出单块上限({_MAX_EXTRA_PROBES})，"
+            "已保留整体探针与固定窗口补锚回退"
+        )
 
     if not candidates:
-        return []
+        return [], meta
 
     # 1.5) 跨页末页锚必须一同参与首次清洗，否则可能提前删除正确的末页正文锚。
     # -1 表示人工分界，不能作为原始块窗口边界，窗口也不能跨过它。
@@ -466,7 +611,9 @@ def build_page_mapping(
     candidates.sort(key=lambda c: c[0])
     keep = _longest_nondecreasing_keep([c[2] for c in candidates])
     candidates = [candidates[i] for i in keep]
-    candidates.extend(_bounded_block_anchors(md_content, blocks, candidates))
+    fallback_additions = _bounded_block_anchors(md_content, blocks, candidates)
+    meta["fallback_anchors"] = len(fallback_additions)
+    candidates.extend(fallback_additions)
     candidates = [c[:5] for c in candidates]
 
     # 2) 按位置排序
@@ -489,41 +636,126 @@ def build_page_mapping(
         if page_size:
             entry["page_size"] = page_size
         mapping.append(entry)
+    return mapping, meta
+
+
+def build_page_mapping(
+    md_content: str,
+    middle_json_raw: Union[str, dict],
+) -> List[Dict[str, Any]]:
+    """构建 markdown 文本位置 → 页码的映射表（全局唯一锚 + 固定窗口补锚）。
+
+    优先用完整探针/长前缀构建全局唯一锚，经 LIS 单调清洗后，在前后固定锚
+    限定的窗口内用完整探针补遗漏块；跨页表格补末页锚，最终仍作单调清洗。
+    产出 schema 与历史版本一致，lookup_page_num/lookup_bboxes 无需改动。
+
+    Args:
+        md_content: MinerU 返回的 markdown 全文。
+        middle_json_raw: MinerU 返回的 middle_json（字符串或 dict）。
+
+    Returns:
+        按 start_pos 排序的映射列表，每项: {"start_pos", "end_pos", "page_num",
+        "bbox"(可选), "page_size"(可选)}。
+    """
+    mapping, _ = build_page_mapping_with_meta(md_content, middle_json_raw)
     return mapping
 
 
+def _entry_start_pos(entry: Dict[str, Any]) -> int:
+    return entry["start_pos"]
+
+
+class PageMappingIndex:
+    """页码映射只读索引：预提取 start_pos，供高频批量查询复用。"""
+
+    __slots__ = ("mapping", "positions")
+
+    def __init__(self, mapping: Optional[Sequence[Dict[str, Any]]]) -> None:
+        self.mapping: Sequence[Dict[str, Any]] = mapping or ()
+        self.positions: List[int] = [m["start_pos"] for m in self.mapping]
+
+    def __bool__(self) -> bool:
+        return bool(self.mapping)
+
+    def __len__(self) -> int:
+        return len(self.mapping)
+
+    def lookup_page_num(self, start_pos: int, end_pos: int) -> str:
+        return lookup_page_num(self, start_pos, end_pos)
+
+    def lookup_bboxes(self, start_pos: int, end_pos: int) -> List[Dict[str, Any]]:
+        return lookup_bboxes(self, start_pos, end_pos)
+
+    def split_span_by_pages(self, start_pos: int, end_pos: int) -> List[Dict[str, Any]]:
+        return split_span_by_pages(self, start_pos, end_pos)
+
+    def lookup_section_page_range(
+        self, content: str, start_pos: int, end_pos: int
+    ) -> Tuple[Optional[int], Optional[int]]:
+        return lookup_section_page_range(content, self, start_pos, end_pos)
+
+
+MappingLike = Union[Sequence[Dict[str, Any]], PageMappingIndex]
+
+
+def _unwrap_mapping(
+    mapping: MappingLike,
+) -> Tuple[Sequence[Dict[str, Any]], Optional[List[int]]]:
+    if isinstance(mapping, PageMappingIndex):
+        return mapping.mapping, mapping.positions
+    return mapping, None
+
+
+def _bisect_right_pos(
+    entries: Sequence[Dict[str, Any]],
+    positions: Optional[List[int]],
+    pos: int,
+) -> int:
+    if positions is not None:
+        return bisect_right(positions, pos)
+    return bisect_right(entries, pos, key=_entry_start_pos)
+
+
+def _bisect_left_pos(
+    entries: Sequence[Dict[str, Any]],
+    positions: Optional[List[int]],
+    pos: int,
+) -> int:
+    if positions is not None:
+        return bisect_left(positions, pos)
+    return bisect_left(entries, pos, key=_entry_start_pos)
+
+
 def lookup_page_num(
-    mapping: List[Dict[str, Any]],
+    mapping: MappingLike,
     start_pos: int,
     end_pos: int,
 ) -> str:
     """根据文本位置查找对应的页码。
 
     Args:
-        mapping: build_page_mapping 返回的映射列表。
+        mapping: build_page_mapping 返回的映射列表或 PageMappingIndex。
         start_pos: 查询的起始位置。
         end_pos: 查询的结束位置。
 
     Returns:
         页码字符串，如 "1" 或 "1-3"。映射为空时返回空字符串。
     """
-    if not mapping:
+    entries, positions = _unwrap_mapping(mapping)
+    if not entries:
         return ""
 
-    # 提取排序的 start_pos 列表用于二分查找
-    positions = [m["start_pos"] for m in mapping]
-
     # 查找 start_pos 所在页
-    idx = bisect_right(positions, start_pos) - 1
+    idx = _bisect_right_pos(entries, positions, start_pos) - 1
     if idx < 0:
         idx = 0
-    page_start = mapping[idx]["page_num"]
+    page_start = entries[idx]["page_num"]
 
     # 查找 end_pos 所在页
-    idx_end = bisect_right(positions, end_pos) - 1
+    idx_end = _bisect_right_pos(entries, positions, end_pos) - 1
     if idx_end < 0:
         idx_end = 0
-    page_end = mapping[idx_end]["page_num"]
+    page_end = entries[idx_end]["page_num"]
 
     if page_start == page_end:
         return str(page_start)
@@ -532,14 +764,14 @@ def lookup_page_num(
 
 
 def lookup_bboxes(
-    mapping: List[Dict[str, Any]],
+    mapping: MappingLike,
     start_pos: int,
     end_pos: int,
 ) -> List[Dict[str, Any]]:
     """根据文本位置查找命中范围内的块级 bbox 列表。
 
     Args:
-        mapping: build_page_mapping 返回的映射列表。
+        mapping: build_page_mapping 返回的映射列表或 PageMappingIndex。
         start_pos: 查询的起始位置。
         end_pos: 查询的结束位置。
 
@@ -547,18 +779,18 @@ def lookup_bboxes(
         [{"page_num": int, "bbox": [x0, y0, x1, y1], "page_size": [w, h]}] 列表。
         锚点块无 bbox（存量老数据）时跳过；映射为空返回空列表。
     """
-    if not mapping:
+    entries, positions = _unwrap_mapping(mapping)
+    if not entries:
         return []
 
-    positions = [m["start_pos"] for m in mapping]
-
     # 包含 start_pos 所在块（其锚点可能在 start_pos 之前）
-    idx = bisect_right(positions, start_pos) - 1
+    idx = _bisect_right_pos(entries, positions, start_pos) - 1
     if idx < 0:
         idx = 0
 
     results: List[Dict[str, Any]] = []
-    for m in mapping[idx:]:
+    for i in range(idx, len(entries)):
+        m = entries[i]
         if m["start_pos"] > end_pos:
             break
         bbox = m.get("bbox")
@@ -593,7 +825,7 @@ def to_int_page(raw: Any) -> Optional[int]:
 
 
 def split_span_by_pages(
-    mapping: List[Dict[str, Any]],
+    mapping: MappingLike,
     start_pos: int,
     end_pos: int,
 ) -> List[Dict[str, Any]]:
@@ -603,7 +835,7 @@ def split_span_by_pages(
     真实边界，供调用方给每段各标注单页页码（模型才能知道内容的页分布）。
 
     Args:
-        mapping: build_page_mapping 返回的映射（按 start_pos 升序、page_num 非降）。
+        mapping: build_page_mapping 返回的映射或 PageMappingIndex（按 start_pos 升序、page_num 非降）。
         start_pos: 区间起始位置。
         end_pos: 区间结束位置（不含）。
 
@@ -614,22 +846,23 @@ def split_span_by_pages(
     页码跳变 >= 2 页且字符数装不下被跳过的页时，判定为 build_page_mapping 遗留的
     假唯一锚并丢弃该切点（详见 _MIN_CHARS_PER_PAGE）。
     """
-    if not mapping or end_pos <= start_pos:
+    entries, positions = _unwrap_mapping(mapping)
+    if not entries or end_pos <= start_pos:
         return []
 
-    positions = [m["start_pos"] for m in mapping]
-    idx = bisect_right(positions, start_pos) - 1
+    idx = _bisect_right_pos(entries, positions, start_pos) - 1
     if idx < 0:
         idx = 0
 
-    cur_page = to_int_page(mapping[idx]["page_num"])
+    cur_page = to_int_page(entries[idx]["page_num"])
     if cur_page is None:
         return []
 
     segments: List[Dict[str, Any]] = []
     seg_start = start_pos
 
-    for m in mapping[idx + 1:]:
+    for i in range(idx + 1, len(entries)):
+        m = entries[i]
         cut = m["start_pos"]
         if cut >= end_pos:
             break
@@ -658,7 +891,7 @@ _HEADING_PREFIX_RE = re.compile(r"#{1,6}[ \t]+")
 
 def lookup_section_page_range(
     content: str,
-    mapping: List[Dict[str, Any]],
+    mapping: MappingLike,
     start_pos: int,
     end_pos: int,
 ) -> Tuple[Optional[int], Optional[int]]:
@@ -671,7 +904,8 @@ def lookup_section_page_range(
 
     mapping 为空或区间无效时返回 (None, None)。
     """
-    if not mapping or not content or end_pos <= start_pos:
+    entries, positions = _unwrap_mapping(mapping)
+    if not entries or not content or end_pos <= start_pos:
         return None, None
 
     effective_start = start_pos
@@ -695,10 +929,9 @@ def lookup_section_page_range(
     if len(segments) >= 2:
         nl = content.find("\n", effective_start, effective_end)
         first_line_end = nl if nl >= 0 else effective_end
-        positions = [m["start_pos"] for m in mapping]
-        anchor_idx = bisect_left(positions, effective_start)
+        anchor_idx = _bisect_left_pos(entries, positions, effective_start)
         has_title_anchor = (
-            anchor_idx < len(positions) and positions[anchor_idx] < first_line_end
+            anchor_idx < len(entries) and entries[anchor_idx]["start_pos"] < first_line_end
         )
         if not has_title_anchor and segments[0]["end_pos"] >= first_line_end:
             between = content[first_line_end:segments[0]["end_pos"]]

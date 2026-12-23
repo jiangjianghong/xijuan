@@ -298,11 +298,12 @@ class FileChunkItem(BaseModel):
 
 class FileContextQueryRequest(BaseModel):
     """文件片段上下文查询请求。"""
-    file_id: str = Field(..., min_length=1)
-    query: str = Field(..., min_length=1)
+    file_id: str = Field(..., min_length=1, max_length=64)
+    query: str = Field(..., min_length=1, max_length=2000)
     query_type: str = Field("keyword", pattern=r"^(keyword|text_fragment)$")
-    context_before: int = Field(200, ge=0)
-    context_after: int = Field(200, ge=0)
+    context_before: int = Field(200, ge=0, le=5000)
+    context_after: int = Field(200, ge=0, le=5000)
+    max_matches: int = Field(200, ge=1, le=500)
     case_sensitive: bool = False
     include_all_chunks: bool = True
 
@@ -347,6 +348,7 @@ class FileContextQueryResponse(BaseModel):
     query_type: str
     matched: bool
     match_count: int
+    truncated: bool = False
     matches: List[FileContextMatchItem] = Field(default_factory=list)
     chunks: List[FileContextChunkItem] = Field(default_factory=list)
 
