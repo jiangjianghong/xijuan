@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+import json
+import threading
+from typing import Any, Callable, Dict, List, Optional, TypeVar
 
 from loguru import logger
 from pymilvus import Collection, CollectionSchema, DataType, FieldSchema, connections, utility
 
-from utils.config import MilvusConfig, get_config
+from utils.config import AppConfig, MilvusConfig, get_config
+
+_T = TypeVar("_T")
 
 
 # insert 的列顺序。schema 字段顺序、INSERT_COLUMNS、insert_data 三者必须一致，
@@ -155,31 +159,103 @@ def describe_schema_mismatch(existing_fields: List[Any], expected_fields: List[A
     return None
 
 
+def _is_collection_missing_error(exc: Exception) -> bool:
+    """判断异常是否属于集合不存在/被重建/未加载，用于触发一次 force_refresh 重试。"""
+    code = getattr(exc, "code", None)
+    if code in (100, 101):
+        return True
+    msg = str(exc).lower()
+    markers = (
+        "collection not found",
+        "can't find collection",
+        "cannot find collection",
+        "collection dropped",
+        "collection was dropped",
+        "collection not loaded",
+        "not loaded",
+    )
+    return any(marker in msg for marker in markers)
+
+
 class MilvusClient:
     """Milvus 向量数据库客户端封装。"""
 
     def __init__(self, config: Optional[MilvusConfig] = None) -> None:
+        self._config_override: Optional[MilvusConfig] = config
+        self._use_live_config: bool = config is None
         self.config = config or get_config().milvus
         self._collection: Optional[Collection] = None
+        self._lock = threading.RLock()
+        self._connected_keepalive: Optional[tuple[int, int]] = None
+        self._needs_reconnect: bool = False
+        _ensure_config_hook_registered()
+
+    def _get_lock(self) -> threading.RLock:
+        """兼容单测通过 MilvusClient.__new__ 绕过 __init__ 构造的测试桩。"""
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._lock = lock
+        return lock
+
+    def _live_config(self) -> MilvusConfig:
+        """返回当前生效的 MilvusConfig；默认实例每次现读进程配置以实现热更新即时生效。"""
+        if getattr(self, "_use_live_config", False):
+            return get_config().milvus
+        override = getattr(self, "_config_override", None)
+        if override is not None:
+            return override
+        return self.config
+
+    def mark_reconnect_needed(self) -> None:
+        """标记连接参数已变更，下次 RPC 前自动断开并按需重连。"""
+        with self._get_lock():
+            self._needs_reconnect = True
 
     def connect(self) -> None:
-        """建立 Milvus 连接。"""
-        connect_kwargs = {
-            "alias": "default",
-            "host": self.config.host,
-            "port": self.config.port,
-        }
-        if self.config.user:
-            connect_kwargs["user"] = self.config.user
-        if self.config.password:
-            connect_kwargs["password"] = self.config.password
-        connections.connect(**connect_kwargs)
+        """建立 Milvus 连接。
 
-    def ensure_collection(self, embedding_dim: Optional[int] = None) -> Collection:
-        """确保 Collection 存在，不存在则创建；已存在则校验 schema 后复用。
+        注：pymilvus 2.6.8 的 connections.connect() 仅实际消费 timeout 与 keep_alive(bool)；
+        GrpcHandler._setup_grpc_channel() 硬编码 grpc.keepalive_time_ms=55000，不支持通过
+        connect kwargs 覆盖自定义 keepalive 毫秒参数（传入 channel= 会因内部 deepcopy 崩溃）。
+        """
+        with self._get_lock():
+            cfg = self._live_config()
+            was_reconnect = getattr(self, "_needs_reconnect", False)
+            if was_reconnect:
+                try:
+                    connections.disconnect("default")
+                except Exception as exc:
+                    logger.warning("Milvus 重连前断开旧连接失败，继续尝试重建连接: {}", exc)
+
+            connect_kwargs: Dict[str, Any] = {
+                "alias": "default",
+                "host": cfg.host,
+                "port": cfg.port,
+                "timeout": cfg.connect_timeout,
+                "keep_alive": True,
+            }
+            if cfg.user:
+                connect_kwargs["user"] = cfg.user
+            if cfg.password:
+                connect_kwargs["password"] = cfg.password
+            connections.connect(**connect_kwargs)
+
+            self._connected_keepalive = (cfg.keep_alive_time_ms, cfg.keep_alive_timeout_ms)
+            self._needs_reconnect = False
+            if was_reconnect:
+                self._collection = None
+
+    def ensure_collection(
+        self,
+        embedding_dim: Optional[int] = None,
+        force_refresh: bool = False,
+    ) -> Collection:
+        """确保 Collection 存在，不存在则创建；已存在则校验 schema 后缓存复用。
 
         Args:
             embedding_dim: 向量维度，默认从 embedding 配置读取。
+            force_refresh: 为 True 时跳过内存缓存，强制重新执行控制面校验与 load。
 
         Returns:
             Milvus Collection 对象。
@@ -188,40 +264,73 @@ class MilvusClient:
             MilvusSchemaMismatchError: 同名 collection 已存在但 schema 与当前
                 代码不一致（如指向了改造前的旧库）。
         """
-        dim = embedding_dim or get_config().embedding.embedding_dim
-        name = self.config.collection_name
-        schema = build_collection_schema(dim)
+        if (
+            not force_refresh
+            and not getattr(self, "_needs_reconnect", False)
+            and self._collection is not None
+        ):
+            return self._collection
 
-        if utility.has_collection(name):
-            collection = Collection(name)
-            # 已存在不等于可用：schema 不匹配必须当场炸，别留到 insert
-            mismatch = describe_schema_mismatch(collection.schema.fields, schema.fields)
-            if mismatch:
-                raise MilvusSchemaMismatchError(
-                    f"Milvus collection '{name}' 的 schema 与当前代码不一致：{mismatch}。"
-                    f"这通常是 milvus.collection_name 指向了父子分块改造前建的旧库"
-                    f"（9 字段、无 parent_chunk_id）。处理方式二选一："
-                    f"①把 configs/config.yaml 的 milvus.collection_name 换成一个全新的名字，"
-                    f"重启后会自动按当前 schema 建库；"
-                    f"②先 uv run python scripts/drop_milvus_collection.py 删掉旧库再重启。"
-                    f"两种方式下存量文件都需 POST /file/{{file_id}}/retry/embedding "
-                    f"重新切分并灌入子块向量。"
-                )
-            collection.load()
+        with self._get_lock():
+            if getattr(self, "_needs_reconnect", False):
+                self.connect()
+            if not force_refresh and self._collection is not None:
+                return self._collection
+
+            cfg = self._live_config()
+            rpc_timeout = cfg.rpc_timeout
+            dim = embedding_dim or get_config().embedding.embedding_dim
+            name = cfg.collection_name
+            schema = build_collection_schema(dim)
+
+            if utility.has_collection(name, timeout=rpc_timeout):
+                collection = Collection(name)
+                # 已存在不等于可用：schema 不匹配必须当场炸，别留到 insert
+                mismatch = describe_schema_mismatch(collection.schema.fields, schema.fields)
+                if mismatch:
+                    raise MilvusSchemaMismatchError(
+                        f"Milvus collection '{name}' 的 schema 与当前代码不一致：{mismatch}。"
+                        f"这通常是 milvus.collection_name 指向了父子分块改造前建的旧库"
+                        f"（9 字段、无 parent_chunk_id）。处理方式二选一："
+                        f"①把 configs/config.yaml 的 milvus.collection_name 换成一个全新的名字，"
+                        f"重启后会自动按当前 schema 建库；"
+                        f"②先 uv run python scripts/drop_milvus_collection.py 删掉旧库再重启。"
+                        f"两种方式下存量文件都需 POST /file/{{file_id}}/retry/embedding "
+                        f"重新切分并灌入子块向量。"
+                    )
+                collection.load(timeout=rpc_timeout)
+                self._collection = collection
+                return collection
+
+            collection = Collection(name=name, schema=schema)
+
+            index_params = {
+                "index_type": cfg.index_type,
+                "metric_type": cfg.metric_type,
+                "params": {"nlist": cfg.nlist},
+            }
+            collection.create_index(
+                field_name="embedding",
+                index_params=index_params,
+                timeout=rpc_timeout,
+            )
+            logger.info("Milvus collection '{}' 创建完成，索引已建立", name)
+            collection.load(timeout=rpc_timeout)
             self._collection = collection
             return collection
 
-        self._collection = Collection(name=name, schema=schema)
-
-        index_params = {
-            "index_type": self.config.index_type,
-            "metric_type": self.config.metric_type,
-            "params": {"nlist": self.config.nlist},
-        }
-        self._collection.create_index(field_name="embedding", index_params=index_params)
-        logger.info("Milvus collection '{}' 创建完成，索引已建立", name)
-        self._collection.load()
-        return self._collection
+    def _run_with_collection(self, operation: Callable[[Collection], _T]) -> _T:
+        """获取缓存集合并执行操作；若遇集合不存在/被重建异常，强制刷新后仅重试一次。"""
+        force_next = getattr(self, "_needs_reconnect", False)
+        collection = self.ensure_collection(force_refresh=force_next)
+        try:
+            return operation(collection)
+        except Exception as exc:
+            if not _is_collection_missing_error(exc):
+                raise
+            logger.warning("Milvus 集合状态异常，触发一次强制刷新后重试: {}", exc)
+            refreshed = self.ensure_collection(force_refresh=True)
+            return operation(refreshed)
 
     def insert(self, data: List[Dict[str, Any]]) -> None:
         """批量插入数据。
@@ -233,16 +342,13 @@ class MilvusClient:
         if not data:
             return
 
-        collection = self._collection
-        if collection is None:
-            collection = self.ensure_collection()
-
-        batches = plan_insert_batches(data, self.config.max_insert_bytes)
+        cfg = self._live_config()
+        batches = plan_insert_batches(data, cfg.max_insert_bytes)
         logger.info(
             "Milvus 准备分 {} 批插入 {} 条记录，单批预算 {} MiB",
             len(batches),
             len(data),
-            self.config.max_insert_bytes // (1024 * 1024),
+            cfg.max_insert_bytes // (1024 * 1024),
         )
         for batch_index, batch in enumerate(batches, start=1):
             # 行转列，列顺序严格按 INSERT_COLUMNS
@@ -250,7 +356,11 @@ class MilvusClient:
             for row in batch:
                 for key in INSERT_COLUMNS:
                     columns[key].append(row[key])
-            collection.insert([columns[name] for name in INSERT_COLUMNS])
+            payload = [columns[name] for name in INSERT_COLUMNS]
+            insert_timeout = self._live_config().insert_timeout
+            self._run_with_collection(
+                lambda col, p=payload, t=insert_timeout: col.insert(p, timeout=t)
+            )
             logger.info(
                 "Milvus 插入批次 {}/{} 完成，本批 {} 条",
                 batch_index,
@@ -258,7 +368,8 @@ class MilvusClient:
                 len(batch),
             )
 
-        collection.flush()
+        flush_timeout = self._live_config().flush_timeout
+        self._run_with_collection(lambda col, t=flush_timeout: col.flush(timeout=t))
         logger.info("Milvus 插入 {} 条记录", len(data))
 
     def search(
@@ -279,26 +390,24 @@ class MilvusClient:
         Returns:
             检索结果列表。
         """
-        collection = self._collection
-        if collection is None:
-            collection = self.ensure_collection()
-
+        cfg = self._live_config()
         search_params = {
-            "metric_type": self.config.metric_type,
+            "metric_type": cfg.metric_type,
             "params": {"nprobe": 16},
         }
+        expr = f'file_id == "{file_id}"' if file_id else None
+        rpc_timeout = cfg.rpc_timeout
 
-        expr = None
-        if file_id:
-            expr = f'file_id == "{file_id}"'
-
-        results = collection.search(
-            data=[query_vector],
-            anns_field="embedding",
-            param=search_params,
-            limit=top_k,
-            expr=expr,
-            output_fields=OUTPUT_FIELDS,
+        results = self._run_with_collection(
+            lambda col: col.search(
+                data=[query_vector],
+                anns_field="embedding",
+                param=search_params,
+                limit=top_k,
+                expr=expr,
+                output_fields=OUTPUT_FIELDS,
+                timeout=rpc_timeout,
+            )
         )
 
         hits = []
@@ -321,22 +430,24 @@ class MilvusClient:
         batch_size: int = 1000,
     ) -> List[Dict[str, Any]]:
         """按阈值分批收集 ANN 候选，避免单次 search 的 top-k 上限。"""
-        collection = self._collection
-        if collection is None:
-            collection = self.ensure_collection()
-
+        cfg = self._live_config()
         expr = f'file_id == "{file_id}"' if file_id else None
-        iterator = collection.search_iterator(
-            data=[query_vector],
-            anns_field="embedding",
-            param={
-                "metric_type": self.config.metric_type,
-                "params": {"nprobe": 16},
-            },
-            batch_size=batch_size,
-            limit=-1,
-            expr=expr,
-            output_fields=SEARCH_CANDIDATE_FIELDS,
+        rpc_timeout = cfg.rpc_timeout
+        param = {
+            "metric_type": cfg.metric_type,
+            "params": {"nprobe": 16},
+        }
+        iterator = self._run_with_collection(
+            lambda col: col.search_iterator(
+                data=[query_vector],
+                anns_field="embedding",
+                param=param,
+                batch_size=batch_size,
+                limit=-1,
+                expr=expr,
+                output_fields=SEARCH_CANDIDATE_FIELDS,
+                timeout=rpc_timeout,
+            )
         )
 
         hits: List[Dict[str, Any]] = []
@@ -391,36 +502,71 @@ class MilvusClient:
         cleaned = [str(fid) for fid in file_ids if fid]
         if not cleaned:
             return
-        collection = self._collection
-        if collection is None:
-            collection = self.ensure_collection()
-
-        import json
 
         if len(cleaned) == 1:
             expr = f"file_id == {json.dumps(cleaned[0])}"
         else:
             values = ", ".join(json.dumps(fid) for fid in cleaned)
             expr = f"file_id in [{values}]"
-        collection.delete(expr)
+        rpc_timeout = self._live_config().rpc_timeout
+        self._run_with_collection(lambda col: col.delete(expr, timeout=rpc_timeout))
         logger.info("Milvus 批量删除 {} 个文件的所有记录", len(cleaned))
 
 
 _singleton: Optional["MilvusClient"] = None
+_singleton_lock = threading.Lock()
+_hook_registered = False
+_hook_lock = threading.Lock()
+
+
+def _on_config_swapped(new_cfg: AppConfig) -> None:
+    """配置热替换回调：若 keepalive 参数发生变化，则标记单例在下次 RPC 前按需重连。"""
+    client = _singleton
+    if client is None:
+        return
+    new_keepalive = (
+        new_cfg.milvus.keep_alive_time_ms,
+        new_cfg.milvus.keep_alive_timeout_ms,
+    )
+    if client._connected_keepalive is not None and client._connected_keepalive != new_keepalive:
+        logger.info(
+            "检测到 Milvus keepalive 配置变更 {} -> {}，已标记下次 RPC 按需重连",
+            client._connected_keepalive,
+            new_keepalive,
+        )
+        client.mark_reconnect_needed()
+
+
+def _ensure_config_hook_registered() -> None:
+    """幂等注册配置热替换回调（延迟导入避免循环依赖）。"""
+    global _hook_registered
+    if _hook_registered:
+        return
+    with _hook_lock:
+        if _hook_registered:
+            return
+        from service.settings_service import register_config_swapped_hook
+
+        register_config_swapped_hook(_on_config_swapped)
+        _hook_registered = True
 
 
 def get_milvus_client() -> "MilvusClient":
-    """返回进程级 Milvus 客户端单例。
+    """返回进程级 Milvus 客户端单例（线程安全双检锁）。
 
-    首次调用会 connect + ensure_collection,后续调用直接返回缓存实例。
-    创建过程中抛错则不缓存,下次调用会重试。
+    首次调用会 connect + ensure_collection，后续调用直接返回缓存实例。
+    创建过程中抛错则不缓存，下次调用会重试。
     """
     global _singleton
+    _ensure_config_hook_registered()
     if _singleton is not None:
         return _singleton
 
-    client = MilvusClient()
-    client.connect()
-    client.ensure_collection()
-    _singleton = client
-    return _singleton
+    with _singleton_lock:
+        if _singleton is not None:
+            return _singleton
+        client = MilvusClient()
+        client.connect()
+        client.ensure_collection()
+        _singleton = client
+        return _singleton

@@ -48,10 +48,10 @@ def test_insert_builds_exactly_one_list_per_schema_field():
     captured = {}
 
     class FakeCollection:
-        def insert(self, insert_data):
+        def insert(self, insert_data, timeout=None):
             captured["data"] = insert_data
 
-        def flush(self):
+        def flush(self, timeout=None):
             pass
 
     client = MilvusClient(config=MilvusConfig())

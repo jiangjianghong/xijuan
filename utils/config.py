@@ -192,6 +192,13 @@ class MilvusConfig(BaseModel):
     # 单次 insert 的保守报文预算。Milvus 默认 gRPC 接收上限为 64 MiB，
     # 留一半空间给 protobuf 列编码、字段元数据和估算误差。
     max_insert_bytes: int = Field(32 * 1024 * 1024, ge=1)
+    # 分级超时与保活参数（支持设置 API 热配置，每次 RPC 现读最新值）
+    connect_timeout: float = Field(10.0, ge=1.0, le=120.0)
+    rpc_timeout: float = Field(30.0, ge=1.0, le=300.0)
+    insert_timeout: float = Field(60.0, ge=1.0, le=600.0)
+    flush_timeout: float = Field(60.0, ge=1.0, le=600.0)
+    keep_alive_time_ms: int = Field(30000, ge=5000, le=300000)
+    keep_alive_timeout_ms: int = Field(10000, ge=1000, le=60000)
 
 
 class MySQLConfig(BaseModel):

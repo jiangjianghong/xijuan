@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional
 from loguru import logger
 
 from utils.llm_client import get_embeddings
-from utils.milvus_client import MilvusClient
+from utils.milvus_client import get_milvus_client
 
 
 async def search(
@@ -40,10 +40,8 @@ async def search(
 
     query_vector = embeddings[0]
 
-    # Milvus 检索
-    milvus_client = MilvusClient()
-    milvus_client.connect()
-    milvus_client.ensure_collection()
+    # 复用进程级 Milvus 单例，避免重复覆盖全局 default 连接
+    milvus_client = get_milvus_client()
 
     results = milvus_client.search(
         query_vector=query_vector,

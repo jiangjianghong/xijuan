@@ -32,10 +32,10 @@ class FakeCollection:
         self.inserts = []
         self.flush_count = 0
 
-    def insert(self, insert_data):
+    def insert(self, insert_data, timeout=None):
         self.inserts.append(insert_data)
 
-    def flush(self):
+    def flush(self, timeout=None):
         self.flush_count += 1
 
 

@@ -47,6 +47,7 @@ const SettingsManager = {
         { id: 'extraction', label: '字段提取', icon: 'scan-text', description: '字段提取使用的语言模型' },
         { id: 'analysis', label: '逻辑分析', icon: 'waypoints', description: '独立的分析模型与计算精度，需单独配置服务地址和模型名称' },
         { id: 'embedding', label: '向量化', icon: 'binary', description: 'Embedding 服务连接与只读运行参数' },
+        { id: 'milvus', label: 'Milvus 超时与保活', icon: 'database', description: '向量库分级 RPC 超时与保活参数（仅开放以下子字段热配置，连接地址/认证/集合名需重启修改）' },
         { id: 'agent', label: '智能体主模型', icon: 'bot', description: '负责工具调用、研究回答与 PDF 视觉阅读的主模型；最大迭代轮数与上下文参数即时生效' },
         { id: 'agent_helper', label: '智能体辅助模型', icon: 'sparkles', description: '专用于后台证据台账摘要、会话自动标题与推荐追问；留空项自动继承智能体主模型' },
         { id: 'vl_model', label: 'VL 视觉模型', icon: 'scan-eye', description: '视觉模型、图像限制与并发' },
@@ -101,6 +102,14 @@ const SettingsManager = {
             ['batch_size', '批量请求数', 'number', { readonly: true }],
             ['timeout', '请求超时', 'number', { readonly: true, unit: '秒' }],
             ['retry_count', '重试次数', 'number', { readonly: true }],
+        ],
+        milvus: [
+            ['connect_timeout', '连接超时', 'number', { min: 1, max: 120, step: 1, unit: '秒（1-120）' }],
+            ['rpc_timeout', '常规 RPC 超时', 'number', { min: 1, max: 300, step: 1, unit: '秒（1-300），用于建索引/加载/检索/删除/检查' }],
+            ['insert_timeout', '写入超时', 'number', { min: 1, max: 600, step: 1, unit: '秒（1-600），用于 insert 批量写入' }],
+            ['flush_timeout', '落盘 Flush 超时', 'number', { min: 1, max: 600, step: 1, unit: '秒（1-600），用于 flush 持久化' }],
+            ['keep_alive_time_ms', '保活探测间隔', 'number', { min: 5000, max: 300000, step: 1000, unit: '毫秒（5000-300000）；变更后标记按需重连' }],
+            ['keep_alive_timeout_ms', '保活探测超时', 'number', { min: 1000, max: 60000, step: 1000, unit: '毫秒（1000-60000）；变更后标记按需重连' }],
         ],
         extraction: [
             ['base_url', '服务地址', 'url'], ['model', '模型名称', 'text'],

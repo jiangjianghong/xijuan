@@ -34,6 +34,7 @@ def test_settings_script_defines_all_groups_and_secret_actions():
         "chunking",
         "tokenizer",
         "embedding",
+        "milvus",
         "extraction",
         "table_name_validation",
         "analysis",

@@ -28,6 +28,7 @@ OPEN_GROUPS = (
     "chunking",
     "tokenizer",
     "embedding",
+    "milvus",
     "extraction",
     "table_name_validation",
     "analysis",
@@ -43,6 +44,16 @@ OPEN_GROUPS = (
 
 EMBEDDING_EDITABLE = {"base_url", "api_key", "model", "model_name"}
 EMBEDDING_READONLY = ["embedding_dim", "batch_size", "timeout", "retry_count"]
+
+# Milvus 仅开放分级超时与保活参数支持热配置；连接地址/认证/集合名/索引参数严格禁止通过设置 API 修改。
+MILVUS_EDITABLE = {
+    "connect_timeout",
+    "rpc_timeout",
+    "insert_timeout",
+    "flush_timeout",
+    "keep_alive_time_ms",
+    "keep_alive_timeout_ms",
+}
 
 SECRET_PATHS = {
     "analysis.api_key",
@@ -236,6 +247,13 @@ class SettingsService:
         public: dict[str, Any] = {}
         for group in OPEN_GROUPS:
             public[group] = getattr(validated, group).model_dump(mode="python")
+        # Milvus 仅对外暴露白名单超时与保活子字段，严禁回显 host/user/password/collection_name 等敏感或只读字段。
+        if "milvus" in public:
+            public["milvus"] = {
+                key: value
+                for key, value in public["milvus"].items()
+                if key in MILVUS_EDITABLE
+            }
         # 旧并发字段只用于输入迁移，不再出现在新设置响应中。
         public.get("table_name_validation", {}).pop("max_concurrency", None)
         public.get("analysis", {}).pop("max_concurrency", None)
@@ -283,6 +301,8 @@ class SettingsService:
             allowed = set(model.__class__.model_fields)
             if group == "embedding":
                 allowed = EMBEDDING_EDITABLE
+            elif group == "milvus":
+                allowed = MILVUS_EDITABLE
             for field in fields:
                 path = _canonical_path(f"{group}.{field}")
                 if field not in allowed:

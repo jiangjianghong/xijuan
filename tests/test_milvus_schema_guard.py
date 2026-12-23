@@ -47,13 +47,13 @@ class FakeCollection:
         self.schema = schema
         self.loaded = False
 
-    def load(self):
+    def load(self, timeout=None):
         self.loaded = True
 
 
 def _patch_existing(monkeypatch, schema):
     """让 has_collection 为真、Collection(name) 返回带指定 schema 的假对象。"""
-    monkeypatch.setattr(mc.utility, "has_collection", lambda name: True)
+    monkeypatch.setattr(mc.utility, "has_collection", lambda name, timeout=None: True)
     fake = FakeCollection(schema)
     monkeypatch.setattr(mc, "Collection", lambda *a, **kw: fake)
     return fake
@@ -108,18 +108,18 @@ def test_brand_new_name_creates_current_schema(monkeypatch):
     """换一个没用过的名字：走创建分支，按当前 10 字段 schema 建库并建索引。"""
     created = {}
 
-    monkeypatch.setattr(mc.utility, "has_collection", lambda name: False)
+    monkeypatch.setattr(mc.utility, "has_collection", lambda name, timeout=None: False)
 
     class NewCollection:
         def __init__(self, name, schema):
             created["name"] = name
             created["schema"] = schema
 
-        def create_index(self, field_name, index_params):
+        def create_index(self, field_name, index_params, timeout=None):
             created["index_field"] = field_name
             created["index_params"] = index_params
 
-        def load(self):
+        def load(self, timeout=None):
             created["loaded"] = True
 
     monkeypatch.setattr(mc, "Collection", lambda name, schema: NewCollection(name, schema))

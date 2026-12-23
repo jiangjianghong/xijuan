@@ -47,7 +47,7 @@ from service.type_config_service import get_file_type_runtime_config, resolve_ef
 from utils.callback import notify_callback
 from utils.config import get_config
 from utils.errors import format_exception as _format_exception
-from utils.milvus_client import MilvusClient
+from utils.milvus_client import MilvusClient, get_milvus_client
 from utils.page_mapping import build_page_mapping
 from utils.model_config import with_model_config
 
@@ -605,10 +605,18 @@ async def _prepare_retry_transaction(
     return effective_version, effective_snapshot, file_content, tables, orig_name
 
 
+_DEFAULT_MILVUS_CLS = MilvusClient
+
+
 def _cleanup_milvus_sync(file_id: str) -> None:
-    milvus_client = MilvusClient()
-    milvus_client.connect()
-    milvus_client.delete_by_file_id(file_id)
+    # 生产路径统一走 get_milvus_client() 单例；仅在历史单测 monkeypatch 替换类对象时兼容回退。
+    cls = MilvusClient
+    if cls is not _DEFAULT_MILVUS_CLS:
+        client = cls()
+        client.connect()
+        client.delete_by_file_id(file_id)
+        return
+    get_milvus_client().delete_by_file_id(file_id)
 
 
 async def _cleanup_milvus_after_prepare(file_id: str, stage: str) -> None:

@@ -133,6 +133,7 @@ def test_public_config_only_exposes_allowed_groups_and_secret_status(config_path
         "chunking",
         "tokenizer",
         "embedding",
+        "milvus",
         "extraction",
         "table_name_validation",
         "analysis",
@@ -144,6 +145,14 @@ def test_public_config_only_exposes_allowed_groups_and_secret_status(config_path
         "callback",
         "storage",
         "concurrency",
+    }
+    assert set(payload["config"]["milvus"]) == {
+        "connect_timeout",
+        "rpc_timeout",
+        "insert_timeout",
+        "flush_timeout",
+        "keep_alive_time_ms",
+        "keep_alive_timeout_ms",
     }
     serialized = repr(payload)
     for secret in (
@@ -405,6 +414,9 @@ def test_update_supports_replace_and_clear_secret_actions(config_path: Path):
         {"settings": {"password": "changed"}},
         {"embedding": {"embedding_dim": 4096}},
         {"embedding": {"unknown": 1}},
+        {"milvus": {"host": "attacker"}},
+        {"milvus": {"password": "changed"}},
+        {"milvus": {"collection_name": "evil"}},
     ],
 )
 def test_update_rejects_closed_readonly_and_unknown_fields(config_path: Path, changes: dict):
