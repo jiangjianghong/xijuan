@@ -43,16 +43,18 @@ async def test_startup_invokes_task_recovery(analysis_task_db, monkeypatch):
     from service import analysis_task_store as store, init_service, retention_service
     from types import SimpleNamespace
 
-    async def noop(*args):
+    async def noop(*args, **kwargs):
         pass
 
     await store.create_task("interrupted")
     for name in ["init_database", "recover_abnormal_status", "cleanup_garbage_data", "cleanup_orphan_pdfs"]:
         monkeypatch.setattr(init_service, name, noop)
     monkeypatch.setattr(init_service, "get_session_factory", lambda: analysis_task_db)
-    monkeypatch.setattr(init_service, "MilvusClient", lambda: SimpleNamespace(
-        connect=lambda: None, ensure_collection=lambda: None,
-    ))
+    monkeypatch.setattr(
+        init_service,
+        "get_milvus_client",
+        lambda: SimpleNamespace(aensure_collection=noop),
+    )
     monkeypatch.setattr(retention_service, "enforce_pdf_retention", noop)
     await init_service.run_init()
     assert (await store.get_task("interrupted"))["status"] == "analysis_failed"

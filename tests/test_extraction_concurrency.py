@@ -174,9 +174,11 @@ class _RecordingSession:
 
     def __init__(self):
         self.added = []
+        self.executed = []
         self.commits = 0
 
     async def execute(self, stmt):
+        self.executed.append(stmt)
         return _FakeExecuteResult()
 
     def add(self, obj):
@@ -276,7 +278,12 @@ async def test_items_carry_config_index_and_persist(monkeypatch):
     # 但 index 恒为配置序号
     assert {i["field_id"]: i["index"] for i in items} == {"f0": 1, "f1": 2, "f2": 3}
     assert session.commits == 3
-    assert len(session.added) == 3
+    # Bug 40 改用 MySQL 原子 Upsert（execute），不再走 session.add
+    upsert_stmts = [
+        stmt for stmt in session.executed
+        if getattr(getattr(stmt, "table", None), "name", None) == "extraction_result"
+    ]
+    assert len(upsert_stmts) == 3
 
 
 async def _fake_load_snapshot(file_id, session, type_id="default", **kwargs):

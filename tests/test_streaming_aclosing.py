@@ -399,7 +399,7 @@ def _patch_fast_pipeline_stages(monkeypatch, *, inner_closed_flags: list[str], m
     async def _fake_resolve(session, file_id, run_version, snapshot):
         return 1, {}
 
-    async def _fake_prepare(session, file_id, stage, run_version, snapshot):
+    async def _fake_prepare(session, file_id, stage, run_version, snapshot, *args, **kwargs):
         return 1, {}, SimpleNamespace(file_content="md", page_mapping=[]), [], "demo.pdf"
 
     async def _fake_parse_stream(*args, **kwargs):

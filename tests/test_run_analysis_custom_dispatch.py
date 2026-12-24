@@ -56,16 +56,21 @@ class _Session:
 
 async def test_run_analysis_dispatches_custom(monkeypatch):
     called = {}
+    persisted = []
 
     async def fake_custom(resolved, *, is_formatted, output_schema, system_prompt):
         called["is_formatted"] = is_formatted
         called["output_schema"] = output_schema
         return "生成值", "生成理由"
 
+    async def fake_upsert(session, **values):
+        persisted.append(values.get("result_value"))
+
     async def noop_callback(*a, **k):
         return None
 
     monkeypatch.setattr(analysis_service, "execute_custom", fake_custom)
+    monkeypatch.setattr(analysis_service, "upsert_analysis_result", fake_upsert)
     monkeypatch.setattr(analysis_service, "notify_callback", noop_callback)
 
     rule = SimpleNamespace(
@@ -79,4 +84,4 @@ async def test_run_analysis_dispatches_custom(monkeypatch):
 
     assert called["is_formatted"] is True
     assert called["output_schema"] == [{"key": "k", "type": "string"}]
-    assert any(getattr(o, "result_value", None) == "生成值" for o in session.added)
+    assert any(value == "生成值" for value in persisted)

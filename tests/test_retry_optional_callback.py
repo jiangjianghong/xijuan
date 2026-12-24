@@ -72,4 +72,8 @@ async def test_retry_async_callback_optional(client, monkeypatch, stage, callbac
     assert response.status_code == 200
     assert response.json()["code"] == 200
     expected_stage = "tableing" if stage == "table_name_validating" else stage
-    assert calls == [("file-1", expected_stage, {"callback_url": callback_url, "callback_mode": "full"})]
+    assert len(calls) == 1
+    assert calls[0][0] == "file-1"
+    assert calls[0][1] == expected_stage
+    assert calls[0][2]["callback_url"] == callback_url
+    assert calls[0][2]["callback_mode"] == "full"

@@ -323,7 +323,8 @@ async def test_n03_decouple_releases_global_pipeline_and_unblocks_fast_and_retry
         )
         await s.commit()
 
-    # 预占 upload_budget 票据模拟上传入口，验证移交后台后不泄漏
+    # 预占 upload_budget 票据模拟上传入口，验证移交后台后不泄漏（先重置防前序用例全局预算残留）
+    upload_budget.reset_upload_budget()
     budget_tickets = [f"b25-ticket-{i}" for i in range(1, 5)]
     for tk in budget_tickets:
         assert upload_budget.try_reserve_file_slot(tk, 10)

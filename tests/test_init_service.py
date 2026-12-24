@@ -186,7 +186,11 @@ async def test_startup_continues_when_milvus_is_unavailable(monkeypatch):
         agent_retention_calls.append(True)
         raise RuntimeError("temporary retention failure")
 
+    def fail_get_milvus():
+        raise RuntimeError("Milvus unavailable")
+
     monkeypatch.setattr(init_service, "init_database", noop)
+    monkeypatch.setattr(init_service, "get_milvus_client", fail_get_milvus)
     monkeypatch.setattr(init_service, "MilvusClient", FailedMilvusClient)
     monkeypatch.setattr(init_service, "get_session_factory", lambda: FakeSessionContext)
     monkeypatch.setattr(init_service, "recover_abnormal_status", noop)
@@ -204,7 +208,8 @@ async def test_startup_continues_when_milvus_is_unavailable(monkeypatch):
     await init_service.run_init()
 
     assert cleanup_args["milvus_client"] is None
-    assert agent_retention_calls == [True]
+    # Bug 52 已将过期智能体会话清理移出启动同步阻塞，由后台定时任务分批执行
+    assert agent_retention_calls == []
 
 
 @pytest.mark.anyio

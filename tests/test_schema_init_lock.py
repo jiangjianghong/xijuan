@@ -348,11 +348,12 @@ async def test_run_init_still_runs_recovery_and_milvus_after_init_db(monkeypatch
         order.append("init_database_end")
 
     class _FakeMilvus:
-        def connect(self):
-            order.append("milvus_connect")
-
-        def ensure_collection(self):
+        async def aensure_collection(self):
             order.append("milvus_ensure")
+
+    def fake_get_milvus():
+        order.append("milvus_connect")
+        return _FakeMilvus()
 
     def _mark(name):
         async def _fn(*_a, **_kw):
@@ -360,7 +361,7 @@ async def test_run_init_still_runs_recovery_and_milvus_after_init_db(monkeypatch
         return _fn
 
     monkeypatch.setattr(init_service, "init_database", fake_init_db)
-    monkeypatch.setattr(init_service, "MilvusClient", _FakeMilvus)
+    monkeypatch.setattr(init_service, "get_milvus_client", fake_get_milvus)
     monkeypatch.setattr(init_service, "get_session_factory", lambda: _FakeSessionCtx)
     monkeypatch.setattr(init_service, "recover_abnormal_status", _mark("recover_status"))
     monkeypatch.setattr(analysis_task_store, "recover_interrupted_tasks", _mark("recover_tasks"))
@@ -376,6 +377,7 @@ async def test_run_init_still_runs_recovery_and_milvus_after_init_db(monkeypatch
 
     await init_service.run_init()
 
+    # Bug 52 已将过期智能体会话清理移出启动同步阻塞，由后台定时任务分批执行
     assert order == [
         "init_database_end",
         "milvus_connect",
@@ -386,7 +388,6 @@ async def test_run_init_still_runs_recovery_and_milvus_after_init_db(monkeypatch
         "cleanup_garbage",
         "cleanup_orphan_pdfs",
         "enforce_retention",
-        "cleanup_agent",
     ]
 
 

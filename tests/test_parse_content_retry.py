@@ -84,7 +84,8 @@ async def test_save_file_content_retries_connection_loss_with_fresh_session(monk
 
     assert first.execute_calls == 1
     assert first.rollback_calls == 1
-    assert retry.execute_calls == 1
+    # Bug 23 同事务内还会清除 File.mineru_task_id / mineru_task_fingerprint，故为 2 条 SQL
+    assert retry.execute_calls == 2
     assert retry.commit_calls == 1
     assert len(retry.added) == 1
     assert delays == [1]

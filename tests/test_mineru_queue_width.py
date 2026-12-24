@@ -98,7 +98,9 @@ async def test_parse_failure_releases_token(monkeypatch, mineru_config):
     session = _session()
     with pytest.raises(RuntimeError, match="解析失败"):
         await parse_service.parse_file("f.pdf", b"pdf", "id", session)
-    failed.assert_awaited_once_with(session, "id", "parsing_failed", ANY)
+    failed.assert_awaited_once_with(
+        session, "id", "parsing_failed", ANY, run_version=None, parsing_substage=None
+    )
     assert runtime_snapshot()["pools"]["mineru_parse"]["active"] == 0
     monkeypatch.setattr(
         parse_service, "parse_pdf", AsyncMock(return_value={"md_content": "", "middle_json": ""}),

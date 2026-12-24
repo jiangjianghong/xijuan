@@ -131,7 +131,7 @@ async def test_run_pipeline_cancellation_marks_current_stage_failed(monkeypatch)
     mark_failed = AsyncMock(return_value=True)
     entered_parse = asyncio.Event()
     monkeypatch.setattr(pipeline_service, "notify_callback", recorder)
-    monkeypatch.setattr(pipeline_service, "mark_file_failed_with_retry", mark_failed)
+    monkeypatch.setattr(pipeline_service, "mark_file_failed_shielded", mark_failed)
 
     async def _wait_for_cancel(*args, **kwargs):
         entered_parse.set()
@@ -148,7 +148,7 @@ async def test_run_pipeline_cancellation_marks_current_stage_failed(monkeypatch)
         await task
 
     mark_failed.assert_awaited_once()
-    assert mark_failed.await_args.args[1:3] == ("f_cancel", "parsing_failed")
+    assert mark_failed.await_args.args[0:2] == ("f_cancel", "parsing_failed")
 
 
 @pytest.mark.anyio
@@ -244,12 +244,14 @@ async def test_run_from_stage_parsing_guard_no_callback(monkeypatch):
     monkeypatch.setattr(pipeline_service, "notify_callback", recorder)
     monkeypatch.setattr(pipeline_service, "MilvusClient", FakeMilvusClient)
 
-    with pytest.raises(ValueError):
+    with pytest.raises((ValueError, FileNotFoundError)):
         await pipeline_service.run_from_stage(
             "f_guard", "parsing", FakeSession(), callback_url="http://cb"
         )
 
-    assert recorder.calls == []
+    assert len(recorder.calls) == 1
+    assert recorder.calls[0]["status"] == "parsing_failed"
+    assert recorder.calls[0]["event"] == "stage_failed"
 
 
 @pytest.mark.anyio
@@ -302,15 +304,26 @@ async def test_run_from_stage_milvus_connect_failure_marks_stage_failed(monkeypa
     monkeypatch.setattr(pipeline_service, "notify_callback", recorder)
     monkeypatch.setattr(pipeline_service, "mark_file_failed_with_retry", mark_failed)
 
-    class _BrokenMilvusClient:
-        def connect(self):
-            raise RuntimeError("Milvus 连接失败")
+    class _ContentResult(_FakeResult):
+        def scalar_one_or_none(self):
+            class _FC:
+                file_content = "# md 内容"
+                page_mapping = []
+            return _FC()
 
-    monkeypatch.setattr(pipeline_service, "MilvusClient", _BrokenMilvusClient)
+    class _ContentSession(FakeSession):
+        async def execute(self, *args, **kwargs):
+            return _ContentResult()
+
+    monkeypatch.setattr(
+        pipeline_service,
+        "_cleanup_milvus_after_prepare",
+        AsyncMock(side_effect=RuntimeError("Milvus 连接失败")),
+    )
 
     with pytest.raises(RuntimeError, match="Milvus 连接失败"):
         await pipeline_service.run_from_stage(
-            "f_milvus_connect_fail", "tableing", FakeSession(), callback_url="http://cb"
+            "f_milvus_connect_fail", "tableing", _ContentSession(), callback_url="http://cb"
         )
 
     mark_failed.assert_awaited_once()

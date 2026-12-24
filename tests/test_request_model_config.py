@@ -179,11 +179,18 @@ def file_environment(monkeypatch, tmp_path):
     router = importlib.import_module("blue_print.file_router")
     class Session:
         async def execute(self, stmt):
-            return SimpleNamespace(scalar_one_or_none=lambda: SimpleNamespace(
-                file_id="f", file_name="test.pdf", type_id="default", file_size=1, input_params={}))
+            return SimpleNamespace(
+                scalar_one_or_none=lambda: SimpleNamespace(
+                    file_id="f", file_name="test.pdf", type_id="default", file_size=1, input_params={}
+                ),
+                first=lambda: ("default", "mineru"),
+                scalars=lambda: SimpleNamespace(all=lambda: []),
+            )
         def add(self, value):
             pass
         async def commit(self):
+            pass
+        async def rollback(self):
             pass
     @asynccontextmanager
     async def session_factory():
@@ -310,6 +317,7 @@ def test_exception_logs_do_not_dump_request_credentials():
         diagnostics = []
         def capture_sink(sink, **kwargs):
             diagnostics.append(kwargs.get("diagnose", True))
+            kwargs["enqueue"] = False
             for key in ("rotation", "retention", "compression", "encoding"):
                 kwargs.pop(key, None)
             return original_add(output, **kwargs)

@@ -26,11 +26,12 @@ async def test_text_extraction_reranks_overflow_with_prompt_query(monkeypatch):
         chunks=(),
         vector_index=None,
         page_projection=None,
+        get_chunk_projections=lambda *a, **kw: (),
     )
     rerank_calls = []
     llm_calls = []
 
-    async def search_context(content, config, chunks, *, candidate_only=False):
+    async def search_context(content, config, chunks, *, candidate_only=False, chunk_projections=None):
         assert candidate_only is True
         return [
             {"keyword": "合同", "context": "候选甲"},
@@ -77,6 +78,7 @@ async def test_text_extraction_skips_rerank_when_candidates_fit_limit(monkeypatc
         chunks=(),
         vector_index=None,
         page_projection=None,
+        get_chunk_projections=lambda *a, **kw: (),
     )
     rerank_calls = []
 

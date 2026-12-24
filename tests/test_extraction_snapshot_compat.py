@@ -189,11 +189,33 @@ def fake_retrieval_and_llm(monkeypatch):
         seen.fields[field.field_id] = field
         return await real_rerank(field, *args, **kwargs)
 
+    async def sqlite_upsert_extraction(session, **values):
+        from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+        row_values = {
+            "file_id": values["file_id"],
+            "field_id": values["field_id"],
+            "field_version": values.get("field_version"),
+            "extracted_value": values.get("extracted_value"),
+            "reason": values.get("reason"),
+            "source_refs": values.get("source_refs"),
+            "model_pages": values.get("model_pages"),
+            "token_usage": values.get("token_usage"),
+            "run_version": values.get("run_version", 0),
+        }
+        stmt = sqlite_insert(ExtractionResult).values(**row_values)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=["file_id", "field_id"],
+            set_={k: stmt.excluded[k] for k in row_values if k not in {"file_id", "field_id"}},
+        )
+        await session.execute(stmt)
+
     monkeypatch.setattr(es, "search_context", fake_search)
     monkeypatch.setattr(extraction_router, "search_context", fake_search)
     monkeypatch.setattr(es, "chat_completion", fake_chat)
     monkeypatch.setattr(es, "chat_completion_stream_events", fake_chat_stream)
     monkeypatch.setattr(es, "_rerank_text_candidates", observe_rendered_field)
+    monkeypatch.setattr(es, "upsert_extraction_result", sqlite_upsert_extraction)
     return seen
 
 

@@ -118,15 +118,13 @@ def _make_data_error() -> DataError:
 
 @pytest.fixture
 def _patched(monkeypatch):
-    """通用桩：Milvus 空操作 + 回调记录器。"""
+    """通用桩：Milvus 空操作 + 回调记录器 + 独立会话失败落库桩。"""
     recorder = CallbackRecorder()
+    mark_failed = AsyncMock(return_value=True)
     monkeypatch.setattr(pipeline_service, "notify_callback", recorder)
     monkeypatch.setattr(pipeline_service, "MilvusClient", FakeMilvusClient)
-    monkeypatch.setattr(
-        pipeline_service,
-        "mark_file_failed_with_retry",
-        AsyncMock(return_value=True),
-    )
+    monkeypatch.setattr(pipeline_service, "mark_file_failed_with_retry", mark_failed)
+    recorder.mark_failed = mark_failed
     return recorder
 
 
@@ -147,8 +145,10 @@ async def test_extracting_failure_marks_failed_after_rollback(monkeypatch, _patc
             "f_deactivated", "extracting", session, callback_url="http://cb"
         )
 
-    assert session.rollback_count >= 1, "标记失败态前必须 rollback，否则 execute 必抛 PendingRollbackError"
-    assert "extracting_failed" in session.progress_writes(), "文件必须被标记为 extracting_failed，不能卡在 extracting"
+    # Bug 17 改为在独立新会话中调用 mark_file_failed_with_retry(None, ...)，避免损坏的调用方会话引发 PendingRollbackError
+    _patched.mark_failed.assert_awaited_once()
+    assert _patched.mark_failed.await_args.args[:3] == (None, "f_deactivated", "extracting_failed")
+    assert isinstance(_patched.mark_failed.await_args.args[3], DataError)
 
 
 @pytest.mark.anyio
@@ -215,8 +215,10 @@ async def test_analyzing_failure_marks_failed_after_rollback(monkeypatch, _patch
             "f_analyzing", "extracting", session, callback_url="http://cb"
         )
 
-    assert session.rollback_count >= 1
-    assert "analyzing_failed" in session.progress_writes()
+    # Bug 17 改为独立新会话调用 mark_file_failed_with_retry(None, ...)
+    _patched.mark_failed.assert_awaited_once()
+    assert _patched.mark_failed.await_args.args[:3] == (None, "f_analyzing", "analyzing_failed")
+    assert isinstance(_patched.mark_failed.await_args.args[3], DataError)
 
 
 @pytest.mark.anyio
@@ -240,7 +242,9 @@ async def test_healthy_session_is_not_rolled_back(monkeypatch, _patched):
         )
 
     assert session.rollback_count == 0, "会话健康时不该 rollback，否则会 expire ORM 对象"
-    assert "extracting_failed" in session.progress_writes(), "仍须正常标记失败态"
+    _patched.mark_failed.assert_awaited_once()
+    assert _patched.mark_failed.await_args.args[:3] == (None, "f_healthy", "extracting_failed")
+    assert isinstance(_patched.mark_failed.await_args.args[3], ValueError)
 
 
 @pytest.mark.anyio
