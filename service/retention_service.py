@@ -429,12 +429,19 @@ _retention_dirty_flags: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, lis
 )
 
 
-def _storage_signature(storage_cfg: object) -> tuple[int, ...]:
+def _storage_signature(
+    storage_cfg: object, *, cleanup_interval_minutes: int | None = None
+) -> tuple[int, ...]:
     """提取 storage 组影响保留清理周期与 TTL 的关键参数签名。"""
+    interval_minutes = (
+        int(cleanup_interval_minutes)
+        if cleanup_interval_minutes is not None
+        else int(getattr(storage_cfg, "cleanup_interval_minutes", 10) or 10)
+    )
     return (
         int(getattr(storage_cfg, "max_total_bytes", 0) or 0),
         int(getattr(storage_cfg, "max_retention_minutes", 0) or 0),
-        int(getattr(storage_cfg, "cleanup_interval_minutes", 10) or 10),
+        interval_minutes,
         int(getattr(storage_cfg, "protect_recent_minutes", 15) or 15),
         int(getattr(storage_cfg, "invocation_log_retention_days", 0) or 0),
         int(getattr(storage_cfg, "analysis_task_retention_days", 0) or 0),
@@ -442,9 +449,13 @@ def _storage_signature(storage_cfg: object) -> tuple[int, ...]:
     )
 
 
-def _record_storage_signature(storage_cfg: object) -> None:
+def _record_storage_signature(
+    storage_cfg: object, *, cleanup_interval_minutes: int | None = None
+) -> None:
     global _last_storage_signature
-    sig = _storage_signature(storage_cfg)
+    sig = _storage_signature(
+        storage_cfg, cleanup_interval_minutes=cleanup_interval_minutes
+    )
     with _loop_registry_lock:
         _last_storage_signature = sig
 
@@ -636,10 +647,12 @@ async def retention_loop() -> None:
     clear() 位于执行前,确保清理期间到达的新唤醒不会丢失。
     整体 try/except 包裹,单轮失败只记日志不杀循环;收到取消向上抛出以便优雅退出。
     """
-    _record_storage_signature(get_config().storage)
     event = _get_retention_event()
     while True:
-        interval = max(1, get_config().storage.cleanup_interval_minutes) * 60
+        storage_cfg = get_config().storage
+        interval_minutes = max(1, storage_cfg.cleanup_interval_minutes)
+        _record_storage_signature(storage_cfg, cleanup_interval_minutes=interval_minutes)
+        interval = interval_minutes * 60
         try:
             await asyncio.wait_for(event.wait(), timeout=interval)
         except TimeoutError:

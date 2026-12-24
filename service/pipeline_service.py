@@ -1085,13 +1085,21 @@ async def _run_downstream_from_tableing(
     callback_mode: str | None = None,
     effective_snapshot: dict | None = None,
     effective_run_version: int | None = None,
+    stage_state: dict[str, str] | None = None,
 ) -> tuple[str, Dict[str, Any] | None]:
     """执行 tableing → chunking → embedding → extracting → analyzing → complete。
 
     返回 `(final_stage, analysis_summary)`；调用方负责统一异常处理与终态回调。
+    若传入 `stage_state`，每个阶段入口会实时写入 `stage_state["stage"]`，
+    确保中途抛出异常或取消时外层能准确归因到当前阶段而非停留在 `parsing`。
     """
+    def _enter_stage(stage_name: str) -> str:
+        if stage_state is not None:
+            stage_state["stage"] = stage_name
+        return stage_name
+
     # ── 阶段 2: AI 校验表格名称 ───────────────────────────────
-    current_stage = "tableing"
+    current_stage = _enter_stage("tableing")
     await _update_file_for_run(
         session, file_id, effective_run_version,
         progress="tableing", start_tableing_time=datetime.now(), error=None,
@@ -1115,7 +1123,7 @@ async def _run_downstream_from_tableing(
     )
 
     # ── 阶段 3: 分块 ──────────────────────────────────────────
-    current_stage = "chunking"
+    current_stage = _enter_stage("chunking")
     await _update_file_for_run(
         session, file_id, effective_run_version,
         progress="chunking", start_chunking_time=datetime.now(), error=None,
@@ -1139,7 +1147,7 @@ async def _run_downstream_from_tableing(
     )
 
     # ── 阶段 4: 向量化 ────────────────────────────────────────
-    current_stage = "embedding"
+    current_stage = _enter_stage("embedding")
     type_cfg = await get_file_type_runtime_config(file_id, session)
     await _update_file_for_run(
         session, file_id, effective_run_version,
@@ -1172,7 +1180,7 @@ async def _run_downstream_from_tableing(
     await notify_callback(callback_url, file_id, "embedding", event="stage_done")
 
     # ── 阶段 5: 字段提取 ──────────────────────────────────────
-    current_stage = "extracting"
+    current_stage = _enter_stage("extracting")
     await _update_file_for_run(
         session, file_id, effective_run_version,
         progress="extracting", start_extracting_time=datetime.now(), error=None,
@@ -1198,7 +1206,7 @@ async def _run_downstream_from_tableing(
     )
 
     # ── 阶段 6: 逻辑分析 ──────────────────────────────────────
-    current_stage = "analyzing"
+    current_stage = _enter_stage("analyzing")
     await _update_file_for_run(
         session, file_id, effective_run_version,
         progress="analyzing", start_analyzing_time=datetime.now(), error=None,
@@ -1233,7 +1241,7 @@ async def resume_pipeline_from_tableing(
     frozen_config_snapshot: dict | None = None,
 ) -> None:
     """后台 MinerU 轮询器拉取完解析结果后，从 tableing 推进至 complete。"""
-    current_stage = "parsing"
+    stage_state: dict[str, str] = {"stage": "parsing"}
     completed = False
     analysis_summary: Dict[str, Any] | None = None
     effective_run_version = run_version
@@ -1261,7 +1269,7 @@ async def resume_pipeline_from_tableing(
                 "page_mapping": page_mapping,
             },
         )
-        current_stage, analysis_summary = await _run_downstream_from_tableing(
+        _, analysis_summary = await _run_downstream_from_tableing(
             file_id,
             content,
             page_mapping,
@@ -1270,15 +1278,18 @@ async def resume_pipeline_from_tableing(
             callback_mode=callback_mode,
             effective_snapshot=effective_snapshot,
             effective_run_version=effective_run_version,
+            stage_state=stage_state,
         )
         completed = True
     except StaleRunError as e:
+        current_stage = stage_state["stage"]
         logger.warning(
             "执行版本已失效，静默退出异步续接管线: file_id={}, stage={}, error={}",
             file_id, current_stage, e,
         )
         return
     except asyncio.CancelledError as e:
+        current_stage = stage_state["stage"]
         if not completed:
             await mark_file_failed_shielded(
                 file_id, f"{current_stage}_failed", e,
@@ -1289,6 +1300,7 @@ async def resume_pipeline_from_tableing(
     except Exception as e:
         if completed:
             raise
+        current_stage = stage_state["stage"]
         logger.error("异步续接管线失败: file_id={}, stage={}, error={}", file_id, current_stage, _format_exception(e))
         await mark_file_failed_with_retry(
             None, file_id, f"{current_stage}_failed", e,
@@ -1342,7 +1354,7 @@ async def run_pipeline(
     logger.info("开始处理管线: {}", file_id)
 
     # 失败回调归因用的阶段跟踪,新增阶段时同步更新
-    current_stage = "parsing"
+    stage_state: dict[str, str] = {"stage": "parsing"}
     completed = False
     analysis_summary: Dict[str, Any] | None = None
     effective_run_version = run_version
@@ -1399,7 +1411,7 @@ async def run_pipeline(
             },
         )
 
-        current_stage, analysis_summary = await _run_downstream_from_tableing(
+        _, analysis_summary = await _run_downstream_from_tableing(
             file_id,
             content,
             page_mapping,
@@ -1408,16 +1420,19 @@ async def run_pipeline(
             callback_mode=callback_mode,
             effective_snapshot=effective_snapshot,
             effective_run_version=effective_run_version,
+            stage_state=stage_state,
         )
         completed = True
 
     except StaleRunError as e:
+        current_stage = stage_state["stage"]
         logger.warning(
             "执行版本已失效，静默退出管线: file_id={}, stage={}, error={}",
             file_id, current_stage, e,
         )
         return
     except asyncio.CancelledError as e:
+        current_stage = stage_state["stage"]
         if not completed:
             await mark_file_failed_shielded(
                 file_id, f"{current_stage}_failed", e,
@@ -1427,6 +1442,7 @@ async def run_pipeline(
     except Exception as e:
         if completed:
             raise
+        current_stage = stage_state["stage"]
         logger.error("处理管线失败: {}, error={}", file_id, _format_exception(e))
         await mark_file_failed_with_retry(
             None, file_id, f"{current_stage}_failed", e,
