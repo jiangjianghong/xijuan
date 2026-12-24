@@ -8,7 +8,7 @@ import copy
 import json
 from collections import defaultdict
 from collections.abc import Mapping
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import aclosing, asynccontextmanager, contextmanager
 from typing import Any, AsyncIterator, Iterator, Literal
 
 import httpx
@@ -341,58 +341,59 @@ async def _stream_turn(
                         async with httpx.AsyncClient(timeout=timeout) as client:
                             async with client.stream("POST", url, json=payload, headers=headers) as response:
                                 response.raise_for_status()
-                                async for line in response.aiter_lines():
-                                    if not line.startswith("data:"):
-                                        continue
-                                    data = line[5:].strip()
-                                    if not data or data == "[DONE]":
-                                        continue
-                                    try:
-                                        chunk = json.loads(data)
-                                    except json.JSONDecodeError as exc:
-                                        raise RuntimeError("Agent 模型返回了无法解析的流式数据") from exc
-                                    if chunk.get("usage"):
-                                        usage = chunk["usage"]
-                                    choices = chunk.get("choices") or []
-                                    if not choices:
-                                        continue
-                                    delta = choices[0].get("delta") or {}
-                                    reasoning_text = next(
-                                        (
-                                            delta.get(key)
-                                            for key in ("reasoning_content", "reasoning", "analysis", "thinking")
-                                            if isinstance(delta.get(key), str) and delta.get(key)
-                                        ),
-                                        None,
-                                    )
-                                    if reasoning_text:
-                                        observed = True
-                                        reasoning_parts.append(reasoning_text)
-                                        yield {"type": "thinking", "round": round_number, "text": reasoning_text}
-                                    text = delta.get("content")
-                                    if isinstance(text, str) and text:
-                                        observed = True
-                                        content_parts.append(text)
-                                        yield {"type": "token", "round": round_number, "text": text}
-                                    for call_delta in delta.get("tool_calls") or []:
-                                        observed = True
-                                        index = call_delta.get("index", 0)
-                                        call = tool_calls[index]
-                                        if call_delta.get("id"):
-                                            call["id"] += call_delta["id"]
-                                        function_delta = call_delta.get("function") or {}
-                                        name_delta = function_delta.get("name") or ""
-                                        arguments_delta = function_delta.get("arguments") or ""
-                                        call["function"]["name"] += name_delta
-                                        call["function"]["arguments"] += arguments_delta
-                                        yield {
-                                            "type": "tool_call_delta",
-                                            "round": round_number,
-                                            "index": index,
-                                            "id": call["id"],
-                                            "name_delta": name_delta,
-                                            "arguments_delta": arguments_delta,
-                                        }
+                                async with aclosing(response.aiter_lines()) as lines:
+                                    async for line in lines:
+                                        if not line.startswith("data:"):
+                                            continue
+                                        data = line[5:].strip()
+                                        if not data or data == "[DONE]":
+                                            continue
+                                        try:
+                                            chunk = json.loads(data)
+                                        except json.JSONDecodeError as exc:
+                                            raise RuntimeError("Agent 模型返回了无法解析的流式数据") from exc
+                                        if chunk.get("usage"):
+                                            usage = chunk["usage"]
+                                        choices = chunk.get("choices") or []
+                                        if not choices:
+                                            continue
+                                        delta = choices[0].get("delta") or {}
+                                        reasoning_text = next(
+                                            (
+                                                delta.get(key)
+                                                for key in ("reasoning_content", "reasoning", "analysis", "thinking")
+                                                if isinstance(delta.get(key), str) and delta.get(key)
+                                            ),
+                                            None,
+                                        )
+                                        if reasoning_text:
+                                            observed = True
+                                            reasoning_parts.append(reasoning_text)
+                                            yield {"type": "thinking", "round": round_number, "text": reasoning_text}
+                                        text = delta.get("content")
+                                        if isinstance(text, str) and text:
+                                            observed = True
+                                            content_parts.append(text)
+                                            yield {"type": "token", "round": round_number, "text": text}
+                                        for call_delta in delta.get("tool_calls") or []:
+                                            observed = True
+                                            index = call_delta.get("index", 0)
+                                            call = tool_calls[index]
+                                            if call_delta.get("id"):
+                                                call["id"] += call_delta["id"]
+                                            function_delta = call_delta.get("function") or {}
+                                            name_delta = function_delta.get("name") or ""
+                                            arguments_delta = function_delta.get("arguments") or ""
+                                            call["function"]["name"] += name_delta
+                                            call["function"]["arguments"] += arguments_delta
+                                            yield {
+                                                "type": "tool_call_delta",
+                                                "round": round_number,
+                                                "index": index,
+                                                "id": call["id"],
+                                                "name_delta": name_delta,
+                                                "arguments_delta": arguments_delta,
+                                            }
                     assistant_message: dict[str, Any] = {"role": "assistant", "content": "".join(content_parts) or None}
                     if reasoning_parts:
                         assistant_message["reasoning_content"] = "".join(reasoning_parts)
@@ -898,13 +899,14 @@ async def iter_agent_events(
             _fit_summary_input(summary_messages, summary_config, encoding_name)
             summary_text = ""
             with _stream_pool_scope("global_agent_helper", "agent_summary"):
-                async for summary_event in _stream_turn(
+                async with aclosing(_stream_turn(
                     summary_messages, summary_config, round_number=0, tool_schemas=[]
-                ):
-                    if summary_event["type"] == "token":
-                        summary_text += summary_event.get("text", "")
-                    elif summary_event["type"] == "turn_error":
-                        raise RuntimeError(summary_event.get("message") or "历史摘要失败")
+                )) as summary_stream:
+                    async for summary_event in summary_stream:
+                        if summary_event["type"] == "token":
+                            summary_text += summary_event.get("text", "")
+                        elif summary_event["type"] == "turn_error":
+                            raise RuntimeError(summary_event.get("message") or "历史摘要失败")
             if summary_text.strip():
                 return summary_text.strip()
             # 模型未返回摘要时保留已有台账并以新片段尾部截断回退，保住可用的旧证据。
@@ -951,12 +953,13 @@ async def iter_agent_events(
             tool_schema_tokens, reserved_output_tokens = _request_overhead_parts(
                 config, tool_schemas, encoding_name
             )
-            async for event in window.prepare(
+            async with aclosing(window.prepare(
                 messages,
                 tool_schema_tokens=tool_schema_tokens,
                 reserved_output_tokens=reserved_output_tokens,
-            ):
-                yield event
+            )) as prepare_events:
+                async for event in prepare_events:
+                    yield event
             raw_msg_tokens = estimate_tokens(messages, encoding_name)
             calibrated_msg_tokens = max(1, round(raw_msg_tokens * window.calibration_ratio))
             calibrated_request_tokens = window.estimate_request_tokens(
@@ -977,16 +980,17 @@ async def iter_agent_events(
             turn_error = None
             turn_usage = None
             raw_prompt_estimate = raw_msg_tokens + tool_schema_tokens
-            async for event in _stream_turn(
+            async with aclosing(_stream_turn(
                 messages, config, round_number=round_number, tool_schemas=tool_schemas
-            ):
-                if event["type"] == "turn_complete":
-                    turn_message = event["message"]
-                    turn_usage = event.get("usage")
-                elif event["type"] == "turn_error":
-                    turn_error = event.get("message")
-                else:
-                    yield event
+            )) as turn_stream:
+                async for event in turn_stream:
+                    if event["type"] == "turn_complete":
+                        turn_message = event["message"]
+                        turn_usage = event.get("usage")
+                    elif event["type"] == "turn_error":
+                        turn_error = event.get("message")
+                    else:
+                        yield event
             if turn_error:
                 yield _history_state_event(messages, active_skills)
                 yield {"type": "error", "message": turn_error}
@@ -1167,16 +1171,13 @@ async def stream_agent(
     file_metadata: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> AsyncIterator[str]:
     """兼容旧调用方：将 iter_agent_events 的 dict 事件序列包装为 SSE 字符串。"""
-    events = iter_agent_events(
+    async with aclosing(iter_agent_events(
         file_ids,
         question,
         history,
         enabled_skills,
         reasoning_effort=reasoning_effort,
         file_metadata=file_metadata,
-    )
-    try:
+    )) as events:
         async for event in events:
             yield _sse(event)
-    finally:
-        await events.aclose()

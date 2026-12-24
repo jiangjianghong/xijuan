@@ -8,7 +8,7 @@ import copy
 import hashlib
 import inspect
 import json
-from contextlib import asynccontextmanager, suppress
+from contextlib import aclosing, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Awaitable, Callable
 
@@ -1265,13 +1265,37 @@ class ContextWindow:
             return {"type": "context_compact", "state": "cancelled", "task_id": self.sequence}
         return completed
 
+    @staticmethod
+    def _consume_cancelled_task(task: asyncio.Task[Any]) -> None:
+        if task.cancelled():
+            return
+        with suppress(BaseException):
+            task.exception()
+
     async def close(self) -> None:
-        if self.task is not None:
-            self.task.cancel()
-            with suppress(asyncio.CancelledError):
-                await self.task
-            self.task = None
-            self.plan = None
+        task = self.task
+        if task is None:
+            return
+        self.task = None
+        self.plan = None
+        task.cancel()
+        current = asyncio.current_task()
+        cancelling_before = current.cancelling() if current is not None else 0
+        try:
+            await task
+        except asyncio.CancelledError:
+            # 仅吞掉由本方法 cancel() 触发的子任务取消；若当前任务处于取消状态或并非子任务被取消则继续传播
+            if (
+                current is not None
+                and (current.cancelling() > cancelling_before or current.cancelling() > 0)
+            ) or not task.cancelled():
+                if not task.done():
+                    task.add_done_callback(self._consume_cancelled_task)
+                raise
+        except BaseException:
+            if not task.done():
+                task.add_done_callback(self._consume_cancelled_task)
+            raise
 
 
 async def compact_messages(

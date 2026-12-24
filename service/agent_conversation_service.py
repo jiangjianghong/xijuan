@@ -7,6 +7,8 @@ import json
 import os
 import re
 import socket
+import time
+from collections import OrderedDict
 from collections.abc import Sequence
 from datetime import datetime, timedelta
 from typing import Any, Callable
@@ -37,12 +39,23 @@ from utils.tokenizer import count_tokens, encoding_name_for
 
 TITLE_GENERATION_COUNTS = {1, 3, 5}
 FALLBACK_TITLE_LENGTH = 32
+TITLE_PROMPT_MAX_CHARS = 500
 MAX_FOLLOW_UP_QUESTIONS = 3
+SUGGESTION_NEG_CACHE_MAX_SIZE = 1024
+SUGGESTION_EMPTY_CACHE_TTL_SEC = 60.0
+SUGGESTION_ERROR_CACHE_TTL_SEC = 15.0
 DEFAULT_TURN_LOCK_TTL_SECONDS = 60
 INSTANCE_ID = f"{socket.gethostname()}:{os.getpid()}:{uuid4().hex[:8]}"
 _THINK_BLOCK_RE = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
 _CONVERSATION_TURN_LOCKS: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 _CONVERSATION_TURN_LOCKS_GUARD = asyncio.Lock()
+# Bug 51：追问生成进程内 single-flight 合并表（key=(conversation_id, turn_id)）
+_SUGGESTION_INFLIGHT: WeakValueDictionary[tuple[str, str], asyncio.Task[dict[str, Any] | None]] = (
+    WeakValueDictionary()
+)
+# Bug 51：追问生成有界负缓存：value=(monotonic_expires_at, status)
+# status="empty"（模型正常返回空数组，60s） | "transient_error"（瞬态异常，15s）
+_SUGGESTION_NEG_CACHE: OrderedDict[tuple[str, str], tuple[float, str]] = OrderedDict()
 
 
 def normalize_conversation_id(conversation_id: str) -> str:
@@ -673,17 +686,28 @@ async def update_conversation(
     title: str | None = None,
     title_was_provided: bool = False,
 ) -> dict[str, Any] | None:
-    """仅更新会话标题。"""
+    """仅更新会话标题；手动改名在同一 UPDATE 中原子置 title_edited=1 并递增 title_generation_count。"""
     cid = normalize_conversation_id(conversation_id)
+    now = datetime.now()
     async with get_session_factory()() as session:
+        values: dict[str, Any] = {"updated_at": now}
+        if title_was_provided:
+            values["title"] = re.sub(r"\s+", " ", (title or "")).strip()
+            values["title_edited"] = True
+            values["title_generation_count"] = (
+                func.coalesce(AgentConversation.title_generation_count, 0) + 1
+            )
+        result = await session.execute(
+            update(AgentConversation)
+            .where(AgentConversation.conversation_id == cid)
+            .values(**values)
+        )
+        if not (result.rowcount or 0):
+            return None
         row = await session.get(AgentConversation, cid)
+        await session.commit()
         if row is None:
             return None
-        if title_was_provided:
-            row.title = re.sub(r"\s+", " ", (title or "")).strip()
-            row.title_edited = True
-        row.updated_at = datetime.now()
-        await session.commit()
         return _conversation_payload(row)
 
 
@@ -798,12 +822,35 @@ def _apply_helper_extra_params(
         payload[key] = value
 
 
+def _truncate_title_questions(
+    questions: Sequence[str],
+    max_chars: int = TITLE_PROMPT_MAX_CHARS,
+) -> list[str]:
+    """截断标题生成输入：单条不超过 max_chars，多轮总计不超过 max_chars（超长时仅取首轮摘要）。"""
+    budget = max(1, int(max_chars))
+    result: list[str] = []
+    remaining = budget
+    for raw in questions:
+        text_value = str(raw or "")
+        if not text_value:
+            continue
+        if remaining <= 0:
+            break
+        clipped = text_value[: min(budget, remaining)]
+        result.append(clipped)
+        remaining -= len(clipped)
+    return result
+
+
 async def _request_title(questions: list[str]) -> str | None:
     config = get_config()
     agent_config, inherited_primary_extra = resolve_agent_helper_config(
         config.agent, getattr(config, "agent_helper", None)
     )
     if not agent_config.base_url.strip() or not agent_config.model.strip():
+        return None
+    truncated_questions = _truncate_title_questions(questions)
+    if not truncated_questions:
         return None
 
     headers = {"Content-Type": "application/json"}
@@ -821,7 +868,7 @@ async def _request_title(questions: list[str]) -> str | None:
             },
             {
                 "role": "user",
-                "content": json.dumps(questions, ensure_ascii=False),
+                "content": json.dumps(truncated_questions, ensure_ascii=False),
             },
         ],
         "temperature": 0.2,
@@ -871,7 +918,7 @@ async def _request_title(questions: list[str]) -> str | None:
 
 
 async def generate_title(conversation_id: str, question_count: int, questions: list[str]) -> str | None:
-    """标题生成失败时保留原标题；旧轮次完成不得覆盖新标题。"""
+    """标题生成失败时保留原标题；条件原子 UPDATE 防止并发覆盖手动改名或新代次。"""
     cid = normalize_conversation_id(conversation_id)
     try:
         async with get_session_factory()() as session:
@@ -882,20 +929,37 @@ async def generate_title(conversation_id: str, question_count: int, questions: l
                 or row.title_generation_count != question_count
             ):
                 return None
-        title = await _request_title(questions)
+        trimmed_questions = _truncate_title_questions(questions)
+        if not trimmed_questions:
+            return None
+        title = await _request_title(trimmed_questions)
         if not title:
             return None
         async with get_session_factory()() as session:
-            row = await session.get(AgentConversation, cid)
-            if (
-                row is None
-                or row.title_edited
-                or row.title_generation_count != question_count
-            ):
-                return None
-            row.title = title
-            row.updated_at = datetime.now()
+            # 显式保留 updated_at = updated_at，防止 MySQL ON UPDATE CURRENT_TIMESTAMP 误抬高排序
+            stmt = (
+                update(AgentConversation)
+                .where(
+                    AgentConversation.conversation_id == cid,
+                    AgentConversation.title_edited == False,  # noqa: E712
+                    AgentConversation.title_generation_count == question_count,
+                )
+                .values(
+                    title=title,
+                    title_generation_count=(
+                        func.coalesce(AgentConversation.title_generation_count, 0) + 1
+                    ),
+                    updated_at=AgentConversation.updated_at,
+                )
+            )
+            result = await session.execute(stmt)
             await session.commit()
+            if not (result.rowcount or 0):
+                logger.debug(
+                    "放弃写回自动生成标题（会话已手动改名或已被新代次更新） conversation_id={} expected_count={}",
+                    cid, question_count,
+                )
+                return None
         return title
     except asyncio.CancelledError:
         raise
@@ -1133,11 +1197,157 @@ async def _request_follow_up_questions(
     return _parse_follow_up_questions(content, last_question=question)
 
 
+def _get_suggestion_neg_cache(key: tuple[str, str]) -> str | None:
+    """读取追问负缓存；返回 'empty' | 'transient_error' 或 None。"""
+    entry = _SUGGESTION_NEG_CACHE.get(key)
+    if entry is None:
+        return None
+    expires_at, status = entry
+    if time.monotonic() >= expires_at:
+        _SUGGESTION_NEG_CACHE.pop(key, None)
+        return None
+    _SUGGESTION_NEG_CACHE.move_to_end(key)
+    return status
+
+
+def _set_suggestion_neg_cache(key: tuple[str, str], status: str) -> None:
+    """写入有界负缓存（max=1024）：空结果冷却 60s，瞬态异常短冷却 15s。"""
+    ttl = (
+        SUGGESTION_EMPTY_CACHE_TTL_SEC
+        if status == "empty"
+        else SUGGESTION_ERROR_CACHE_TTL_SEC
+    )
+    now = time.monotonic()
+    _SUGGESTION_NEG_CACHE[key] = (now + ttl, status)
+    _SUGGESTION_NEG_CACHE.move_to_end(key)
+    if len(_SUGGESTION_NEG_CACHE) > SUGGESTION_NEG_CACHE_MAX_SIZE:
+        expired_keys = [
+            cache_key
+            for cache_key, (expires_at, _status) in _SUGGESTION_NEG_CACHE.items()
+            if now >= expires_at
+        ]
+        for cache_key in expired_keys:
+            _SUGGESTION_NEG_CACHE.pop(cache_key, None)
+    while len(_SUGGESTION_NEG_CACHE) > SUGGESTION_NEG_CACHE_MAX_SIZE:
+        _SUGGESTION_NEG_CACHE.popitem(last=False)
+
+
+def _consume_suggestion_task(
+    key: tuple[str, str],
+    task: asyncio.Task[dict[str, Any] | None],
+) -> None:
+    """清理已完成单飞任务并消费异常，避免无人等待的 Task 告警。"""
+    if _SUGGESTION_INFLIGHT.get(key) is task:
+        _SUGGESTION_INFLIGHT.pop(key, None)
+    if task.cancelled():
+        return
+    try:
+        exc = task.exception()
+    except asyncio.CancelledError:
+        return
+    if exc is not None:
+        logger.warning(
+            "智能体推荐追问单飞任务异常退出 conversation_id={} turn_id={} error={!r}",
+            key[0], key[1], exc,
+        )
+
+
+async def _compute_and_persist_suggestions(
+    cid: str,
+    target_turn_id: str,
+    question: str,
+    answer: str,
+    file_names: list[str],
+    active_skills: list[str],
+) -> dict[str, Any] | None:
+    """单飞任务体：调用 LLM 并原子持久化，区分空结果（60s）与瞬态失败（15s）。"""
+    key = (cid, target_turn_id)
+    try:
+        questions = await _request_follow_up_questions(
+            question, answer, file_names, active_skills,
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        _set_suggestion_neg_cache(key, "transient_error")
+        logger.warning(
+            "智能体推荐问题生成失败 conversation_id={} turn_id={} status=transient_error cooldown={}s error={!r}",
+            cid, target_turn_id, SUGGESTION_ERROR_CACHE_TTL_SEC, exc,
+        )
+        return {"turn_id": target_turn_id, "questions": [], "status": "transient_error"}
+
+    if not questions:
+        _set_suggestion_neg_cache(key, "empty")
+        logger.info(
+            "智能体推荐问题返回空结果 conversation_id={} turn_id={} status=empty cooldown={}s",
+            cid, target_turn_id, SUGGESTION_EMPTY_CACHE_TTL_SEC,
+        )
+        return {"turn_id": target_turn_id, "questions": [], "status": "empty"}
+
+    try:
+        async with get_session_factory()() as session:
+            row = (
+                await session.execute(
+                    select(AgentConversation)
+                    .where(AgentConversation.conversation_id == cid)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if row is None:
+                return None
+            existing = (
+                await session.execute(
+                    select(AgentConversationEvent)
+                    .where(
+                        AgentConversationEvent.conversation_id == cid,
+                        AgentConversationEvent.turn_id == target_turn_id,
+                        AgentConversationEvent.event_type == "suggested_questions",
+                    )
+                    .order_by(AgentConversationEvent.event_id.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if existing is not None:
+                payload = existing.payload if isinstance(existing.payload, dict) else {}
+                saved = payload.get("questions")
+                if isinstance(saved, list):
+                    cleaned = [
+                        str(item).strip()
+                        for item in saved
+                        if isinstance(item, str) and item.strip()
+                    ]
+                    _SUGGESTION_NEG_CACHE.pop(key, None)
+                    return {"turn_id": target_turn_id, "questions": cleaned[:MAX_FOLLOW_UP_QUESTIONS]}
+
+            now = datetime.now()
+            session.add(AgentConversationEvent(
+                conversation_id=cid,
+                turn_id=target_turn_id,
+                event_type="suggested_questions",
+                payload={"questions": questions},
+                created_at=now,
+            ))
+            row.updated_at = now
+            await session.commit()
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        _set_suggestion_neg_cache(key, "transient_error")
+        logger.warning(
+            "智能体推荐问题持久化失败 conversation_id={} turn_id={} status=transient_error cooldown={}s error={!r}",
+            cid, target_turn_id, SUGGESTION_ERROR_CACHE_TTL_SEC, exc,
+        )
+        return {"turn_id": target_turn_id, "questions": [], "status": "transient_error"}
+
+    _SUGGESTION_NEG_CACHE.pop(key, None)
+    return {"turn_id": target_turn_id, "questions": questions}
+
+
 async def generate_follow_up_questions(
     conversation_id: str,
     turn_id: str | None = None,
 ) -> dict[str, Any] | None:
-    """为已完成的研究轮次生成并持久化推荐追问；同一轮次幂等复用已保存结果。"""
+    """为已完成的研究轮次生成并持久化推荐追问；支持 single-flight 合并与区分原因的有界负缓存。"""
     cid = normalize_conversation_id(conversation_id)
     async with get_session_factory()() as session:
         row = await session.get(AgentConversation, cid)
@@ -1170,64 +1380,31 @@ async def generate_follow_up_questions(
             saved = payload.get("questions")
             if isinstance(saved, list):
                 cleaned = [str(item).strip() for item in saved if isinstance(item, str) and item.strip()]
+                _SUGGESTION_NEG_CACHE.pop((cid, target_turn_id), None)
                 return {"turn_id": target_turn_id, "questions": cleaned[:MAX_FOLLOW_UP_QUESTIONS]}
 
     question, answer, file_names, active_skills = _extract_turn_context(events, target_turn_id)
     if not answer.strip():
         return {"turn_id": target_turn_id, "questions": []}
 
-    try:
-        questions = await _request_follow_up_questions(question, answer, file_names, active_skills)
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:
-        logger.warning(
-            "智能体推荐问题生成失败 conversation_id={} turn_id={} error={!r}",
-            conversation_id, target_turn_id, exc,
+    key = (cid, target_turn_id)
+    # 同步无 await 区间内完成负缓存检查与 single-flight 任务登记，保证事件循环内原子
+    task = _SUGGESTION_INFLIGHT.get(key)
+    if task is None or task.done():
+        cached_status = _get_suggestion_neg_cache(key)
+        if cached_status is not None:
+            logger.debug(
+                "智能体推荐问题命中负缓存 conversation_id={} turn_id={} status={}",
+                cid, target_turn_id, cached_status,
+            )
+            return {"turn_id": target_turn_id, "questions": [], "status": cached_status}
+        task = asyncio.create_task(
+            _compute_and_persist_suggestions(
+                cid, target_turn_id, question, answer, file_names, active_skills,
+            )
         )
-        return {"turn_id": target_turn_id, "questions": []}
+        _SUGGESTION_INFLIGHT[key] = task
+        task.add_done_callback(lambda done_task, cache_key=key: _consume_suggestion_task(cache_key, done_task))
 
-    if not questions:
-        return {"turn_id": target_turn_id, "questions": []}
-
-    async with get_session_factory()() as session:
-        row = (
-            await session.execute(
-                select(AgentConversation)
-                .where(AgentConversation.conversation_id == cid)
-                .with_for_update()
-            )
-        ).scalar_one_or_none()
-        if row is None:
-            return None
-        existing = (
-            await session.execute(
-                select(AgentConversationEvent)
-                .where(
-                    AgentConversationEvent.conversation_id == cid,
-                    AgentConversationEvent.turn_id == target_turn_id,
-                    AgentConversationEvent.event_type == "suggested_questions",
-                )
-                .order_by(AgentConversationEvent.event_id.desc())
-                .limit(1)
-            )
-        ).scalar_one_or_none()
-        if existing is not None:
-            payload = existing.payload if isinstance(existing.payload, dict) else {}
-            saved = payload.get("questions")
-            if isinstance(saved, list):
-                cleaned = [str(item).strip() for item in saved if isinstance(item, str) and item.strip()]
-                return {"turn_id": target_turn_id, "questions": cleaned[:MAX_FOLLOW_UP_QUESTIONS]}
-
-        now = datetime.now()
-        session.add(AgentConversationEvent(
-            conversation_id=cid,
-            turn_id=target_turn_id,
-            event_type="suggested_questions",
-            payload={"questions": questions},
-            created_at=now,
-        ))
-        row.updated_at = now
-        await session.commit()
-
-    return {"turn_id": target_turn_id, "questions": questions}
+    # 使用 shield 避免单个等待者断连取消其余并发请求共享的 single-flight 任务
+    return await asyncio.shield(task)

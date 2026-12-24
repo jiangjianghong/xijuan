@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import time
 from pathlib import Path
@@ -33,7 +34,9 @@ from service import agent_conversation_service as conversation_service
 router = APIRouter(prefix="/agent", tags=["智能体工作台"])
 _PAGE = Path(__file__).resolve().parent / "ui" / "agent.html"
 _DEFAULT_STREAM_AGENT = stream_agent
-_FINALIZE_TIMEOUT_SECONDS = 10.0
+CANCEL_CLEANUP_TIMEOUT_SEC = 3.0
+_TITLE_CANCEL_TIMEOUT_SEC = 1.0
+_FINALIZE_TIMEOUT_SECONDS = CANCEL_CLEANUP_TIMEOUT_SEC
 _LEASE_RELEASE_TIMEOUT_SECONDS = 5.0
 _SSE_QUEUE_MAXSIZE = 256
 _SLOW_CLIENT_PUT_TIMEOUT_SECONDS = 5.0
@@ -41,6 +44,54 @@ _SLOW_CLIENT_MAX_CONSECUTIVE_TIMEOUTS = 3
 _CLIENT_SEND_TIMEOUT_SECONDS = 15.0
 _DELTA_EVENT_TYPES = frozenset({"thinking", "token", "tool_call_delta"})
 _STREAM_EOF = object()
+# Bug 51：登记主回答完成后脱钩后台运行的标题任务，供 lifespan shutdown 统一 cancel/drain
+_BACKGROUND_TITLE_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def _consume_task_result(task: asyncio.Task[Any]) -> None:
+    """消费后台/超时取消任务的异常，避免 Task exception was never retrieved 告警。"""
+    if task.cancelled():
+        return
+    try:
+        exc = task.exception()
+    except asyncio.CancelledError:
+        return
+    if exc is not None:
+        logger.warning("智能体后台任务异常退出: task={}, error={!r}", task.get_name(), exc)
+
+
+def _track_background_title_task(task: asyncio.Task[Any]) -> None:
+    """登记标题生成任务，完成时自动移除并消费异常。"""
+    _BACKGROUND_TITLE_TASKS.add(task)
+
+    def _on_done(done_task: asyncio.Task[Any]) -> None:
+        _BACKGROUND_TITLE_TASKS.discard(done_task)
+        if done_task.cancelled():
+            return
+        try:
+            exc = done_task.exception()
+        except asyncio.CancelledError:
+            return
+        if exc is not None:
+            logger.warning("智能体后台标题任务异常退出: error={!r}", exc)
+
+    task.add_done_callback(_on_done)
+
+
+async def shutdown_background_title_tasks(timeout: float = 2.0) -> None:
+    """停机阶段统一取消并收敛后台标题生成任务。"""
+    tasks = [task for task in list(_BACKGROUND_TITLE_TASKS) if not task.done()]
+    if not tasks:
+        _BACKGROUND_TITLE_TASKS.clear()
+        return
+    for task in tasks:
+        task.cancel()
+    _done, pending = await asyncio.wait(tasks, timeout=max(0.1, float(timeout)))
+    if pending:
+        logger.warning(
+            "智能体后台标题任务在 {}s 停机超时内未退出: count={}",
+            timeout, len(pending),
+        )
 
 
 class DeltaEventBuffer:
@@ -176,16 +227,21 @@ class AgentStreamingResponse(StreamingResponse):
         try:
             await super().stream_response(_timed_send)
         except BaseException:
-            # 首帧或任意发送异常（含非 OSError/CancelledError）均须使用 shielded 超时收尾并释放租约
-            with anyio.move_on_after(_FINALIZE_TIMEOUT_SECONDS, shield=True):
+            # 首帧或任意发送异常（含非 OSError/CancelledError）均须在 3.0s shielded 超时内完成关流，
+            # 严格在其完成或超时后再执行兜底 finalize 与租约释放。
+            with anyio.move_on_after(CANCEL_CLEANUP_TIMEOUT_SEC, shield=True) as cleanup_scope:
                 close = getattr(self.body_iterator, "aclose", None)
                 if close is not None:
                     try:
                         await close()
                     except BaseException:
                         pass
-            with anyio.move_on_after(_FINALIZE_TIMEOUT_SECONDS + _LEASE_RELEASE_TIMEOUT_SECONDS, shield=True):
-                await self._finalize()
+            if cleanup_scope.cancelled_caught:
+                logger.warning(
+                    "智能体 SSE 断连关闭流在 {}s 内超时，继续执行收尾兜底与租约释放",
+                    CANCEL_CLEANUP_TIMEOUT_SEC,
+                )
+            await self._finalize()
             raise
 
 
@@ -608,6 +664,9 @@ async def run_agent_stream(payload: AgentRunRequest):
     stream_task: asyncio.Task[Any] | None = None
     producer_task: asyncio.Task[Any] | None = None
     flush_timer_task: asyncio.Task[Any] | None = None
+    title_task: asyncio.Task[str | None] | None = None
+    title_task_detached = False
+    cleanup_attempted = False
     lease_lost = False
     slow_client_aborted = False
     slow_abort_event = asyncio.Event()
@@ -830,12 +889,19 @@ async def run_agent_stream(payload: AgentRunRequest):
             logger.warning("智能体取消终态保存失败 conversation_id={} error={}", conversation["conversation_id"], exc)
         await touch_updated_at_once()
 
+    async def _run_title_generation() -> str | None:
+        async with token_usage_scope("agent_title"):
+            return await conversation_service.generate_title(
+                conversation["conversation_id"],
+                conversation["question_count"],
+                conversation["title_questions"],
+            )
+
     async def _produce_events() -> None:
         nonlocal safe_model_state, state_persisted, slow_client_aborted
         nonlocal user_message_persisted, turn_terminal_persisted, stream_aborted
-        nonlocal persistence_failure
+        nonlocal persistence_failure, title_task, title_task_detached
         started_at = time.monotonic()
-        title_task = None
         title_value = None
         conversation_id = conversation["conversation_id"]
         agent_stream = None
@@ -856,18 +922,16 @@ async def run_agent_stream(payload: AgentRunRequest):
             })):
                 return
 
-            if conversation["generate_title"]:
-                title_task = asyncio.create_task(
-                    conversation_service.generate_title(
-                        conversation_id,
-                        conversation["question_count"],
-                        conversation["title_questions"],
-                    )
-                )
-
             terminal_event: dict[str, Any] | None = None
             try:
                 async with token_usage_scope("agent_run") as usage:
+                    # Bug 51：在 token_usage_scope 内创建 title_task，继承 agent_run 账单并登记供停机收敛
+                    if conversation["generate_title"]:
+                        title_task = asyncio.create_task(
+                            _run_title_generation(),
+                            name=f"agent-title-{conversation_id[:8]}",
+                        )
+                        _track_background_title_task(title_task)
                     try:
                         # 生产路径直接消费 dict 事件消除内部重复 JSON 编解码；
                         # 若测试 monkeypatch 了 router.stream_agent，则兼容走旧入口。
@@ -888,80 +952,81 @@ async def run_agent_stream(payload: AgentRunRequest):
                                 if payload.reasoning_effort is not None
                                 else stream_agent(file_ids, question, messages, enabled_skills)
                             )
-                        async for raw_item in agent_stream:
-                            if persistence_failure is not None:
-                                break
-                            event = raw_item if isinstance(raw_item, dict) else _parse_sse_event(raw_item)
-                            if event is None or not isinstance(event.get("type"), str):
-                                continue
-                            event_type = event["type"]
-
-                            if event_type in _DELTA_EVENT_TYPES:
-                                # 实时立即转发 SSE 保持打字机体验；DB 侧按 300ms / 2KB 连续聚合批量落库
-                                delta_payload = {
-                                    key: value for key, value in event.items() if key != "type"
-                                }
-                                delta_buffer.add(event_type, delta_payload)
-                                if not await enqueue_sse(_sse(event)):
+                        async with contextlib.aclosing(agent_stream) as active_stream:
+                            async for raw_item in active_stream:
+                                if persistence_failure is not None:
                                     break
-                                # 让出一次调度机会，确保消费者及时把已入队的 delta 实时推送给前端
-                                await asyncio.sleep(0)
-                                if delta_buffer.should_flush():
-                                    if not await flush_deltas():
+                                event = raw_item if isinstance(raw_item, dict) else _parse_sse_event(raw_item)
+                                if event is None or not isinstance(event.get("type"), str):
+                                    continue
+                                event_type = event["type"]
+
+                                if event_type in _DELTA_EVENT_TYPES:
+                                    # 实时立即转发 SSE 保持打字机体验；DB 侧按 300ms / 2KB 连续聚合批量落库
+                                    delta_payload = {
+                                        key: value for key, value in event.items() if key != "type"
+                                    }
+                                    delta_buffer.add(event_type, delta_payload)
+                                    if not await enqueue_sse(_sse(event)):
                                         break
-                                else:
-                                    ensure_flush_timer()
-                                continue
+                                    # 让出一次调度机会，确保消费者及时把已入队的 delta 实时推送给前端
+                                    await asyncio.sleep(0)
+                                    if delta_buffer.should_flush():
+                                        if not await flush_deltas():
+                                            break
+                                    else:
+                                        ensure_flush_timer()
+                                    continue
 
-                            # 非 delta 关键事件前必须先将已有缓冲 delta 批量落库保证严格时序
-                            if not await flush_deltas():
-                                break
+                                # 非 delta 关键事件前必须先将已有缓冲 delta 批量落库保证严格时序
+                                if not await flush_deltas():
+                                    break
 
-                            if event_type == "history_state":
-                                model_payload = {
-                                    "messages": event.get("messages") if isinstance(event.get("messages"), list) else [],
-                                    "enabled_skills": event.get("enabled_skills") if isinstance(event.get("enabled_skills"), list) else [],
-                                }
+                                if event_type == "history_state":
+                                    model_payload = {
+                                        "messages": event.get("messages") if isinstance(event.get("messages"), list) else [],
+                                        "enabled_skills": event.get("enabled_skills") if isinstance(event.get("enabled_skills"), list) else [],
+                                    }
+                                    try:
+                                        await conversation_service.append_event(
+                                            conversation_id,
+                                            conversation["turn_id"],
+                                            "model_state",
+                                            model_payload,
+                                        )
+                                    except Exception as exc:
+                                        persistence_failure = exc
+                                        break
+                                    safe_model_state = model_payload
+                                    state_persisted = True
+                                    continue
+                                if event_type in {"done", "error"}:
+                                    terminal_event = event
+                                    continue
+
                                 try:
+                                    public_event = await _replace_image_data_urls(
+                                        conversation_id, conversation["turn_id"], event,
+                                    )
                                     await conversation_service.append_event(
                                         conversation_id,
                                         conversation["turn_id"],
-                                        "model_state",
-                                        model_payload,
+                                        event_type,
+                                        {key: value for key, value in public_event.items() if key != "type"},
                                     )
                                 except Exception as exc:
                                     persistence_failure = exc
                                     break
-                                safe_model_state = model_payload
-                                state_persisted = True
-                                continue
-                            if event_type in {"done", "error"}:
-                                terminal_event = event
-                                continue
-
-                            try:
-                                public_event = await _replace_image_data_urls(
-                                    conversation_id, conversation["turn_id"], event,
-                                )
-                                await conversation_service.append_event(
-                                    conversation_id,
-                                    conversation["turn_id"],
-                                    event_type,
-                                    {key: value for key, value in public_event.items() if key != "type"},
-                                )
-                            except Exception as exc:
-                                persistence_failure = exc
-                                break
-                            if event_type == "skill_activated":
-                                snapshot = event.get("skill")
-                                if isinstance(snapshot, dict) and not any(
-                                    item.get("name") == snapshot.get("name")
-                                    for item in enabled_skill_snapshots
-                                    if isinstance(item, dict)
-                                ):
-                                    enabled_skill_snapshots.append(snapshot)
-                            if not await enqueue_sse(_sse(public_event)):
-                                break
+                                if event_type == "skill_activated":
+                                    snapshot = event.get("skill")
+                                    if isinstance(snapshot, dict) and not any(
+                                        item.get("name") == snapshot.get("name")
+                                        for item in enabled_skill_snapshots
+                                        if isinstance(item, dict)
+                                    ):
+                                        enabled_skill_snapshots.append(snapshot)
+                                if not await enqueue_sse(_sse(public_event)):
+                                    break
                     except asyncio.CancelledError:
                         # 定时 flush 失败主动取消 producer 时，转为持久化错误收尾而非静默取消
                         if persistence_failure is None:
@@ -970,19 +1035,9 @@ async def run_agent_stream(payload: AgentRunRequest):
                         logger.exception("智能体 SSE 流处理中断 conversation_id={}", conversation_id)
                         terminal_event = {"type": "error", "message": str(exc)[:1000]}
                     finally:
-                        if agent_stream is not None:
-                            close = getattr(agent_stream, "aclose", None)
-                            if close is not None:
-                                with anyio.move_on_after(_FINALIZE_TIMEOUT_SECONDS, shield=True):
-                                    try:
-                                        await close()
-                                    except BaseException:
-                                        pass
-                            agent_stream = None
+                        agent_stream = None
 
                     if slow_client_aborted:
-                        if title_task is not None and not title_task.done():
-                            title_task.cancel()
                         return
 
                     await stop_flush_timer()
@@ -1017,8 +1072,6 @@ async def run_agent_stream(payload: AgentRunRequest):
                 if persistence_failure is not None:
                     stream_aborted = True
                     logger.warning("智能体历史持久化失败 conversation_id={} error={}", conversation_id, persistence_failure)
-                    if title_task is not None and not title_task.done():
-                        title_task.cancel()
                     await enqueue_sse(_sse({"type": "persistence_error", "message": "研究记录未能完整保存，本轮已停止。"}))
                     return
 
@@ -1029,9 +1082,12 @@ async def run_agent_stream(payload: AgentRunRequest):
                 terminal_event["token_usage"] = usage_snapshot
                 terminal_event["duration_ms"] = max(0, round((time.monotonic() - started_at) * 1000))
 
-                if title_task is not None:
+                # Bug 51：不阻塞 done 与租约释放；仅当标题已生成完毕时同步下发，未完成则待终态落库后脱钩后台运行
+                if title_task is not None and title_task.done():
                     try:
-                        title_value = await title_task
+                        title_value = title_task.result()
+                    except asyncio.CancelledError:
+                        title_value = None
                     except Exception as exc:
                         logger.warning("智能体标题任务失败 conversation_id={} error={}", conversation_id, exc)
                 if title_value:
@@ -1055,16 +1111,24 @@ async def run_agent_stream(payload: AgentRunRequest):
                     await enqueue_sse(_sse({"type": "persistence_error", "message": "研究终态未能保存，本轮不能标记为完成。"}))
                     return
                 turn_terminal_persisted = True
+                if title_task is not None and not title_task.done():
+                    title_task_detached = True
+                    logger.debug(
+                        "智能体主回答已落库但标题仍在生成，脱钩后台继续运行 conversation_id={} turn_id={}",
+                        conversation_id, conversation["turn_id"],
+                    )
                 await touch_updated_at_once()
                 await enqueue_sse(_sse(terminal_event))
             except asyncio.CancelledError:
-                if title_task is not None and not title_task.done():
-                    title_task.cancel()
                 raise
         finally:
             await stop_flush_timer()
-            if title_task is not None and not title_task.done():
-                title_task.cancel()
+            # 覆盖正常结束、CancelledError 与 GeneratorExit：非脱钩未完成标题任务立即取消并有界收敛
+            if title_task is not None and not title_task_detached:
+                if not title_task.done():
+                    title_task.cancel()
+                with anyio.move_on_after(_TITLE_CANCEL_TIMEOUT_SEC, shield=True):
+                    await asyncio.gather(title_task, return_exceptions=True)
             if slow_client_aborted:
                 # 慢客户端场景：先落库残留 delta/cancelled 并释放租约，再通知消费端退出（绝不误取消调用方任务）
                 await finalize_response(persist_cancel=True)
@@ -1076,12 +1140,22 @@ async def run_agent_stream(payload: AgentRunRequest):
             else:
                 await enqueue_sse(_STREAM_EOF)
 
+    async def _run_cancel_cleanup(*, persist_cancel: bool) -> None:
+        if heartbeat_task is not None and not heartbeat_task.done():
+            await stop_heartbeat()
+        await stop_flush_timer()
+        if not lease_lost and not stream_aborted and delta_buffer.has_pending:
+            await flush_deltas()
+        if persist_cancel and not lease_lost:
+            await persist_cancelled_turn()
+
     async def event_stream():
-        nonlocal stream_task, producer_task
+        nonlocal stream_task, producer_task, cleanup_attempted
         stream_task = asyncio.current_task()
         if lease_lost:
             return
         producer_task = asyncio.create_task(_produce_events())
+        producer_task.add_done_callback(_consume_task_result)
         stream_finished = False
         try:
             while True:
@@ -1102,27 +1176,47 @@ async def run_agent_stream(payload: AgentRunRequest):
                 return
             raise
         finally:
-            # 先停止生产者（关闭上游模型释放槽位且确保不再并发操作缓冲），再刷盘/落库取消事件，最后释放租约
-            if producer_task is not None and not producer_task.done():
-                producer_task.cancel()
-            if producer_task is not None:
-                with anyio.move_on_after(_FINALIZE_TIMEOUT_SECONDS, shield=True):
-                    await asyncio.gather(producer_task, return_exceptions=True)
-            await finalize_response(persist_cancel=not stream_finished)
+            cleanup_attempted = True
+            try:
+                with anyio.move_on_after(CANCEL_CLEANUP_TIMEOUT_SEC, shield=True) as cleanup_scope:
+                    # 同一 shield + 3.0s 保护块：先关上游流（source.aclose）并收敛标题任务，再刷盘与落库取消终态
+                    if producer_task is not None and not producer_task.done():
+                        producer_task.cancel()
+                    if producer_task is not None:
+                        await asyncio.gather(producer_task, return_exceptions=True)
+                    if title_task is not None and not title_task.done() and not title_task_detached:
+                        title_task.cancel()
+                        with anyio.move_on_after(_TITLE_CANCEL_TIMEOUT_SEC):
+                            await asyncio.gather(title_task, return_exceptions=True)
+                    await _run_cancel_cleanup(persist_cancel=not stream_finished)
+                if cleanup_scope.cancelled_caught:
+                    if title_task is not None and not title_task.done() and not title_task_detached:
+                        title_task.cancel()
+                    logger.warning(
+                        "智能体断连关流与取消收尾在 {}s 内超时，继续释放租约 conversation_id={} turn_id={}",
+                        CANCEL_CLEANUP_TIMEOUT_SEC,
+                        conversation["conversation_id"],
+                        turn_id,
+                    )
+            finally:
+                # 严格在 source.aclose() + flush + persist_cancelled_turn() 完成或超时后再释放租约
+                with anyio.move_on_after(_LEASE_RELEASE_TIMEOUT_SECONDS, shield=True):
+                    await release_turn_lease_safe()
 
     async def finalize_response(*, persist_cancel: bool = True) -> None:
-        if heartbeat_task is not None and not heartbeat_task.done():
-            with anyio.move_on_after(2.0, shield=True):
-                await stop_heartbeat()
-        with anyio.move_on_after(2.0, shield=True):
-            await stop_flush_timer()
+        nonlocal cleanup_attempted
         try:
-            if not lease_lost and not stream_aborted and delta_buffer.has_pending:
-                with anyio.move_on_after(_FINALIZE_TIMEOUT_SECONDS, shield=True):
-                    await flush_deltas()
-            if persist_cancel and not lease_lost:
-                with anyio.move_on_after(_FINALIZE_TIMEOUT_SECONDS, shield=True):
-                    await persist_cancelled_turn()
+            if not cleanup_attempted:
+                cleanup_attempted = True
+                with anyio.move_on_after(CANCEL_CLEANUP_TIMEOUT_SEC, shield=True) as cleanup_scope:
+                    await _run_cancel_cleanup(persist_cancel=persist_cancel)
+                if cleanup_scope.cancelled_caught:
+                    logger.warning(
+                        "智能体兜底收尾在 {}s 内超时，继续释放租约 conversation_id={} turn_id={}",
+                        CANCEL_CLEANUP_TIMEOUT_SEC,
+                        conversation["conversation_id"],
+                        turn_id,
+                    )
         finally:
             with anyio.move_on_after(_LEASE_RELEASE_TIMEOUT_SECONDS, shield=True):
                 await release_turn_lease_safe()

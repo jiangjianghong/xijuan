@@ -31,6 +31,7 @@ from utils.pdf_process_pool import shutdown_pdf_pool
 from utils.auth_middleware import AuthMiddleware
 from service.access_control_service import AccessControlService
 from utils.openapi_enrich import enrich, get_version
+from xijuan_agent.router import shutdown_background_title_tasks
 
 import logs  # noqa: F401  初始化日志配置
 from logs import log_context
@@ -147,6 +148,10 @@ async def lifespan(app: FastAPI):
             if pending:
                 pending_names = ", ".join(task.get_name() for task in pending)
                 logger.warning("后台任务在 10s 关闭超时内未退出: {}", pending_names)
+        try:
+            await shutdown_background_title_tasks(timeout=2.0)
+        except Exception as exc:
+            logger.warning("关闭智能体后台标题任务异常: {}", exc)
         try:
             shutdown_pdf_pool()
         except Exception as exc:
