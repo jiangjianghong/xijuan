@@ -231,8 +231,9 @@ async def test_append_event_returns_ordered_envelopes_and_updates_activity_time(
             return fixed_at
 
     monkeypatch.setattr(store, "datetime", FixedDateTime)
+    initial_updated_at = datetime(2020, 1, 1, 0, 0)
     await _seed_conversation(
-        conversation_db, "event-order", datetime(2020, 1, 1, 0, 0),
+        conversation_db, "event-order", initial_updated_at,
     )
 
     first = await store.append_event(
@@ -252,6 +253,11 @@ async def test_append_event_returns_ordered_envelopes_and_updates_activity_time(
     assert [event["event_id"] for event in detail["history"]] == [
         first["event_id"], second["event_id"],
     ]
+    # Bug 49：append_event 不再逐条 UPDATE updated_at，改由轮末 touch_conversation_updated_at 更新
+    async with conversation_db() as session:
+        row = await session.get(AgentConversation, "event-order")
+        assert row.updated_at == initial_updated_at
+    await store.touch_conversation_updated_at("event-order")
     async with conversation_db() as session:
         row = await session.get(AgentConversation, "event-order")
         assert row.updated_at == fixed_at
@@ -669,12 +675,35 @@ async def test_agent_stream_restores_server_state_and_persists_public_events_bef
     ))
 
     output = []
+    streamed_thinking = []
+    streamed_tokens = []
     async for chunk in response.body_iterator:
         output.append(chunk)
         event = router_module._parse_sse_event(chunk)
-        if event and event["type"] not in {"conversation", "conversation_title"}:
-            detail = await store.get_conversation(turn["conversation_id"])
-            assert any(item["type"] == event["type"] for item in detail["history"])
+        if not event or event["type"] in {"conversation", "conversation_title"}:
+            continue
+        if event["type"] == "thinking":
+            streamed_thinking.append(event["text"])
+            continue
+        if event["type"] == "token":
+            streamed_tokens.append(event["text"])
+            continue
+        # Bug 49：delta 实时转发 SSE，在非 delta 关键事件或终态前必须已完成批量落库且内容一致
+        detail = await store.get_conversation(turn["conversation_id"])
+        assert any(item["type"] == event["type"] for item in detail["history"])
+        if event["type"] == "tool_call":
+            saved_thinking = "".join(
+                item["payload"].get("text", "")
+                for item in detail["history"]
+                if item["type"] == "thinking"
+            )
+            saved_tokens = "".join(
+                item["payload"].get("text", "")
+                for item in detail["history"]
+                if item["type"] == "token"
+            )
+            assert saved_thinking == "".join(streamed_thinking)
+            assert saved_tokens == "".join(streamed_tokens)
 
     public_events = [router_module._parse_sse_event(chunk) for chunk in output]
     public_events = [event for event in public_events if event]
@@ -946,7 +975,7 @@ async def test_agent_stream_disconnect_persists_cancelled_turn(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failed_write", ["event", "attachment", "terminal"])
+@pytest.mark.parametrize("failed_write", ["event", "batch_delta", "attachment", "terminal"])
 async def test_agent_stream_persistence_failure_never_sends_successful_done(
     conversation_db, monkeypatch, failed_write,
 ):
@@ -982,15 +1011,24 @@ async def test_agent_stream_persistence_failure_never_sends_successful_done(
         original_append_event = store.append_event
 
         async def fake_stream(*_args):
-            yield 'data: {"type":"token","text":"not persisted"}\n\n'
+            yield 'data: {"type":"tool_call","tool_call_id":"c1","name":"search_bm25","arguments":{}}\n\n'
             yield 'data: {"type":"done"}\n\n'
 
         async def fail_append_event(conversation_id, turn_id, event_type, event_payload):
-            if event_type == "token":
+            if event_type == "tool_call":
                 raise OSError("database unavailable")
             return await original_append_event(conversation_id, turn_id, event_type, event_payload)
 
         monkeypatch.setattr(store, "append_event", fail_append_event)
+    elif failed_write == "batch_delta":
+        async def fake_stream(*_args):
+            yield 'data: {"type":"token","text":"not persisted"}\n\n'
+            yield 'data: {"type":"done"}\n\n'
+
+        async def fail_append_events_batch(*_args, **_kwargs):
+            raise OSError("database unavailable")
+
+        monkeypatch.setattr(store, "append_events_batch", fail_append_events_batch)
     elif failed_write == "terminal":
         original_append_event = store.append_event
 

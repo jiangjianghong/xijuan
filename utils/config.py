@@ -382,6 +382,10 @@ class AgentConfig(BaseModel):
     # Bug 48：Agent 会话跨实例租约 TTL 与全库最大活跃会话上限（支持热配置）
     turn_lock_ttl_seconds: int = Field(60, ge=20, le=300)
     max_active_sessions: int = Field(20, ge=1, le=500)
+    # Bug 49：整流总超时与流式 delta 批量落库聚合阈值（支持热配置）
+    stream_total_timeout_seconds: int = Field(300, ge=30, le=1800)
+    event_flush_interval_ms: int = Field(300, ge=50, le=2000)
+    event_flush_max_chars: int = Field(2048, ge=256, le=16384)
     extra_params: Dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("extra_params", mode="before")
@@ -487,6 +491,9 @@ class RerankConfig(BaseModel):
 
 class ConcurrencyConfig(BaseModel):
     global_llm: int = Field(16, ge=1)
+    # Bug 49：Agent 主流与辅助子池（标题/追问/L3 摘要），防止挤占管线 global_llm
+    global_agent: int = Field(8, ge=1)
+    global_agent_helper: int = Field(4, ge=1)
     global_embedding: int = Field(8, ge=1)
     global_vl: int = Field(8, ge=1)
     global_rerank: int = Field(8, ge=1)

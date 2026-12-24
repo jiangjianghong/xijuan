@@ -21,6 +21,12 @@ TASK_POOL_NAMES = frozenset({
     "task_embedding",
 })
 
+# Bug 49：Agent 专属全局子池（严格单向获取偏序：global_agent / global_agent_helper -> global_llm）
+AGENT_POOL_NAMES = frozenset({
+    "global_agent",
+    "global_agent_helper",
+})
+
 _limiters: dict[tuple[int, str], "ObservableLimiter"] = {}
 _task_limiters: dict[tuple[int, str, str], "ObservableLimiter"] = {}
 _task_limiter_refs: dict[tuple[int, str, str], int] = {}
@@ -370,6 +376,17 @@ def get_limiter(name: str, limit: int) -> ObservableLimiter:
     return limiter
 
 
+def ensure_agent_limiters(
+    global_agent: int = 8,
+    global_agent_helper: int = 4,
+) -> dict[str, ObservableLimiter]:
+    """在当前事件循环中幂等注册 Agent 主流与辅助全局子池。"""
+    return {
+        "global_agent": get_limiter("global_agent", global_agent),
+        "global_agent_helper": get_limiter("global_agent_helper", global_agent_helper),
+    }
+
+
 def register_task_limiter(
     pool_name: str,
     instance_id: str,
@@ -514,6 +531,7 @@ def replace_limiters(limits: Mapping[str, int]) -> None:
     """更新 limiter 容量，保留已有对象以保证运行中 acquire/release 配对。
 
     - task_* 局部池键仅更新 _task_limiters 中活跃实例，绝不写入全局 _limiters。
+    - global_agent / global_agent_helper 等全局子池统一在 _limiters 中注册与热更新。
     - 工作线程无 running loop 时，通过 _main_loop.call_soon_threadsafe 投递。
     """
     snapshot = dict(limits)

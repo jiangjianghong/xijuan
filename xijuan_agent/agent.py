@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 from collections import defaultdict
-from typing import Any, AsyncIterator, Literal
+from contextlib import asynccontextmanager, contextmanager
+from typing import Any, AsyncIterator, Iterator, Literal
 
 import httpx
 from loguru import logger
@@ -22,6 +24,7 @@ from utils.token_usage import has_token_usage_scope, record_token_usage
 from service.extraction_service import parse_sections
 from xijuan_agent.context import (
     ContextWindow,
+    agent_helper_slot,
     estimate_tokens,
     mask_completed_turns,
     remove_image_messages,
@@ -255,6 +258,51 @@ def _fit_summary_input(
         raise ValueError("Agent 上下文预算不足以容纳摘要指令和输出预留")
 
 
+# Bug 49：通过 ContextVar 指定 _stream_turn 所属子池与阶段，保持函数签名兼容既有测试 monkeypatch
+_stream_pool_ctx: contextvars.ContextVar[tuple[str, str]] = contextvars.ContextVar(
+    "agent_stream_pool", default=("global_agent", "agent")
+)
+
+
+def _resolve_concurrency_limit(cfg: Any, key: str, default: int) -> int:
+    concurrency = getattr(cfg, "concurrency", None)
+    value = getattr(concurrency, key, None)
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 1:
+        return value
+    return default
+
+
+@contextmanager
+def _stream_pool_scope(pool_name: str, stage: str) -> Iterator[None]:
+    token = _stream_pool_ctx.set((pool_name, stage))
+    try:
+        yield
+    finally:
+        _stream_pool_ctx.reset(token)
+
+
+@asynccontextmanager
+async def _acquire_turn_limiters(
+    pool_name: str, stage: str, model: str,
+) -> AsyncIterator[None]:
+    """严格单向获取偏序防死锁：global_agent / global_agent_helper -> global_llm。"""
+    cfg = get_config()
+    meta = {"stage": stage, "model": model}
+    llm_limit = _resolve_concurrency_limit(cfg, "global_llm", 16)
+    if pool_name == "global_agent_helper":
+        async with agent_helper_slot(stage):
+            llm_limiter = get_limiter("global_llm", llm_limit)
+            async with llm_limiter.context(meta):
+                yield
+        return
+    agent_limit = _resolve_concurrency_limit(cfg, "global_agent", 8)
+    agent_limiter = get_limiter("global_agent", agent_limit)
+    async with agent_limiter.context(meta):
+        llm_limiter = get_limiter("global_llm", llm_limit)
+        async with llm_limiter.context(meta):
+            yield
+
+
 async def _stream_turn(
     messages: list[dict[str, Any]], config: AgentConfig, *, round_number: int,
     tool_schemas: list[dict[str, Any]],
@@ -266,104 +314,119 @@ async def _stream_turn(
         headers["Authorization"] = f"Bearer {config.api_key}"
     payload = _request_payload(messages, config, tool_schemas)
     observed = False
+    pool_name, stage_name = _stream_pool_ctx.get()
+    total_timeout_raw = getattr(config, "stream_total_timeout_seconds", 300)
+    total_timeout = float(total_timeout_raw if total_timeout_raw else 300)
 
-    for attempt in range(config.retry_count):
-        content_parts: list[str] = []
-        reasoning_parts: list[str] = []
-        tool_calls: dict[int, dict[str, Any]] = defaultdict(
-            lambda: {"id": "", "type": "function", "function": {"name": "", "arguments": ""}}
-        )
-        usage: dict[str, Any] | None = None
-        limiter = get_limiter("global_llm", get_config().concurrency.global_llm)
-        try:
-            async with limiter.context({"stage": "agent", "model": config.model}):
-                timeout = httpx.Timeout(config.timeout, connect=min(config.timeout, 20))
-                async with httpx.AsyncClient(timeout=timeout) as client:
-                    async with client.stream("POST", url, json=payload, headers=headers) as response:
-                        response.raise_for_status()
-                        async for line in response.aiter_lines():
-                            if not line.startswith("data:"):
-                                continue
-                            data = line[5:].strip()
-                            if not data or data == "[DONE]":
-                                continue
-                            try:
-                                chunk = json.loads(data)
-                            except json.JSONDecodeError as exc:
-                                raise RuntimeError("Agent 模型返回了无法解析的流式数据") from exc
-                            if chunk.get("usage"):
-                                usage = chunk["usage"]
-                            choices = chunk.get("choices") or []
-                            if not choices:
-                                continue
-                            delta = choices[0].get("delta") or {}
-                            reasoning_text = next(
-                                (
-                                    delta.get(key)
-                                    for key in ("reasoning_content", "reasoning", "analysis", "thinking")
-                                    if isinstance(delta.get(key), str) and delta.get(key)
-                                ),
-                                None,
-                            )
-                            if reasoning_text:
-                                observed = True
-                                reasoning_parts.append(reasoning_text)
-                                yield {"type": "thinking", "round": round_number, "text": reasoning_text}
-                            text = delta.get("content")
-                            if isinstance(text, str) and text:
-                                observed = True
-                                content_parts.append(text)
-                                yield {"type": "token", "round": round_number, "text": text}
-                            for call_delta in delta.get("tool_calls") or []:
-                                observed = True
-                                index = call_delta.get("index", 0)
-                                call = tool_calls[index]
-                                if call_delta.get("id"):
-                                    call["id"] += call_delta["id"]
-                                function_delta = call_delta.get("function") or {}
-                                name_delta = function_delta.get("name") or ""
-                                arguments_delta = function_delta.get("arguments") or ""
-                                call["function"]["name"] += name_delta
-                                call["function"]["arguments"] += arguments_delta
-                                yield {
-                                    "type": "tool_call_delta",
-                                    "round": round_number,
-                                    "index": index,
-                                    "id": call["id"],
-                                    "name_delta": name_delta,
-                                    "arguments_delta": arguments_delta,
-                                }
-            assistant_message: dict[str, Any] = {"role": "assistant", "content": "".join(content_parts) or None}
-            if reasoning_parts:
-                assistant_message["reasoning_content"] = "".join(reasoning_parts)
-            if tool_calls:
-                assistant_message["tool_calls"] = [tool_calls[index] for index in sorted(tool_calls)]
-            if has_token_usage_scope():
-                encoding_name = encoding_name_for(get_config())
-                prompt_estimate = estimate_tokens(messages, encoding_name)
-                if tool_schemas:
-                    prompt_estimate += estimate_tokens([
-                        {"role": "system", "content": tool_schemas}
-                    ], encoding_name)
-                record_token_usage(
-                    "agent", usage, estimated_prompt_tokens=prompt_estimate,
-                    estimated_completion_tokens=estimate_tokens([assistant_message], encoding_name),
+    try:
+        async with asyncio.timeout(total_timeout):
+            for attempt in range(config.retry_count):
+                content_parts: list[str] = []
+                reasoning_parts: list[str] = []
+                tool_calls: dict[int, dict[str, Any]] = defaultdict(
+                    lambda: {"id": "", "type": "function", "function": {"name": "", "arguments": ""}}
                 )
-            yield {"type": "turn_complete", "round": round_number, "message": assistant_message, "usage": usage}
-            return
-        except (httpx.HTTPError, RuntimeError, ValueError) as exc:
-            status_code = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
-            non_retryable = status_code is not None and 400 <= status_code < 500 and status_code != 429
-            if observed or non_retryable or attempt + 1 >= config.retry_count:
-                logger.warning("Agent 模型流式调用失败: {}", exc)
-                yield {"type": "turn_error", "round": round_number, "message": str(exc)[:500]}
-                return
-            yield {"type": "retry", "round": round_number, "attempt": attempt + 1, "message": "模型连接失败，正在重试"}
-            await asyncio.sleep(min(2 ** attempt, 8))
-        except Exception as exc:
-            logger.exception("Agent 模型请求发生未预期错误")
-            yield {"type": "turn_error", "round": round_number, "message": str(exc)[:500]}
-            return
+                usage: dict[str, Any] | None = None
+                try:
+                    async with _acquire_turn_limiters(pool_name, stage_name, config.model):
+                        timeout = httpx.Timeout(config.timeout, connect=min(config.timeout, 20))
+                        async with httpx.AsyncClient(timeout=timeout) as client:
+                            async with client.stream("POST", url, json=payload, headers=headers) as response:
+                                response.raise_for_status()
+                                async for line in response.aiter_lines():
+                                    if not line.startswith("data:"):
+                                        continue
+                                    data = line[5:].strip()
+                                    if not data or data == "[DONE]":
+                                        continue
+                                    try:
+                                        chunk = json.loads(data)
+                                    except json.JSONDecodeError as exc:
+                                        raise RuntimeError("Agent 模型返回了无法解析的流式数据") from exc
+                                    if chunk.get("usage"):
+                                        usage = chunk["usage"]
+                                    choices = chunk.get("choices") or []
+                                    if not choices:
+                                        continue
+                                    delta = choices[0].get("delta") or {}
+                                    reasoning_text = next(
+                                        (
+                                            delta.get(key)
+                                            for key in ("reasoning_content", "reasoning", "analysis", "thinking")
+                                            if isinstance(delta.get(key), str) and delta.get(key)
+                                        ),
+                                        None,
+                                    )
+                                    if reasoning_text:
+                                        observed = True
+                                        reasoning_parts.append(reasoning_text)
+                                        yield {"type": "thinking", "round": round_number, "text": reasoning_text}
+                                    text = delta.get("content")
+                                    if isinstance(text, str) and text:
+                                        observed = True
+                                        content_parts.append(text)
+                                        yield {"type": "token", "round": round_number, "text": text}
+                                    for call_delta in delta.get("tool_calls") or []:
+                                        observed = True
+                                        index = call_delta.get("index", 0)
+                                        call = tool_calls[index]
+                                        if call_delta.get("id"):
+                                            call["id"] += call_delta["id"]
+                                        function_delta = call_delta.get("function") or {}
+                                        name_delta = function_delta.get("name") or ""
+                                        arguments_delta = function_delta.get("arguments") or ""
+                                        call["function"]["name"] += name_delta
+                                        call["function"]["arguments"] += arguments_delta
+                                        yield {
+                                            "type": "tool_call_delta",
+                                            "round": round_number,
+                                            "index": index,
+                                            "id": call["id"],
+                                            "name_delta": name_delta,
+                                            "arguments_delta": arguments_delta,
+                                        }
+                    assistant_message: dict[str, Any] = {"role": "assistant", "content": "".join(content_parts) or None}
+                    if reasoning_parts:
+                        assistant_message["reasoning_content"] = "".join(reasoning_parts)
+                    if tool_calls:
+                        assistant_message["tool_calls"] = [tool_calls[index] for index in sorted(tool_calls)]
+                    if has_token_usage_scope():
+                        encoding_name = encoding_name_for(get_config())
+                        prompt_estimate = estimate_tokens(messages, encoding_name)
+                        if tool_schemas:
+                            prompt_estimate += estimate_tokens([
+                                {"role": "system", "content": tool_schemas}
+                            ], encoding_name)
+                        record_token_usage(
+                            "agent", usage, estimated_prompt_tokens=prompt_estimate,
+                            estimated_completion_tokens=estimate_tokens([assistant_message], encoding_name),
+                        )
+                    yield {"type": "turn_complete", "round": round_number, "message": assistant_message, "usage": usage}
+                    return
+                except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+                    status_code = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+                    non_retryable = status_code is not None and 400 <= status_code < 500 and status_code != 429
+                    if observed or non_retryable or attempt + 1 >= config.retry_count:
+                        logger.warning("Agent 模型流式调用失败: {}", exc)
+                        yield {"type": "turn_error", "round": round_number, "message": str(exc)[:500]}
+                        return
+                    yield {"type": "retry", "round": round_number, "attempt": attempt + 1, "message": "模型连接失败，正在重试"}
+                    await asyncio.sleep(min(2 ** attempt, 8))
+                except Exception as exc:
+                    logger.exception("Agent 模型请求发生未预期错误")
+                    yield {"type": "turn_error", "round": round_number, "message": str(exc)[:500]}
+                    return
+    except TimeoutError:
+        logger.warning(
+            "Agent 模型流式调用超过整流总超时 {}s: model={}, round={}",
+            total_timeout, config.model, round_number,
+        )
+        yield {
+            "type": "turn_error",
+            "round": round_number,
+            "message": f"Agent 模型流式响应超时（超过 {total_timeout:g} 秒）",
+        }
+        return
 
 
 def _tool_arguments(call: dict[str, Any]) -> dict[str, Any]:
@@ -462,15 +525,15 @@ def _tool_error(message: str) -> ToolOutput:
     return ToolOutput(content=json.dumps({"error": message}, ensure_ascii=False))
 
 
-async def stream_agent(
+async def iter_agent_events(
     file_ids: list[str] | str,
     question: str,
     history: list[dict[str, Any]] | None = None,
     enabled_skills: list[LoadedSkill] | None = None,
     *,
     reasoning_effort: Literal["none", "low", "medium", "high"] | None = None,
-) -> AsyncIterator[str]:
-    """运行自动工具循环，并输出供工作台消费的 SSE 事件。"""
+) -> AsyncIterator[dict[str, Any]]:
+    """运行自动工具循环，直接 yield Python dict 事件（消除内部重复 JSON 编解码）。"""
     from model.database import get_session_factory
     from model.tables import File as FileModel
     from sqlalchemy import select
@@ -494,9 +557,9 @@ async def stream_agent(
     file_ids = [file_ids] if isinstance(file_ids, str) else list(dict.fromkeys(file_ids))
     file_ids = [str(file_id).strip() for file_id in file_ids if str(file_id).strip()]
     if not file_ids:
-        yield _sse({"type": "error", "message": "当前消息至少需要引用一个文件"})
+        yield {"type": "error", "message": "当前消息至少需要引用一个文件"}
         return
-    yield _sse({"type": "status", "message": "正在读取文档检索上下文"})
+    yield {"type": "status", "message": "正在读取文档检索上下文"}
     window: ContextWindow | None = None
     messages: list[dict[str, Any]] | None = None
     try:
@@ -507,10 +570,10 @@ async def stream_agent(
                     await session.execute(select(FileModel).where(FileModel.file_id == file_id))
                 ).scalar_one_or_none()
                 if file_row is None:
-                    yield _sse({"type": "error", "message": f"文件不存在：{file_id}"})
+                    yield {"type": "error", "message": f"文件不存在：{file_id}"}
                     return
                 if getattr(file_row, "progress", "complete") != "complete":
-                    yield _sse({"type": "error", "message": f"文件尚未处理完成：{file_row.file_name or file_id}"})
+                    yield {"type": "error", "message": f"文件尚未处理完成：{file_row.file_name or file_id}"}
                     return
                 snapshot = await load_extraction_snapshot(
                     file_id,
@@ -530,7 +593,7 @@ async def stream_agent(
             tool_result_max_tokens=config.tool_result_max_tokens,
             encoding_name=encoding_name,
         )
-        yield _sse({
+        yield {
             "type": "context_ready",
             "files": [
                 {
@@ -542,7 +605,7 @@ async def stream_agent(
                 }
                 for item in file_contexts.values()
             ],
-        })
+        }
         incoming_history = sanitize_history(history or [])
         memory_messages = [
             message for message in incoming_history
@@ -621,13 +684,14 @@ async def stream_agent(
             ]
             _fit_summary_input(summary_messages, summary_config, encoding_name)
             summary_text = ""
-            async for summary_event in _stream_turn(
-                summary_messages, summary_config, round_number=0, tool_schemas=[]
-            ):
-                if summary_event["type"] == "token":
-                    summary_text += summary_event.get("text", "")
-                elif summary_event["type"] == "turn_error":
-                    raise RuntimeError(summary_event.get("message") or "历史摘要失败")
+            with _stream_pool_scope("global_agent_helper", "agent_summary"):
+                async for summary_event in _stream_turn(
+                    summary_messages, summary_config, round_number=0, tool_schemas=[]
+                ):
+                    if summary_event["type"] == "token":
+                        summary_text += summary_event.get("text", "")
+                    elif summary_event["type"] == "turn_error":
+                        raise RuntimeError(summary_event.get("message") or "历史摘要失败")
             if summary_text.strip():
                 return summary_text.strip()
             # 模型未返回摘要时保留已有台账并以新片段尾部截断回退，保住可用的旧证据。
@@ -679,7 +743,7 @@ async def stream_agent(
                 tool_schema_tokens=tool_schema_tokens,
                 reserved_output_tokens=reserved_output_tokens,
             ):
-                yield _sse(event)
+                yield event
             raw_msg_tokens = estimate_tokens(messages, encoding_name)
             calibrated_msg_tokens = max(1, round(raw_msg_tokens * window.calibration_ratio))
             calibrated_request_tokens = window.estimate_request_tokens(
@@ -687,15 +751,15 @@ async def stream_agent(
                 tool_schema_tokens=tool_schema_tokens,
                 reserved_output_tokens=reserved_output_tokens,
             )
-            yield _sse({
+            yield {
                 "type": "context_window",
                 "estimated_tokens": calibrated_msg_tokens,
                 "estimated_request_tokens": calibrated_request_tokens,
                 "max_tokens": config.context_max_tokens,
                 "calibration_ratio": round(window.calibration_ratio, 3),
-            })
+            }
             round_number = used_rounds + 1
-            yield _sse({"type": "round_start", "round": round_number, "max_rounds": config.max_rounds})
+            yield {"type": "round_start", "round": round_number, "max_rounds": config.max_rounds}
             turn_message = None
             turn_error = None
             turn_usage = None
@@ -709,14 +773,14 @@ async def stream_agent(
                 elif event["type"] == "turn_error":
                     turn_error = event.get("message")
                 else:
-                    yield _sse(event)
+                    yield event
             if turn_error:
-                yield _sse(_history_state_event(messages, active_skills))
-                yield _sse({"type": "error", "message": turn_error})
+                yield _history_state_event(messages, active_skills)
+                yield {"type": "error", "message": turn_error}
                 return
             if turn_message is None:
-                yield _sse(_history_state_event(messages, active_skills))
-                yield _sse({"type": "error", "message": "Agent 模型没有返回有效内容"})
+                yield _history_state_event(messages, active_skills)
+                yield {"type": "error", "message": "Agent 模型没有返回有效内容"}
                 return
             if turn_usage:
                 last_usage = turn_usage
@@ -740,8 +804,8 @@ async def stream_agent(
                         "content": json.dumps({"error": "已达到工具迭代上限"}, ensure_ascii=False),
                         "_agent_tool_round": used_rounds,
                     })
-                yield _sse(_history_state_event(messages, active_skills))
-                yield _sse({"type": "error", "message": "达到最大迭代次数后模型仍请求工具，已结束本次运行。"})
+                yield _history_state_event(messages, active_skills)
+                yield {"type": "error", "message": "达到最大迭代次数后模型仍请求工具，已结束本次运行。"}
                 return
             used_rounds += 1
             messages.append({**turn_message, "_agent_tool_round": used_rounds})
@@ -759,7 +823,7 @@ async def stream_agent(
                     arguments = {}
                     output = _tool_error(str(exc))
                 else:
-                    yield _sse({"type": "tool_call", "round": used_rounds, "index": call_index, "tool_call_id": call_id, "name": name, "arguments": arguments})
+                    yield {"type": "tool_call", "round": used_rounds, "index": call_index, "tool_call_id": call_id, "name": name, "arguments": arguments}
                     if name not in round_tool_names:
                         output = _tool_error(f"工具未在当前模型轮次启用: {name}")
                     elif name == "activate_skill":
@@ -787,7 +851,7 @@ async def stream_agent(
                                 snapshot = _skill_snapshot(skill)
                                 # Skill 正文以 tool 返回尾部追加，不改写消息头部前缀，
                                 # 既保住前缀 KV Cache，也避免破坏并发运行中的后台摘要快照。
-                                yield _sse({"type": "skill_activated", "skill": snapshot})
+                                yield {"type": "skill_activated", "skill": snapshot}
                                 activated_inline_skill = skill_name
                                 public_tool_content = json.dumps({"activated": skill_name}, ensure_ascii=False)
                                 output = ToolOutput(_skill_inline_tool_content(skill))
@@ -825,14 +889,14 @@ async def stream_agent(
                 if activated_inline_skill is not None:
                     tool_message["_agent_skill_inline"] = activated_inline_skill
                 messages.append(tool_message)
-                yield _sse({
+                yield {
                     "type": "tool_result",
                     "round": used_rounds,
                     "tool_call_id": call_id,
                     "name": name,
                     "content": public_tool_content if public_tool_content is not None else output.content,
                     "images": list(output.images),
-                })
+                }
                 if output.images:
                     image_message: list[dict[str, Any]] = [{"type": "text", "text": "以下是 pdf_reader 返回的原始 PDF 页图，请结合来源文件、页码和用户问题分析。"}]
                     image_message.extend(
@@ -859,22 +923,45 @@ async def stream_agent(
             messages.extend(image_messages)
 
             if used_rounds >= config.max_rounds:
-                yield _sse({"type": "status", "message": "已达到迭代上限，正在整理现有证据"})
-                yield _sse({"type": "synthesis_start", "round": used_rounds})
+                yield {"type": "status", "message": "已达到迭代上限，正在整理现有证据"}
+                yield {"type": "synthesis_start", "round": used_rounds}
                 # 继续统一循环，最终回答同样经过预算检查，并禁用工具。
 
         completed = await window.finish(messages)
         if completed:
-            yield _sse(completed)
-        yield _sse(_history_state_event(messages, active_skills))
-        yield _sse({"type": "done", "rounds": used_rounds, "usage": turn_usage or last_usage})
+            yield completed
+        yield _history_state_event(messages, active_skills)
+        yield {"type": "done", "rounds": used_rounds, "usage": turn_usage or last_usage}
     except asyncio.CancelledError:
         raise
     except Exception as exc:
         logger.exception("Agent 执行失败 file_ids={}", file_ids)
         if messages is not None:
-            yield _sse(_history_state_event(messages, active_skills))
-        yield _sse({"type": "error", "message": str(exc)[:1000]})
+            yield _history_state_event(messages, active_skills)
+        yield {"type": "error", "message": str(exc)[:1000]}
     finally:
         if window is not None:
             await window.close()
+
+
+async def stream_agent(
+    file_ids: list[str] | str,
+    question: str,
+    history: list[dict[str, Any]] | None = None,
+    enabled_skills: list[LoadedSkill] | None = None,
+    *,
+    reasoning_effort: Literal["none", "low", "medium", "high"] | None = None,
+) -> AsyncIterator[str]:
+    """兼容旧调用方：将 iter_agent_events 的 dict 事件序列包装为 SSE 字符串。"""
+    events = iter_agent_events(
+        file_ids,
+        question,
+        history,
+        enabled_skills,
+        reasoning_effort=reasoning_effort,
+    )
+    try:
+        async for event in events:
+            yield _sse(event)
+    finally:
+        await events.aclose()

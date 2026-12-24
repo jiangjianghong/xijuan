@@ -3,15 +3,52 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import copy
 import hashlib
 import inspect
 import json
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Awaitable, Callable
 
+from utils.concurrency import get_limiter
+from utils.config import get_config
 from utils.tokenizer import count_tokens, truncate_text_to_tokens
+
+
+# Bug 49：标记当前协程是否已持有 global_agent_helper，确保 L3 摘要 -> _stream_turn 严格单向且不自死锁
+_agent_helper_held: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "agent_helper_pool_held", default=False
+)
+
+
+def is_agent_helper_held() -> bool:
+    """判断当前协程是否已持有 global_agent_helper 子池令牌。"""
+    return _agent_helper_held.get()
+
+
+def _resolve_agent_helper_limit() -> int:
+    concurrency = getattr(get_config(), "concurrency", None)
+    value = getattr(concurrency, "global_agent_helper", None)
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 1:
+        return value
+    return 4
+
+
+@asynccontextmanager
+async def agent_helper_slot(stage: str = "agent_summary") -> AsyncIterator[None]:
+    """获取 Agent 辅助子池 global_agent_helper（偏序先于 global_llm）。"""
+    if _agent_helper_held.get():
+        yield
+        return
+    limiter = get_limiter("global_agent_helper", _resolve_agent_helper_limit())
+    async with limiter.context({"stage": stage}):
+        token = _agent_helper_held.set(True)
+        try:
+            yield
+        finally:
+            _agent_helper_held.reset(token)
 
 
 MEMORY_MARKER = "[xijuan_agent_memory]"
@@ -721,10 +758,11 @@ async def _safe_summary(
     encoding_name: str | None = None,
 ) -> str:
     try:
-        if _accepts_incremental_args(summarize):
-            summary = (await summarize(existing_ledger, delta_transcript, target_tokens)).strip()
-        else:
-            summary = (await summarize(fallback_transcript)).strip()
+        async with agent_helper_slot("agent_summary"):
+            if _accepts_incremental_args(summarize):
+                summary = (await summarize(existing_ledger, delta_transcript, target_tokens)).strip()
+            else:
+                summary = (await summarize(fallback_transcript)).strip()
     except Exception:
         summary = ""
     if summary:

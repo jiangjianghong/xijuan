@@ -7,6 +7,7 @@ import json
 import os
 import re
 import socket
+from collections.abc import Sequence
 from datetime import datetime, timedelta
 from typing import Any, Callable
 from uuid import uuid4
@@ -15,6 +16,7 @@ from weakref import WeakValueDictionary
 import httpx
 from loguru import logger
 from sqlalchemy import bindparam, func, or_, select, text, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from model.database import get_session_factory
@@ -469,25 +471,42 @@ async def begin_turn(
         }
 
 
+def _resolve_concurrency_limit(cfg: Any, key: str, default: int) -> int:
+    concurrency = getattr(cfg, "concurrency", None)
+    value = getattr(concurrency, key, None)
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 1:
+        return value
+    return default
+
+
+def _is_foreign_key_error(exc: IntegrityError) -> bool:
+    """判断是否为会话外键缺失异常（MySQL 1452 或 SQLite 外键约束失败）。"""
+    orig = getattr(exc, "orig", None)
+    args = getattr(orig, "args", ())
+    if args and args[0] == 1452:
+        return True
+    message = str(orig or exc).lower()
+    return (
+        "foreign key constraint fails" in message
+        or "foreign key constraint failed" in message
+        or "fk_agent_event_conversation" in message
+    )
+
+
 async def append_event(
     conversation_id: str,
     turn_id: str,
     event_type: str,
     payload: dict[str, Any],
 ) -> dict[str, Any]:
-    """追加一个会话事件，并在同一事务中更新会话活动时间。"""
+    """追加单个会话事件。
+
+    Bug 49：移除每次的 SELECT ... FOR UPDATE 与 UPDATE updated_at，依赖外键
+    fk_agent_event_conversation 校验会话存在；updated_at 仅在 begin_turn / 轮末 / 终态更新。
+    """
     cid = normalize_conversation_id(conversation_id)
+    now = datetime.now()
     async with get_session_factory()() as session:
-        row = (
-            await session.execute(
-                select(AgentConversation)
-                .where(AgentConversation.conversation_id == cid)
-                .with_for_update()
-            )
-        ).scalar_one_or_none()
-        if row is None:
-            raise LookupError(f"智能体会话不存在: {cid}")
-        now = datetime.now()
         event = AgentConversationEvent(
             conversation_id=cid,
             turn_id=turn_id,
@@ -496,9 +515,73 @@ async def append_event(
             created_at=now,
         )
         session.add(event)
-        row.updated_at = now
+        try:
+            if hasattr(session, "flush"):
+                await session.flush()
+                result = _event_payload(event)
+                await session.commit()
+            else:
+                await session.commit()
+                result = _event_payload(event)
+        except IntegrityError as exc:
+            if hasattr(session, "rollback"):
+                await session.rollback()
+            if _is_foreign_key_error(exc):
+                raise LookupError(f"智能体会话不存在: {cid}") from exc
+            raise
+        return result
+
+
+async def append_events_batch(
+    conversation_id: str,
+    turn_id: str,
+    events: Sequence[tuple[str, dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    """在单事务内批量追加会话事件（不锁父行、不逐条更新 updated_at）。"""
+    if not events:
+        return []
+    cid = normalize_conversation_id(conversation_id)
+    now = datetime.now()
+    rows = [
+        AgentConversationEvent(
+            conversation_id=cid,
+            turn_id=turn_id,
+            event_type=event_type,
+            payload=payload,
+            created_at=now,
+        )
+        for event_type, payload in events
+    ]
+    async with get_session_factory()() as session:
+        for row in rows:
+            session.add(row)
+        try:
+            if hasattr(session, "flush"):
+                await session.flush()
+                results = [_event_payload(row) for row in rows]
+                await session.commit()
+            else:
+                await session.commit()
+                results = [_event_payload(row) for row in rows]
+        except IntegrityError as exc:
+            if hasattr(session, "rollback"):
+                await session.rollback()
+            if _is_foreign_key_error(exc):
+                raise LookupError(f"智能体会话不存在: {cid}") from exc
+            raise
+        return results
+
+
+async def touch_conversation_updated_at(conversation_id: str) -> None:
+    """在轮末或终态单次更新会话活动时间 updated_at。"""
+    cid = normalize_conversation_id(conversation_id)
+    async with get_session_factory()() as session:
+        await session.execute(
+            update(AgentConversation)
+            .where(AgentConversation.conversation_id == cid)
+            .values(updated_at=datetime.now())
+        )
         await session.commit()
-        return _event_payload(event)
 
 
 async def append_attachment(
@@ -745,15 +828,24 @@ async def _request_title(questions: list[str]) -> str | None:
         "max_tokens": min(agent_config.max_tokens, 512),
     }
     _apply_helper_extra_params(payload, agent_config, inherited_primary_extra)
-    limiter = get_limiter("global_llm", config.concurrency.global_llm)
+    # 严格单向获取偏序：global_agent_helper -> global_llm
+    helper_limiter = get_limiter(
+        "global_agent_helper",
+        _resolve_concurrency_limit(config, "global_agent_helper", 4),
+    )
+    llm_limiter = get_limiter(
+        "global_llm",
+        _resolve_concurrency_limit(config, "global_llm", 16),
+    )
     timeout = httpx.Timeout(min(agent_config.timeout, 20), connect=min(agent_config.timeout, 20))
-    async with limiter.context({"stage": "agent_title", "model": agent_config.model}):
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            response = await client.post(
-                f"{agent_config.base_url.rstrip('/')}/chat/completions",
-                json=payload,
-                headers=headers,
-            )
+    async with helper_limiter.context({"stage": "agent_title", "model": agent_config.model}):
+        async with llm_limiter.context({"stage": "agent_title", "model": agent_config.model}):
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                response = await client.post(
+                    f"{agent_config.base_url.rstrip('/')}/chat/completions",
+                    json=payload,
+                    headers=headers,
+                )
     response.raise_for_status()
     data = response.json()
     choice = (data.get("choices") or [{}])[0]
@@ -1000,15 +1092,24 @@ async def _request_follow_up_questions(
         "max_tokens": min(agent_config.max_tokens, 1024),
     }
     _apply_helper_extra_params(payload, agent_config, inherited_primary_extra)
-    limiter = get_limiter("global_llm", config.concurrency.global_llm)
+    # 严格单向获取偏序：global_agent_helper -> global_llm
+    helper_limiter = get_limiter(
+        "global_agent_helper",
+        _resolve_concurrency_limit(config, "global_agent_helper", 4),
+    )
+    llm_limiter = get_limiter(
+        "global_llm",
+        _resolve_concurrency_limit(config, "global_llm", 16),
+    )
     timeout = httpx.Timeout(min(agent_config.timeout, 15), connect=min(agent_config.timeout, 15))
-    async with limiter.context({"stage": "agent_suggestions", "model": agent_config.model}):
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            response = await client.post(
-                f"{agent_config.base_url.rstrip('/')}/chat/completions",
-                json=payload,
-                headers=headers,
-            )
+    async with helper_limiter.context({"stage": "agent_suggestions", "model": agent_config.model}):
+        async with llm_limiter.context({"stage": "agent_suggestions", "model": agent_config.model}):
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                response = await client.post(
+                    f"{agent_config.base_url.rstrip('/')}/chat/completions",
+                    json=payload,
+                    headers=headers,
+                )
     response.raise_for_status()
     data = response.json()
     choice = (data.get("choices") or [{}])[0]
