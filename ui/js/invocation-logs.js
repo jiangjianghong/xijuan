@@ -1,7 +1,10 @@
 /** 正式业务调用日志：横条概要、展开详情与结果 JSON 下载。 */
+const MAX_AUTO_REFRESH_EXPANDED = 3;
+
 const InvocationLogs = {
     page: 1, pageSize: 20, total: 0, active: false, timer: null, kind: '',
     expanded: new Set(), details: new Map(), generation: 0, loading: false, inFlight: false,
+    MAX_AUTO_REFRESH_EXPANDED,
     REQUEST_TIMEOUT_MS: 15000,
     _abortController: null,
     _lifecycleBound: false,
@@ -196,11 +199,16 @@ const InvocationLogs = {
             document.getElementById('invocation-prev').disabled = this.page <= 1;
             document.getElementById('invocation-next').disabled = this.page >= pages;
             this.icons();
-            await Promise.allSettled([...this.expanded].filter(id => {
+            const staleExpandedIds = [...this.expanded].filter(id => {
                 const item = data.items.find(item => item.log_id === id);
                 const cached = this.details.get(id);
                 return !cached || (item && (item.status !== cached.status || item.updated_at !== cached.updated_at));
-            }).map(id => this.loadDetail(id, generation)));
+            });
+            // 自动定时刷新限制单轮最多并发刷新最近展开的 3 条；手动点击刷新或展开不受限。
+            const refreshIds = silent
+                ? staleExpandedIds.slice(-this.MAX_AUTO_REFRESH_EXPANDED)
+                : staleExpandedIds;
+            await Promise.allSettled(refreshIds.map(id => this.loadDetail(id, generation)));
         } catch (error) {
             if (generation !== this.generation || this._isAuthLocked() || (controller && controller.signal.aborted)) return;
             if (!this.list.children.length) this.list.innerHTML = '<div class="invocation-empty">调用日志加载失败，请点击刷新重试。</div>';

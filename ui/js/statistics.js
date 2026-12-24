@@ -8,8 +8,10 @@
  */
 
 const Statistics = {
+    _abortController: null,
+    _reqToken: 0,
     state: {
-        charts: {},      // dom id -> echarts 实例（跨页面切换复用，不重复 init）
+        charts: {},      // dom id -> echarts 实例（离开统计页释放，切回惰性重建）
         data: null,
         range: '30d',    // 统计时间窗口，作用于整页全部指标
         loading: false,
@@ -82,27 +84,69 @@ const Statistics = {
         this.load();
     },
 
-    /** 离开统计页。图表实例保留，下次进入直接 setOption，避免重复创建 canvas。 */
+    /** 离开统计页时取消在途请求并释放 ECharts 实例，切回时惰性重建。 */
     deactivate() {
+        this.cleanup();
+    },
+
+    /** 释放定时器、中止在途请求并销毁全部 ECharts 实例。 */
+    cleanup() {
         clearTimeout(this.state.resizeTimer);
+        this.state.resizeTimer = null;
+        this._reqToken += 1;
+        if (this._abortController) {
+            try { this._abortController.abort(); } catch (e) { /* 忽略取消异常 */ }
+            this._abortController = null;
+        }
+        this.state.loading = false;
+        Object.keys(this.state.charts).forEach(id => {
+            const c = this.state.charts[id];
+            if (c && (typeof c.isDisposed !== 'function' || !c.isDisposed())) {
+                try { c.dispose(); } catch (e) { /* 忽略销毁异常 */ }
+            }
+            delete this.state.charts[id];
+        });
     },
 
     async load() {
-        if (this.state.loading) return;
+        const token = ++this._reqToken;
+        if (this._abortController) {
+            try { this._abortController.abort(); } catch (e) { /* 忽略取消异常 */ }
+            this._abortController = null;
+        }
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        this._abortController = controller;
+        const range = this.state.range;
         this.state.loading = true;
         this.setMeta('加载中...');
         try {
-            const data = await API.getFileStats(this.state.range);
+            const reqOptions = controller ? { signal: controller.signal } : undefined;
+            let data;
+            if (typeof API !== 'undefined' && typeof API.request === 'function') {
+                const res = await API.request(`/file/stats?range=${encodeURIComponent(range)}`, reqOptions);
+                data = res && res.data;
+            } else {
+                data = await API.getFileStats(range, reqOptions);
+            }
+            if (token !== this._reqToken || (controller && controller.signal.aborted)) return;
             this.state.data = data;
             this.render(data);
             const ov = data.overview || {};
             this.setMeta(`${this.rangeLabel()} · ${ov.total_files || 0} 个文件 · `
                 + `${Utils.formatDateTime(new Date())} 更新`);
         } catch (e) {
+            if (token !== this._reqToken || (e && e.name === 'AbortError') || (controller && controller.signal.aborted)) {
+                return;
+            }
             this.setMeta('加载失败：' + e.message);
             if (typeof Toast !== 'undefined') Toast.error('统计数据加载失败: ' + e.message);
         } finally {
-            this.state.loading = false;
+            if (this._abortController === controller) {
+                this._abortController = null;
+            }
+            if (token === this._reqToken) {
+                this.state.loading = false;
+            }
         }
     },
 

@@ -1352,6 +1352,9 @@ const App = {
     closeDrawer() {
         this.els.drawerOverlay.classList.remove('active');
         this.state.currentFileId = null;
+        if (typeof PdfViewer !== 'undefined' && typeof PdfViewer._destroyDoc === 'function') {
+            PdfViewer._destroyDoc();
+        }
         if (this._drawerReturnFocus?.isConnected) this._drawerReturnFocus.focus({ preventScroll: true });
     },
 

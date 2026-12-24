@@ -12,6 +12,8 @@ const LogViewer = {
     active: false,
     paused: false,
     bufferedLines: [],
+    _pendingEntries: [],
+    _rafId: null,
     renderedCount: 0,
     visibleCount: 0,
     maxEntries: 5000,
@@ -188,6 +190,7 @@ const LogViewer = {
                 if (!this.source && this.reconnectTimer == null) return;
                 this.disconnectedByHidden = true;
                 this.clearReconnectTimer();
+                this._cancelPendingFlush();
                 this.closeSource();
                 this.setConnectButton(false);
                 this.setStatus('disconnected', '后台已暂停');
@@ -342,6 +345,7 @@ const LogViewer = {
         this.manualDisconnect = true;
         this.clearReconnectTimer();
         this.clearHiddenDisconnectTimer();
+        this._cancelPendingFlush();
         this.disconnectedByHidden = false;
         this.closeSource();
         this.clearReconnectPrompt();
@@ -355,7 +359,7 @@ const LogViewer = {
         if (this.paused) {
             this.bufferedLines.push(data);
             if (this.bufferedLines.length > this.maxEntries) {
-                this.bufferedLines.shift();
+                this.bufferedLines.splice(0, this.bufferedLines.length - this.maxEntries);
             }
             this.updatePauseButton();
             return;
@@ -372,10 +376,29 @@ const LogViewer = {
         });
     },
 
-    appendLine(data) {
-        const empty = this.els.container.querySelector('.runtime-log-empty');
-        if (empty) empty.remove();
+    _cancelPendingFlush() {
+        if (this._rafId !== null) {
+            if (typeof cancelAnimationFrame === 'function') {
+                cancelAnimationFrame(this._rafId);
+            } else {
+                clearTimeout(this._rafId);
+            }
+            this._rafId = null;
+        }
+        this._pendingEntries = [];
+    },
 
+    _scheduleFlush() {
+        if (!this.els.container || this._rafId !== null) return;
+        const run = () => this._flushPendingEntries();
+        if (typeof requestAnimationFrame === 'function') {
+            this._rafId = requestAnimationFrame(run);
+        } else {
+            this._rafId = setTimeout(run, 0);
+        }
+    },
+
+    _buildEntryElement(data) {
         const rawLine = data.line || '';
         const parsed = this.parseLogLine(rawLine, data);
         const level = (parsed.level || 'INFO').toLowerCase();
@@ -403,24 +426,70 @@ const LogViewer = {
 
         const hidden = !this.matchesFilter(entry);
         if (hidden) entry.classList.add('is-filtered');
+        return { entry, hidden };
+    },
 
-        this.els.container.appendChild(entry);
-        this.renderedCount += 1;
-        if (!hidden) this.visibleCount += 1;
+    appendLine(data) {
+        if (!this.els.container || !data) return;
+        this._pendingEntries.push(data);
+        if (this._pendingEntries.length > this.maxEntries) {
+            this._pendingEntries.splice(0, this._pendingEntries.length - this.maxEntries);
+        }
+        this._scheduleFlush();
+    },
+
+    _flushPendingEntries() {
+        this._rafId = null;
+        const container = this.els.container;
+        if (!container || this._pendingEntries.length === 0) return;
+
+        const batch = this._pendingEntries.splice(0);
+        const items = batch.length > this.maxEntries
+            ? batch.slice(batch.length - this.maxEntries)
+            : batch;
+
+        // 单帧内仅在批量插入前读取 1 次滚动位置，消除逐行强制同步回流
+        const scrollTop = container.scrollTop || 0;
+        const clientHeight = container.clientHeight || 0;
+        const scrollHeight = container.scrollHeight || 0;
+        const isAtBottom = clientHeight <= 0 || (scrollHeight - scrollTop - clientHeight) <= 24;
+
+        const empty = container.querySelector('.runtime-log-empty');
+        if (empty) empty.remove();
+
+        const fragment = document.createDocumentFragment();
+        let hasVisible = false;
+        for (let i = 0; i < items.length; i += 1) {
+            const { entry, hidden } = this._buildEntryElement(items[i]);
+            fragment.appendChild(entry);
+            this.renderedCount += 1;
+            if (!hidden) {
+                this.visibleCount += 1;
+                hasVisible = true;
+            }
+        }
+
+        container.appendChild(fragment);
         this.pruneEntries();
         this.updateCount();
-        if (!hidden) this.els.container.scrollTop = this.els.container.scrollHeight;
+        if (isAtBottom && hasVisible) {
+            container.scrollTop = container.scrollHeight;
+        }
     },
 
     pruneEntries() {
-        const entries = this.els.container.querySelectorAll('.runtime-log-entry');
-        const overflow = entries.length - this.maxEntries;
-        for (let i = 0; i < overflow; i += 1) {
-            if (!entries[i].classList.contains('is-filtered')) {
-                this.visibleCount -= 1;
+        const container = this.els.container;
+        if (!container) return;
+        while (container.childElementCount > this.maxEntries) {
+            const first = container.firstElementChild;
+            if (!first) break;
+            if (first.classList?.contains('runtime-log-entry')) {
+                if (!first.classList.contains('is-filtered')) {
+                    this.visibleCount = Math.max(0, this.visibleCount - 1);
+                }
+                this.renderedCount = Math.max(0, this.renderedCount - 1);
             }
-            entries[i].remove();
-            this.renderedCount -= 1;
+            first.remove();
         }
     },
 
@@ -510,6 +579,7 @@ const LogViewer = {
     },
 
     clear() {
+        this._cancelPendingFlush();
         if (!this.els.container) return;
         this.renderedCount = 0;
         this.visibleCount = 0;
