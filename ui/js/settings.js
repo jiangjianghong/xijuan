@@ -145,6 +145,9 @@ const SettingsManager = {
             ['max_context_tokens', '最大提示词 Token', 'number', { min: 1, unit: '最终 judge/custom 提示词上限，超限时拒绝请求' }],
             ['calc_precision', '计算精度', 'number', { min: 0, unit: '位小数' }],
             ['judge_timeout', '分析超时', 'number', { min: 1, unit: '秒，judge 与 custom 规则共用' }],
+            ['max_batch_items', '独立分析单批最大条目数', 'number', { min: 1, max: 5000, unit: '条（1-5000），即时生效' }],
+            ['max_batch_total_rules', '独立分析单批最大规则总数', 'number', { min: 1, max: 50000, unit: '条（items × rules，1-50000），即时生效' }],
+            ['stream_queue_maxsize', '独立分析流式队列上限', 'number', { min: 16, max: 4096, unit: '事件数（16-4096），即时生效' }],
         ],
         agent: [
             ['base_url', '服务地址', 'url'], ['model', '模型名称', 'text'],

@@ -7,15 +7,15 @@ import json
 import uuid
 from datetime import datetime
 from types import SimpleNamespace
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from utils.model_config import with_model_config
 from utils.token_usage import token_usage_scope, with_token_usage_response
-from utils.config import merge_extra_params
+from utils.config import get_config, merge_extra_params
 from loguru import logger
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -33,7 +33,7 @@ from model.schemas import (
     AnalysisTestResponse,
     ResponseWrapper,
 )
-from model.tables import AnalysisRule, AnalysisRuleVersion, File
+from model.tables import AnalysisRule, AnalysisRuleVersion, AnalysisTask, File
 from service.config_version_service import (
     ConfigVersionConflictError,
     ConfigVersionNotFoundError,
@@ -546,6 +546,112 @@ async def _run_analysis_with_session(
         )
 
 
+def _is_packet_or_size_error(exc: BaseException) -> bool:
+    """判定是否为 MySQL 包过大 / 字段超长类错误，触发精简摘要降级落盘。"""
+    errno = _mysql_errno(exc)
+    if errno in (1153, 1406, 2006):
+        return True
+    msg = str(exc).lower()
+    return (
+        "max_allowed_packet" in msg
+        or "packet too large" in msg
+        or "got a packet bigger" in msg
+        or "data too long" in msg
+    )
+
+
+def _build_truncated_result_summary(result: Dict[str, Any], reason: str) -> Dict[str, Any]:
+    items = result.get("items") or []
+    return {
+        "total_items": result.get("total_items", len(items)),
+        "result_truncated": True,
+        "truncated_reason": reason,
+        "hint": "结果体积超限已降级为摘要，完整明细请从 analysis_result 或明细接口获取",
+        "items_summary": [
+            {
+                "item_index": item.get("item_index"),
+                "biz_id": item.get("biz_id"),
+                "type_id": item.get("type_id"),
+                "total": item.get("total", 0),
+                "succeeded": item.get("succeeded", 0),
+                "failed": item.get("failed", 0),
+                "error": item.get("error"),
+            }
+            for item in items
+        ],
+    }
+
+
+def _resolve_task_terminal_state(
+    result: Dict[str, Any],
+    source: str,
+    persist: bool,
+) -> tuple[str, str, Optional[str]]:
+    """区分 values 与 file/persist 契约，避免 file/persist 把失败或部分成功强行标 complete。"""
+    if source != "file" and not persist:
+        return "complete", "task_done", None
+
+    items = result.get("items") or []
+    has_item_error = any(bool(item.get("error")) for item in items)
+    total_succeeded = sum(int(item.get("succeeded") or 0) for item in items)
+    total_failed = sum(int(item.get("failed") or 0) for item in items)
+
+    if not has_item_error and total_failed == 0:
+        return "complete", "task_done", None
+
+    if total_succeeded > 0:
+        error_items = sum(1 for item in items if item.get("error"))
+        detail = f"部分分析失败：成功 {total_succeeded} 条规则，失败 {total_failed} 条规则"
+        if error_items:
+            detail += f"，异常条目 {error_items} 个"
+        return "partial_failed", "task_failed", detail
+
+    first_error = next((str(item.get("error")) for item in items if item.get("error")), None)
+    return "analysis_failed", "task_failed", first_error or "分析失败：无成功规则"
+
+
+async def _persist_task_terminal_state(
+    task_id: str,
+    status: str,
+    *,
+    result: Dict[str, Any],
+    error: Optional[str] = None,
+) -> Dict[str, Any]:
+    """先落盘 analysis_task（最多重试 2 次；大包错降级写精简摘要），保证查询与回调同源。"""
+    max_retries = 2
+    last_exc: BaseException | None = None
+    payload_to_store: Dict[str, Any] = result
+    truncated = False
+
+    for attempt in range(max_retries + 1):
+        try:
+            await analysis_task_store.set_task_state(
+                task_id, status, result=payload_to_store, error=error
+            )
+            return payload_to_store
+        except Exception as exc:
+            last_exc = exc
+            if not truncated and _is_packet_or_size_error(exc):
+                logger.warning(
+                    "analysis_task 结果体积超限，降级写入精简摘要: task_id={}, error={}",
+                    task_id, exc,
+                )
+                payload_to_store = _build_truncated_result_summary(result, f"{type(exc).__name__}: {exc}")
+                truncated = True
+                continue
+            if attempt < max_retries:
+                logger.warning(
+                    "analysis_task 终态写入失败，准备重试: task_id={}, attempt={}/{}, error={}",
+                    task_id, attempt + 1, max_retries, exc,
+                )
+                await asyncio.sleep(0.05 * (attempt + 1))
+                continue
+            break
+
+    assert last_exc is not None
+    raise last_exc
+
+
 @with_model_config
 async def _run_analysis_task_background(
     task_id: str,
@@ -560,7 +666,8 @@ async def _run_analysis_task_background(
 ) -> None:
     """运行 async 模式任务并推送开始、逐规则和任务终态。
 
-    callback_mode=simple 时跳过全部 rule_done，只推开始信号与 task_done。
+    终态顺序（消灭 E21）：先落盘 analysis_task（含大包降级） -> 再更新 invocation_log
+    （失败仅告警不反写任务状态） -> 最后走异步保序队列发送终态回调。
     """
 
     log_id = log_id or task_id
@@ -585,15 +692,30 @@ async def _run_analysis_task_background(
                 items, on_rule_done=on_rule_done, source=source, persist=persist,
                 **version_kwargs,
             )
-            await complete_analysis_log(log_id, result)
-        await analysis_task_store.set_task_state(task_id, "complete", result=result)
+            final_status, final_event, final_error = _resolve_task_terminal_state(
+                result, source, persist
+            )
+            persisted_result = await _persist_task_terminal_state(
+                task_id, final_status, result=result, error=final_error
+            )
+            try:
+                await complete_analysis_log(log_id, persisted_result)
+            except Exception as log_exc:
+                # analysis_task 已落盘确认，invocation_log 失败仅告警，绝不反写 analysis_task
+                logger.warning(
+                    "独立分析invocation_log更新失败（不影响任务终态）: task_id={}, log_id={}, error={}",
+                    task_id, log_id, log_exc,
+                )
         if callback_url:
+            cb_data: Dict[str, Any] = persisted_result
+            if final_status != "complete" and final_error:
+                cb_data = {**persisted_result, "error": final_error}
             await notify_analysis_task_callback(
                 callback_url,
                 task_id,
-                "complete",
-                event="task_done",
-                data=result,
+                final_status,
+                event=final_event,
+                data=cb_data,
             )
     except Exception as exc:
         logger.exception(
@@ -627,10 +749,11 @@ async def _analysis_run_stream(
     model_config: dict | None = None,
     rule_versions: Dict[str, int] | None = None,
 ):
-    """把批量执行的异步回调桥接为 SSE 事件。"""
+    """把批量执行的异步回调桥接为 SSE 事件（使用有界队列产生反压防慢客户端 OOM）。"""
 
     log_id = log_id or task_id
-    queue: asyncio.Queue = asyncio.Queue()
+    queue_maxsize = max(16, int(get_config().analysis.stream_queue_maxsize))
+    queue: asyncio.Queue = asyncio.Queue(maxsize=queue_maxsize)
     sentinel = object()
 
     async def worker() -> None:
@@ -698,6 +821,53 @@ async def _analysis_run_stream(
         await asyncio.gather(worker_task, return_exceptions=True)
 
 
+@router.get("/tasks", response_model=ResponseWrapper)
+async def list_independent_analysis_tasks(
+    page: int = Query(1, ge=1, description="页码，从 1 开始"),
+    page_size: int = Query(20, ge=1, le=100, description="每页条数（1-100）"),
+    status: Optional[str] = Query(None, description="可选按任务状态过滤"),
+):
+    """分页查询独立分析任务摘要（排除巨型 result 列）。"""
+    session_factory = analysis_task_store.get_session_factory()
+    async with session_factory() as session:
+        count_stmt = select(func.count(AnalysisTask.task_id))
+        list_stmt = select(
+            AnalysisTask.task_id,
+            AnalysisTask.status,
+            AnalysisTask.error,
+            AnalysisTask.created_at,
+            AnalysisTask.updated_at,
+        )
+        if status:
+            count_stmt = count_stmt.where(AnalysisTask.status == status)
+            list_stmt = list_stmt.where(AnalysisTask.status == status)
+        total = (await session.execute(count_stmt)).scalar() or 0
+        rows = (
+            await session.execute(
+                list_stmt.order_by(AnalysisTask.created_at.desc(), AnalysisTask.task_id.desc())
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            )
+        ).all()
+    return ResponseWrapper(
+        data={
+            "items": [
+                {
+                    "task_id": row.task_id,
+                    "status": row.status,
+                    "error": row.error,
+                    "created_at": row.created_at,
+                    "updated_at": row.updated_at,
+                }
+                for row in rows
+            ],
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+        }
+    )
+
+
 @router.get("/tasks/{task_id}", response_model=AnalysisTaskQueryResponse)
 async def get_independent_analysis_task(task_id: str):
     """查询 async 独立分析任务的状态与结果；不存在的任务返回 404。"""
@@ -705,6 +875,79 @@ async def get_independent_analysis_task(task_id: str):
     if task is None:
         raise HTTPException(status_code=404, detail="独立分析任务不存在")
     return ResponseWrapper(data=task)
+
+
+async def _validate_analysis_batch_limits(
+    items: list[dict[str, Any]],
+    source: str,
+) -> None:
+    """按热配置 analysis 组限额校验单批 items 数与总规则数，超限返回 422。"""
+    analysis_cfg = get_config().analysis
+    max_items = analysis_cfg.max_batch_items
+    max_total_rules = analysis_cfg.max_batch_total_rules
+
+    if len(items) > max_items:
+        raise HTTPException(
+            status_code=422,
+            detail=f"单批 items 数量（{len(items)}）超过当前上限 {max_items}，请拆分请求或调整 analysis.max_batch_items",
+        )
+
+    total_rules = 0
+    implicit_items: list[dict[str, Any]] = []
+    for item in items:
+        rule_ids = item.get("rule_ids")
+        if rule_ids is not None:
+            total_rules += len(dict.fromkeys(rule_ids))
+        else:
+            implicit_items.append(item)
+
+    if total_rules > max_total_rules:
+        raise HTTPException(
+            status_code=422,
+            detail=f"单批规则总数（{total_rules}）超过当前上限 {max_total_rules}，请拆分请求或调整 analysis.max_batch_total_rules",
+        )
+
+    if implicit_items:
+        session_factory = get_session_factory()
+        async with session_factory() as session:
+            if hasattr(session, "execute"):
+                file_type_map: dict[str, str] = {}
+                if source == "file":
+                    file_ids = sorted({str(it["file_id"]) for it in implicit_items if it.get("file_id")})
+                    if file_ids:
+                        rows = (
+                            await session.execute(
+                                select(File.file_id, File.type_id).where(File.file_id.in_(file_ids))
+                            )
+                        ).all()
+                        file_type_map = {str(fid): (tid or "default") for fid, tid in rows}
+                item_type_ids = [
+                    file_type_map.get(str(it.get("file_id"))) if source == "file" else str(it.get("type_id") or "default")
+                    for it in implicit_items
+                ]
+                query_type_ids = sorted({tid for tid in item_type_ids if tid})
+                rule_counts: dict[str, int] = {}
+                if query_type_ids:
+                    rows = (
+                        await session.execute(
+                            select(AnalysisRule.type_id, func.count(AnalysisRule.rule_id))
+                            .where(
+                                AnalysisRule.type_id.in_(query_type_ids),
+                                AnalysisRule.enabled == 1,
+                            )
+                            .group_by(AnalysisRule.type_id)
+                        )
+                    ).all()
+                    rule_counts = {str(tid): int(cnt or 0) for tid, cnt in rows}
+                for tid in item_type_ids:
+                    if tid:
+                        total_rules += rule_counts.get(tid, 0)
+
+    if total_rules > max_total_rules:
+        raise HTTPException(
+            status_code=422,
+            detail=f"单批规则总数（{total_rules}）超过当前上限 {max_total_rules}，请拆分请求或调整 analysis.max_batch_total_rules",
+        )
 
 
 @router.post("/run")
@@ -719,6 +962,7 @@ async def run_independent_analysis(
     items = _dump_run_items(req)
     source = req.source.value
     persist = req.persist
+    await _validate_analysis_batch_limits(items, source)
     version_kwargs = {"rule_versions": req.rule_versions} if req.rule_versions else {}
     if req.rule_versions:
         try:

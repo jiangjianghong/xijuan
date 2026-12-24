@@ -352,6 +352,10 @@ class AnalysisConfig(BaseModel):
     calc_precision: int = Field(2, ge=0)
     # 分析阶段（judge 与 custom，正式与调试）单次 LLM 请求超时。
     judge_timeout: int = Field(60, ge=1)
+    # 独立分析热配置限额（Bug 44）
+    max_batch_items: int = Field(200, ge=1, le=5000)
+    max_batch_total_rules: int = Field(2000, ge=1, le=50000)
+    stream_queue_maxsize: int = Field(256, ge=16, le=4096)
 
     @field_validator("extra_params", mode="before")
     @classmethod

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Dict, Mapping, Optional, Sequence
@@ -12,13 +12,14 @@ from typing import Any, Awaitable, Callable, Dict, Mapping, Optional, Sequence
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from model.tables import AnalysisResult, AnalysisRule, ExtractionResult, File
+from model.tables import AnalysisRule, ExtractionResult, File
 from service.analysis_service import (
     apply_web_search,
     execute_calc,
     execute_custom,
     execute_judge,
     resolve_expression,
+    upsert_analysis_result,
     validate_field_values,
 )
 from service.config_version_service import resolve_rule_configs_by_types
@@ -321,6 +322,8 @@ class FileFieldSnapshot:
     field_source_refs: dict[str, dict]
     # 该文件提交时的入参快照；source=file 的 item 默认继承它
     input_params: dict[str, str]
+    progress: str = "complete"
+    run_version: int = 0
 
 
 async def load_file_snapshots(
@@ -359,6 +362,8 @@ async def load_file_snapshots(
             field_values=dict(values.get(row.file_id, {})),
             field_source_refs=dict(refs.get(row.file_id, {})),
             input_params=dict(getattr(row, "input_params", None) or {}),
+            progress=getattr(row, "progress", None) or "",
+            run_version=int(getattr(row, "run_version", 0) or 0),
         )
         for row in file_rows
     }
@@ -371,8 +376,10 @@ async def persist_analysis_results(
     items: Sequence[Mapping[str, Any]],
     item_results: Sequence[Mapping[str, Any]],
     session: AsyncSession,
+    *,
+    file_snapshots: Optional[Mapping[str, FileFieldSnapshot]] = None,
 ) -> None:
-    """把 file 模式的分析结果 upsert 进 analysis_result。
+    """把 file 模式的分析结果通过原子 upsert（带 run_version 守卫）写入 analysis_result。
 
     并发结束后统一执行。**不改 files.progress** —— 管线状态机只由
     pipeline / retry 维护，此接口仅写结果行。报错的 item 整条跳过。
@@ -382,32 +389,22 @@ async def persist_analysis_results(
         if result.get("error") or not result.get("results"):
             continue
         file_id = str(item["file_id"])
+        snapshot = file_snapshots.get(file_id) if file_snapshots else None
+        run_version = snapshot.run_version if snapshot is not None else 0
         for row in result["results"]:
-            existing = (await session.execute(
-                select(AnalysisResult).where(
-                    AnalysisResult.file_id == file_id,
-                    AnalysisResult.rule_id == row["rule_id"],
-                )
-            )).scalar_one_or_none()
-
-            if existing:
-                existing.result_value = row["result"]
-                existing.rule_version = row.get("version", 1)
-                existing.input_values = row["input_values"]
-                existing.reason = row["reason"]
-                existing.source_refs = row["source_refs"]
-                existing.token_usage = row.get("token_usage")
-            else:
-                session.add(AnalysisResult(
-                    file_id=file_id,
-                    rule_id=row["rule_id"],
-                    rule_version=row.get("version", 1),
-                    result_value=row["result"],
-                    input_values=row["input_values"],
-                    reason=row["reason"],
-                    source_refs=row["source_refs"],
-                    token_usage=row.get("token_usage"),
-                ))
+            await upsert_analysis_result(
+                session,
+                file_id=file_id,
+                rule_id=row["rule_id"],
+                rule_version=row.get("version", 1),
+                result_value=row["result"],
+                input_values=row["input_values"],
+                reason=row["reason"],
+                source_refs=row["source_refs"],
+                token_usage=row.get("token_usage"),
+                run_version=run_version,
+                is_failure=not bool(row.get("success", False)),
+            )
     await session.commit()
 
 
@@ -450,7 +447,9 @@ async def run_analysis_batch(
 
     # 规则执行可能长时间等待 LLM；快照已脱离 ORM Session，先结束只读事务归还连接。
     # persist=True 时会在计算结束后重新开启事务写入结果。
-    await session.rollback()
+    rollback_fn = getattr(session, "rollback", None)
+    if callable(rollback_fn):
+        await rollback_fn()
 
     concurrency_cfg = get_config().concurrency
     stage_limiter = get_limiter("global_analysis", concurrency_cfg.global_analysis)
@@ -479,33 +478,49 @@ async def run_analysis_batch(
             "error": error,
         }
 
-    async def run_item(
-        item_index: int,
-        item: Mapping[str, Any],
-    ) -> Dict[str, Any]:
+    # 先校验全部 item 并规划规则队列，再由固定宽度 worker 池按 item 轮转消费（消除 E09 协程风暴）
+    item_states: list[Optional[SimpleNamespace]] = [None] * len(items)
+    ordered_items: list[Dict[str, Any]] = []
+    per_item_queues: list[deque[tuple[int, AnalysisRuleSnapshot]]] = []
+
+    for item_index, item in enumerate(items):
         biz_id = str(item["biz_id"])
         requested_type = item.get("type_id")
         field_source_refs: Mapping[str, dict] = {}
+        snapshot: Optional[FileFieldSnapshot] = None
 
         if from_file:
             file_id = str(item["file_id"])
             snapshot = snapshots.get(file_id)
             if snapshot is None:
-                return _empty_item(
+                ordered_items.append(_empty_item(
                     item_index, biz_id, str(requested_type or ""),
                     f"文件不存在: {file_id}",
-                )
+                ))
+                per_item_queues.append(deque())
+                continue
             if requested_type and str(requested_type) != snapshot.type_id:
-                return _empty_item(
+                ordered_items.append(_empty_item(
                     item_index, biz_id, snapshot.type_id,
                     f"type_id 与文件不一致：请求 {requested_type}，"
                     f"文件实际 {snapshot.type_id}",
-                )
+                ))
+                per_item_queues.append(deque())
+                continue
+            if snapshot.progress != "complete":
+                ordered_items.append(_empty_item(
+                    item_index, biz_id, snapshot.type_id,
+                    f"文件尚未完成提取，无法执行分析（当前状态：{snapshot.progress or 'unknown'}）",
+                ))
+                per_item_queues.append(deque())
+                continue
             if not snapshot.field_values:
-                return _empty_item(
+                ordered_items.append(_empty_item(
                     item_index, biz_id, snapshot.type_id,
                     f"该文件无提取结果: {file_id}",
-                )
+                ))
+                per_item_queues.append(deque())
+                continue
             type_id = snapshot.type_id
             field_values = dict(snapshot.field_values)
             field_source_refs = snapshot.field_source_refs
@@ -513,103 +528,139 @@ async def run_analysis_batch(
             type_id = str(requested_type)
             field_values = dict(item["field_values"])
 
-        # 未知 key / 缺必填要查该类型的参数清单才知道，属于 item 级错误：一个坏
-        # item 不该拖垮整批（能从请求体直接判断的值类型问题已在 422 层拦掉）
         try:
             raw_params = normalize_raw_params(item.get("params"))
-            if from_file:
-                # source=file：文件快照打底，item 传的逐键覆盖
+            if from_file and snapshot is not None:
                 raw_params = {**snapshot.input_params, **raw_params}
             params = resolve_input_params(
                 param_defs_by_type.get(type_id, ()), raw_params
             )
         except ParamValidationError as exc:
-            return _empty_item(item_index, biz_id, type_id, str(exc))
+            ordered_items.append(_empty_item(item_index, biz_id, type_id, str(exc)))
+            per_item_queues.append(deque())
+            continue
 
         plan = plan_rules(
             rules_by_type.get(type_id, []),
             field_values,
             item.get("rule_ids"),
         )
-        rules = plan.rules
-        total = len(rules)
-
-        async def _one_rule(index: int, rule: AnalysisRuleSnapshot) -> Dict[str, Any]:
-            context = {
-                "stage": "analyzing",
-                "task_id": biz_id,
-                "rule_id": rule.rule_id,
-                "index": index,
-            }
-            async with token_usage_scope("rule", rule_id=rule.rule_id) as usage:
-                with work_item():
-                    async with item_limiter.context(context):
-                        async with stage_limiter.context(context):
-                            result = await execute_rule(
-                                rule,
-                                field_values,
-                                require_coverage=plan.require_coverage,
-                                params=params,
-                            )
-                result = {**result, "token_usage": usage.snapshot()}
-            if from_file:
-                result = {
-                    **result,
-                    "source_refs": merge_field_source_refs(
-                        result.get("source_refs"),
-                        rule.depend_fields,
-                        field_source_refs,
-                    ),
-                }
-            return {**result, "index": index, "total": total}
-
-        # 规则之间无依赖（execute_rule 只读 field_values，异常已在内部收敛为
-        # 失败结果），故可并发；as_completed 让 rule_done 完成即推，results
-        # 再按 index 排回配置序，对外聚合口径不变。
-        results: list[Dict[str, Any]] = []
-        tasks = [
-            asyncio.create_task(_one_rule(index, rule))
-            for index, rule in enumerate(rules, start=1)
-        ]
-        try:
-            for completed in asyncio.as_completed(tasks):
-                result = await completed
-                results.append(result)
-                if on_rule_done is not None:
-                    await on_rule_done({
-                        **result,
-                        "item_index": item_index,
-                        "biz_id": biz_id,
-                    })
-        except BaseException:
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            raise
-
-        results.sort(key=lambda row: row["index"])
-        succeeded = sum(1 for result in results if result["success"])
-        return {
+        total = len(plan.rules)
+        item_states[item_index] = SimpleNamespace(
+            biz_id=biz_id,
+            type_id=type_id,
+            field_values=field_values,
+            field_source_refs=field_source_refs,
+            require_coverage=plan.require_coverage,
+            params=params,
+            total=total,
+            unknown_rule_ids=plan.unknown_rule_ids,
+            results=[],
+        )
+        ordered_items.append({
             "item_index": item_index,
             "biz_id": biz_id,
             "type_id": type_id,
             "total": total,
-            "succeeded": succeeded,
-            "failed": total - succeeded,
-            "results": results,
+            "succeeded": 0,
+            "failed": 0,
+            "results": [],
             "unknown_rule_ids": plan.unknown_rule_ids,
+            "error": None,
+        })
+        per_item_queues.append(deque(enumerate(plan.rules, start=1)))
+
+    # 按 item 轮转构造公平待执行队列，防止首个大 item 饿死后续小 item
+    work_queue: deque[tuple[int, int, AnalysisRuleSnapshot]] = deque()
+    active_indices = [i for i, q in enumerate(per_item_queues) if q]
+    while active_indices:
+        next_active: list[int] = []
+        for i in active_indices:
+            rule_idx, rule = per_item_queues[i].popleft()
+            work_queue.append((i, rule_idx, rule))
+            if per_item_queues[i]:
+                next_active.append(i)
+        active_indices = next_active
+
+    total_tasks = len(work_queue)
+    if total_tasks > 0:
+        worker_count = min(total_tasks, max(1, concurrency_cfg.independent_analysis * 2))
+
+        async def _worker() -> None:
+            while work_queue:
+                item_index, index, rule = work_queue.popleft()
+                state = item_states[item_index]
+                context = {
+                    "stage": "analyzing",
+                    "task_id": state.biz_id,
+                    "rule_id": rule.rule_id,
+                    "index": index,
+                }
+                async with token_usage_scope("rule", rule_id=rule.rule_id) as usage:
+                    with work_item():
+                        async with item_limiter.context(context):
+                            async with stage_limiter.context(context):
+                                result = await execute_rule(
+                                    rule,
+                                    state.field_values,
+                                    require_coverage=state.require_coverage,
+                                    params=state.params,
+                                )
+                    result = {**result, "token_usage": usage.snapshot()}
+                if from_file:
+                    result = {
+                        **result,
+                        "source_refs": merge_field_source_refs(
+                            result.get("source_refs"),
+                            rule.depend_fields,
+                            state.field_source_refs,
+                        ),
+                    }
+                packed = {**result, "index": index, "total": state.total}
+                state.results.append(packed)
+                if on_rule_done is not None:
+                    await on_rule_done({
+                        **packed,
+                        "item_index": item_index,
+                        "biz_id": state.biz_id,
+                    })
+
+        workers = [asyncio.create_task(_worker()) for _ in range(worker_count)]
+        try:
+            await asyncio.gather(*workers)
+        except BaseException:
+            for worker in workers:
+                if not worker.done() and worker.cancelling() == 0:
+                    worker.cancel()
+            pending = [worker for worker in workers if not worker.done()]
+            while pending:
+                try:
+                    _, pending_set = await asyncio.wait(pending)
+                    pending = list(pending_set)
+                except asyncio.CancelledError:
+                    pending = [worker for worker in pending if not worker.done()]
+            raise
+
+    for item_index, state in enumerate(item_states):
+        if state is None:
+            continue
+        state.results.sort(key=lambda row: row["index"])
+        succeeded = sum(1 for result in state.results if result["success"])
+        ordered_items[item_index] = {
+            "item_index": item_index,
+            "biz_id": state.biz_id,
+            "type_id": state.type_id,
+            "total": state.total,
+            "succeeded": succeeded,
+            "failed": state.total - succeeded,
+            "results": state.results,
+            "unknown_rule_ids": state.unknown_rule_ids,
             "error": None,
         }
 
-    ordered_items = await asyncio.gather(*(
-        run_item(index, item)
-        for index, item in enumerate(items)
-    ))
-
     # persist 只在 file 模式有意义（values 模式无 file_id，无法定位结果行）
     if from_file and persist:
-        await persist_analysis_results(items, ordered_items, session)
+        await persist_analysis_results(items, ordered_items, session, file_snapshots=snapshots)
 
     return {
         "total_items": len(items),

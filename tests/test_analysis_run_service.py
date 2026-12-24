@@ -551,8 +551,8 @@ async def test_run_analysis_batch_defaults_unknown_rule_ids_without_rule_ids():
 # ── file 模式：并发前批量加载 ─────────────────────────────────
 
 
-def _orm_file(file_id: str, type_id: str = "contract"):
-    return SimpleNamespace(file_id=file_id, type_id=type_id)
+def _orm_file(file_id: str, type_id: str = "contract", progress: str = "complete", run_version: int = 0):
+    return SimpleNamespace(file_id=file_id, type_id=type_id, progress=progress, run_version=run_version)
 
 
 def _orm_extraction(file_id: str, field_id: str, value: str, source_refs=None):
@@ -843,17 +843,20 @@ async def test_run_analysis_batch_releases_read_transaction_before_rule_executio
 async def test_persist_inserts_new_analysis_results(monkeypatch):
     session = FileModeSession(
         rules=[_orm_rule("amount_check", ["amount"], priority=1)],
-        files=[_orm_file("f1")],
+        files=[_orm_file("f1", run_version=7)],
         extractions=[_orm_extraction("f1", "amount", "120")],
     )
+    upserted = []
 
     async def fake_execute(rule, field_values, *, require_coverage=False, **kwargs):
         assert session.transaction_active is False
         return {**_success(rule), "result": "true", "reason": "命中"}
 
+    async def fake_upsert(sess, **kwargs):
+        upserted.append(kwargs)
+
     monkeypatch.setattr(analysis_run_service, "execute_rule", fake_execute)
-    # persist 阶段会再查一次已有结果：返回空表示需要 insert
-    session._batches.append([])
+    monkeypatch.setattr(analysis_run_service, "upsert_analysis_result", fake_upsert)
 
     await analysis_run_service.run_analysis_batch(
         [{"biz_id": "b0", "file_id": "f1"}],
@@ -862,11 +865,12 @@ async def test_persist_inserts_new_analysis_results(monkeypatch):
         persist=True,
     )
 
-    assert len(session.added) == 1
-    row = session.added[0]
-    assert row.file_id == "f1"
-    assert row.rule_id == "amount_check"
-    assert row.result_value == "true"
+    assert len(upserted) == 1
+    assert upserted[0]["file_id"] == "f1"
+    assert upserted[0]["rule_id"] == "amount_check"
+    assert upserted[0]["result_value"] == "true"
+    assert upserted[0]["run_version"] == 7
+    assert upserted[0]["is_failure"] is False
     assert session.rollbacks == 1
     assert session.commits == 1
     assert session.transaction_events == ["rollback", "commit"]
@@ -874,20 +878,21 @@ async def test_persist_inserts_new_analysis_results(monkeypatch):
 
 @pytest.mark.anyio
 async def test_persist_updates_existing_analysis_result(monkeypatch):
+    upserted = []
+
     async def fake_execute(rule, field_values, *, require_coverage=False, **kwargs):
-        return {**_success(rule), "result": "false", "reason": "新理由"}
+        return {**_success(rule), "result": "false", "reason": "新理由", "success": False}
+
+    async def fake_upsert(sess, **kwargs):
+        upserted.append(kwargs)
 
     monkeypatch.setattr(analysis_run_service, "execute_rule", fake_execute)
-    existing = SimpleNamespace(
-        file_id="f1", rule_id="amount_check", result_value="true",
-        input_values={}, reason="老理由", source_refs=None,
-    )
+    monkeypatch.setattr(analysis_run_service, "upsert_analysis_result", fake_upsert)
     session = FileModeSession(
         rules=[_orm_rule("amount_check", ["amount"], priority=1)],
-        files=[_orm_file("f1")],
+        files=[_orm_file("f1", run_version=5)],
         extractions=[_orm_extraction("f1", "amount", "120")],
     )
-    session._batches.append([existing])
 
     await analysis_run_service.run_analysis_batch(
         [{"biz_id": "b0", "file_id": "f1"}],
@@ -896,9 +901,11 @@ async def test_persist_updates_existing_analysis_result(monkeypatch):
         persist=True,
     )
 
-    assert session.added == []
-    assert existing.result_value == "false"
-    assert existing.reason == "新理由"
+    assert len(upserted) == 1
+    assert upserted[0]["result_value"] == "false"
+    assert upserted[0]["reason"] == "新理由"
+    assert upserted[0]["run_version"] == 5
+    assert upserted[0]["is_failure"] is True
 
 
 @pytest.mark.anyio
