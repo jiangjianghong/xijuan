@@ -950,6 +950,35 @@ async def _validate_analysis_batch_limits(
         )
 
 
+def _build_analysis_log_parameters(
+    req: AnalysisRunRequest, items: list[dict[str, Any]]
+) -> Dict[str, Any]:
+    """构建独立分析调用日志的轻量参数摘要，避免与 request_input 重复存储完整请求体。"""
+    biz_ids = [item.get("biz_id") for item in items]
+    rule_count = sum(
+        len(dict.fromkeys(item.get("rule_ids") or []))
+        for item in items
+        if item.get("rule_ids") is not None
+    )
+    return {
+        "mode": req.mode.value,
+        "source": req.source.value,
+        "item_count": len(items),
+        "rule_count": rule_count,
+        "biz_ids_preview": biz_ids[:20],
+    }
+
+
+def _parse_request_body_once(raw_body: str | None, req: AnalysisRunRequest) -> Any:
+    """仅保留一份解析后的请求体，避免并存 body / raw_body / parameters 三份大 JSON。"""
+    if raw_body:
+        try:
+            return json.loads(raw_body)
+        except json.JSONDecodeError:
+            pass
+    return req.model_dump(mode="json")
+
+
 @router.post("/run")
 @with_model_config
 async def run_independent_analysis(
@@ -983,13 +1012,16 @@ async def run_independent_analysis(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     task_id = _new_analysis_task_id()
     raw_body = (await request.body()).decode("utf-8") if request else None
+    parsed_body = _parse_request_body_once(raw_body, req)
     log_id = await create_log(
         log_id=task_id, kind="independent_analysis", status="queued", task_id=task_id,
         type_id=items[0].get("type_id") if len({item.get("type_id") for item in items}) == 1 else None,
-        request_input={"body": json.loads(raw_body) if raw_body else req.model_dump(mode="json"),
-                       "raw_body": raw_body,
-                       "query": list(request.query_params.multi_items()) if request else []},
-        parameters=req.model_dump(mode="json"), created_at=datetime.now(),
+        request_input={
+            "body": parsed_body,
+            "query": list(request.query_params.multi_items()) if request else [],
+        },
+        parameters=_build_analysis_log_parameters(req, items),
+        created_at=datetime.now(),
     )
     if req.mode == AnalysisRunModeEnum.sync:
         try:

@@ -38,7 +38,7 @@ const SettingsManager = {
     GROUPS: [
         { id: 'access_control', label: '接口访问控制', icon: 'shield-check', description: '管理调用程序的密钥与免密访问来源，操作后即时生效' },
         { id: 'callback', label: '异步回调', icon: 'webhook', description: '管线阶段通知 POST 的请求超时' },
-        { id: 'storage', label: 'PDF 存储', icon: 'hard-drive', description: '原始 PDF 容量和保留时间' },
+        { id: 'storage', label: '存储与清理', icon: 'hard-drive', description: '原始 PDF 容量、保留时间及调用日志/分析任务 TTL 清理' },
         { id: 'concurrency', label: '模型并发', icon: 'gauge', description: '模型通道、业务阶段与单任务并发上限' },
         { id: 'mineru', label: '文档解析', icon: 'file-scan', description: '默认解析器、MinerU 服务与上传限制' },
         { id: 'chunking', label: '文本分块', icon: 'split', description: '文本切分长度、重叠与分隔符' },
@@ -206,7 +206,10 @@ const SettingsManager = {
         storage: [
             ['max_total_bytes', 'PDF 总容量上限', 'number', { min: 0, unit: '字节，0 为不限' }],
             ['max_retention_minutes', '最长保留时间', 'number', { min: 0, unit: '分钟，0 为不限' }],
-            ['cleanup_interval_minutes', '清理扫描周期', 'number', { min: 1, unit: '分钟' }],
+            ['cleanup_interval_minutes', '清理扫描周期', 'number', { min: 1, unit: '分钟，变更后立即唤醒清理循环' }],
+            ['invocation_log_retention_days', '调用日志保留天数', 'number', { min: 0, max: 3650, unit: '天（0-3650），0 表示关闭自动清理（仅删终态记录）' }],
+            ['analysis_task_retention_days', '独立分析任务保留天数', 'number', { min: 0, max: 3650, unit: '天（0-3650），0 表示关闭自动清理（仅删终态记录）' }],
+            ['retention_batch_size', '清理单批删除上限', 'number', { min: 50, max: 5000, step: 50, unit: '条/批（50-5000），分批短事务避免长时间锁表' }],
         ],
         concurrency: [
             ['global_llm', '全局文本 LLM 并发', 'number', { min: 1 }],

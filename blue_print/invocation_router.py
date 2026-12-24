@@ -16,11 +16,41 @@ from model.tables import File, InvocationLog
 router = APIRouter(prefix="/invocations", tags=["invocations"])
 
 
-def _summary(row) -> dict:
-    now = row.finished_at or datetime.now()
-    parameters = row.parameters or {}
-    items = parameters.get("items", [])
+_MAX_BIZ_IDS_PREVIEW = 20
+_LIST_EXCLUDED_COLUMNS = frozenset({"request_input", "parameters", "stage_times", "result"})
+
+
+def _extract_parameters_summary(parameters: dict | None) -> dict:
+    """从 parameters 提取轻量摘要，兼容新摘要格式与历史完整格式并截断 biz_ids。"""
+    params = parameters if isinstance(parameters, dict) else {}
+    if isinstance(params.get("biz_ids_preview"), list):
+        biz_ids = list(params["biz_ids_preview"][:_MAX_BIZ_IDS_PREVIEW])
+        item_count = int(params.get("item_count") or len(biz_ids))
+    else:
+        items = params.get("items") or []
+        if not isinstance(items, list):
+            items = []
+        biz_ids = [
+            item.get("biz_id") if isinstance(item, dict) else None
+            for item in items[:_MAX_BIZ_IDS_PREVIEW]
+        ]
+        item_count = (
+            int(params["item_count"])
+            if params.get("item_count") is not None
+            else len(items)
+        )
     return {
+        "mode": params.get("mode"),
+        "stage": params.get("stage"),
+        "source": params.get("source"),
+        "item_count": item_count,
+        "biz_ids": biz_ids,
+    }
+
+
+def _summary(row, *, include_parameters: bool = True) -> dict:
+    now = row.finished_at or datetime.now()
+    summary = {
         "log_id": row.log_id, "kind": row.kind, "status": row.status,
         "file_id": row.file_id, "task_id": row.task_id, "type_id": row.type_id,
         "file_name": row.file_name, "file_size": row.file_size,
@@ -29,14 +59,16 @@ def _summary(row) -> dict:
         "estimated_total_tokens": row.estimated_total_tokens,
         "actual_calls": row.actual_calls,
         "estimated_calls": row.estimated_calls,
-        "mode": parameters.get("mode"), "stage": parameters.get("stage"),
-        "source": parameters.get("source"), "item_count": len(items),
-        "biz_ids": [item.get("biz_id") for item in items],
         "created_at": row.created_at, "started_at": row.started_at,
         "finished_at": row.finished_at, "updated_at": row.updated_at,
         "duration_ms": max(0, int((now - row.created_at).total_seconds() * 1000)),
         "error": row.error,
     }
+    if include_parameters:
+        summary.update(_extract_parameters_summary(getattr(row, "parameters", None)))
+    else:
+        summary.update(mode=None, stage=None, source=None, item_count=0, biz_ids=[])
+    return summary
 
 
 @router.get("", response_model=ResponseWrapper)
@@ -47,9 +79,9 @@ async def list_invocations(
     q: str = Query("", max_length=512), type_id: str = "",
     db: AsyncSession = Depends(get_db),
 ):
-    # 列表不读取输入原文和结果大 JSON；展开详情时再读取。
+    # 列表不读取输入原文、参数大 JSON、阶段耗时和结果大 JSON；展开详情时再读取。
     columns = [column for column in InvocationLog.__table__.columns
-               if column.name not in {"request_input", "stage_times", "result"}]
+               if column.name not in _LIST_EXCLUDED_COLUMNS]
     stmt = select(*columns)
     count = select(func.count(InvocationLog.log_id))
     conditions = []
@@ -68,7 +100,7 @@ async def list_invocations(
         InvocationLog.created_at.desc(), InvocationLog.log_id.desc()
     ).offset((page - 1) * page_size).limit(page_size))).all()
     total = int((await db.execute(count.where(*conditions))).scalar() or 0)
-    return ResponseWrapper(data={"items": [_summary(row) for row in rows], "total": total,
+    return ResponseWrapper(data={"items": [_summary(row, include_parameters=False) for row in rows], "total": total,
                                  "page": page, "page_size": page_size})
 
 

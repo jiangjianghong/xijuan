@@ -15,16 +15,21 @@ import weakref
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Iterator, Literal
+from typing import Any, Iterator, Literal
 
 from loguru import logger
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from model.database import get_session_factory
-from model.tables import File
+from model.tables import AnalysisTask, File, InvocationLog
+from service.settings_service import register_config_swapped_hook
 from utils import vl_client
-from utils.config import get_config
+from utils.config import AppConfig, get_config
+
+INVOCATION_TERMINAL_STATES: tuple[str, ...] = ("complete", "partial_failed", "failed")
+ANALYSIS_TASK_TERMINAL_STATES: tuple[str, ...] = ("complete", "failed", "analysis_failed")
+_DB_CLEANUP_BATCH_PAUSE_SECONDS = 0.05
 
 PROTECTED_STATES: tuple[str, ...] = (
     "queued",
@@ -411,6 +416,8 @@ async def _run_retention_pass(session: AsyncSession) -> None:
 
 
 # 按事件循环隔离的保留清理唤醒信号与防重入锁/脏位，避免跨 loop 复用报错
+_loop_registry_lock = threading.Lock()
+_last_storage_signature: tuple[int, ...] | None = None
 _retention_events: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Event] = (
     weakref.WeakKeyDictionary()
 )
@@ -422,17 +429,69 @@ _retention_dirty_flags: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, lis
 )
 
 
+def _storage_signature(storage_cfg: object) -> tuple[int, ...]:
+    """提取 storage 组影响保留清理周期与 TTL 的关键参数签名。"""
+    return (
+        int(getattr(storage_cfg, "max_total_bytes", 0) or 0),
+        int(getattr(storage_cfg, "max_retention_minutes", 0) or 0),
+        int(getattr(storage_cfg, "cleanup_interval_minutes", 10) or 10),
+        int(getattr(storage_cfg, "protect_recent_minutes", 15) or 15),
+        int(getattr(storage_cfg, "invocation_log_retention_days", 0) or 0),
+        int(getattr(storage_cfg, "analysis_task_retention_days", 0) or 0),
+        int(getattr(storage_cfg, "retention_batch_size", 500) or 500),
+    )
+
+
+def _record_storage_signature(storage_cfg: object) -> None:
+    global _last_storage_signature
+    sig = _storage_signature(storage_cfg)
+    with _loop_registry_lock:
+        _last_storage_signature = sig
+
+
+def _wake_all_retention_loops() -> None:
+    """线程安全地唤醒所有已注册事件循环上的清理循环。"""
+    with _loop_registry_lock:
+        items = list(_retention_events.items())
+    try:
+        current_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+    except RuntimeError:
+        current_loop = None
+    for loop, event in items:
+        if loop.is_closed():
+            continue
+        if current_loop is loop:
+            event.set()
+        else:
+            try:
+                loop.call_soon_threadsafe(event.set)
+            except RuntimeError:
+                continue
+
+
+def _handle_config_swapped(new_cfg: AppConfig) -> None:
+    """配置热替换回调：仅当 storage 组变更时跨线程安全唤醒后台清理循环。"""
+    global _last_storage_signature
+    new_sig = _storage_signature(new_cfg.storage)
+    with _loop_registry_lock:
+        changed = _last_storage_signature != new_sig
+        _last_storage_signature = new_sig
+    if changed:
+        _wake_all_retention_loops()
+
+
 def _get_retention_lock_and_dirty() -> tuple[asyncio.Lock, list[bool]]:
     """获取当前运行事件循环对应的防重入锁与合并脏位（惰性创建）。"""
     loop = asyncio.get_running_loop()
-    lock = _retention_locks.get(loop)
-    if lock is None:
-        lock = asyncio.Lock()
-        _retention_locks[loop] = lock
-    dirty = _retention_dirty_flags.get(loop)
-    if dirty is None:
-        dirty = [False]
-        _retention_dirty_flags[loop] = dirty
+    with _loop_registry_lock:
+        lock = _retention_locks.get(loop)
+        if lock is None:
+            lock = asyncio.Lock()
+            _retention_locks[loop] = lock
+        dirty = _retention_dirty_flags.get(loop)
+        if dirty is None:
+            dirty = [False]
+            _retention_dirty_flags[loop] = dirty
     return lock, dirty
 
 
@@ -455,14 +514,99 @@ async def enforce_pdf_retention(session: AsyncSession) -> None:
                 break
 
 
+async def _cleanup_table_in_batches(
+    model_cls: type[InvocationLog] | type[AnalysisTask],
+    pk_col: Any,
+    terminal_states: tuple[str, ...],
+    retention_days_attr: str,
+) -> int:
+    """按 DB 时钟分批短事务删除终态过期记录，每批之间休眠让出 DB 锁与事件循环。"""
+    deleted_total = 0
+    session_factory = get_session_factory()
+    while True:
+        cfg = get_config().storage
+        days = int(getattr(cfg, retention_days_attr, 0) or 0)
+        if days <= 0:
+            break
+        batch_size = max(1, min(5000, int(getattr(cfg, "retention_batch_size", 500) or 500)))
+        async with session_factory() as session:
+            db_now = await _fetch_db_now(session)
+            cutoff = db_now - timedelta(days=days)
+            id_rows = (
+                await session.execute(
+                    select(pk_col)
+                    .where(
+                        model_cls.status.in_(terminal_states),
+                        model_cls.created_at < cutoff,
+                    )
+                    .order_by(model_cls.created_at.asc(), pk_col.asc())
+                    .limit(batch_size)
+                )
+            ).scalars().all()
+            if not id_rows:
+                await session.rollback()
+                break
+            res = await session.execute(
+                delete(model_cls).where(
+                    pk_col.in_(id_rows),
+                    model_cls.status.in_(terminal_states),
+                )
+            )
+            await session.commit()
+            batch_deleted = int(res.rowcount or 0)
+        deleted_total += batch_deleted
+        if batch_deleted <= 0 or len(id_rows) < batch_size:
+            break
+        await asyncio.sleep(_DB_CLEANUP_BATCH_PAUSE_SECONDS)
+    return deleted_total
+
+
+async def cleanup_expired_db_records() -> dict[str, int]:
+    """按 storage TTL 热配置分批短事务清理终态过期 invocation_log 与 analysis_task。
+
+    默认 retention_days=0 时直接跳过，保护历史审计数据。
+    仅删除已终态记录，绝不触碰 queued / running / analyzing 等活跃任务。
+    """
+    cfg = get_config().storage
+    inv_days = int(getattr(cfg, "invocation_log_retention_days", 0) or 0)
+    task_days = int(getattr(cfg, "analysis_task_retention_days", 0) or 0)
+    if inv_days <= 0 and task_days <= 0:
+        return {"invocation_log": 0, "analysis_task": 0}
+
+    inv_deleted = 0
+    if inv_days > 0:
+        inv_deleted = await _cleanup_table_in_batches(
+            InvocationLog,
+            InvocationLog.log_id,
+            INVOCATION_TERMINAL_STATES,
+            "invocation_log_retention_days",
+        )
+    task_deleted = 0
+    if task_days > 0:
+        task_deleted = await _cleanup_table_in_batches(
+            AnalysisTask,
+            AnalysisTask.task_id,
+            ANALYSIS_TASK_TERMINAL_STATES,
+            "analysis_task_retention_days",
+        )
+    if inv_deleted or task_deleted:
+        logger.info(
+            "数据库过期记录清理: invocation_log 删除 {} 条, analysis_task 删除 {} 条",
+            inv_deleted,
+            task_deleted,
+        )
+    return {"invocation_log": inv_deleted, "analysis_task": task_deleted}
+
+
 def _get_retention_event() -> asyncio.Event:
     """获取当前运行事件循环对应的保留清理唤醒事件（惰性创建）。"""
     loop = asyncio.get_running_loop()
-    event = _retention_events.get(loop)
-    if event is None:
-        event = asyncio.Event()
-        _retention_events[loop] = event
-    return event
+    with _loop_registry_lock:
+        event = _retention_events.get(loop)
+        if event is None:
+            event = asyncio.Event()
+            _retention_events[loop] = event
+        return event
 
 
 def trigger_retention_check() -> None:
@@ -474,20 +618,25 @@ def trigger_retention_check() -> None:
         loop = asyncio.get_running_loop()
     except RuntimeError:
         return
-    event = _retention_events.get(loop)
-    if event is None:
-        event = asyncio.Event()
-        _retention_events[loop] = event
+    with _loop_registry_lock:
+        event = _retention_events.get(loop)
+        if event is None:
+            event = asyncio.Event()
+            _retention_events[loop] = event
     event.set()
 
 
+register_config_swapped_hook(_handle_config_swapped)
+
+
 async def retention_loop() -> None:
-    """后台周期任务:每 cleanup_interval_minutes 分钟或收到合并唤醒后执行一次 PDF 保留清理。
+    """后台周期任务:每 cleanup_interval_minutes 分钟或收到合并/热配置唤醒后执行清理。
 
     启动时 run_init 已清理过一次,故循环先等待间隔或唤醒信号再执行。
     clear() 位于执行前,确保清理期间到达的新唤醒不会丢失。
     整体 try/except 包裹,单轮失败只记日志不杀循环;收到取消向上抛出以便优雅退出。
     """
+    _record_storage_signature(get_config().storage)
     event = _get_retention_event()
     while True:
         interval = max(1, get_config().storage.cleanup_interval_minutes) * 60
@@ -504,3 +653,9 @@ async def retention_loop() -> None:
             raise
         except Exception as e:
             logger.error("PDF 保留策略后台清理失败: {}", e)
+        try:
+            await cleanup_expired_db_records()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.error("数据库过期记录后台清理失败: {}", e)
