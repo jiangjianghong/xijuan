@@ -41,6 +41,7 @@ from xijuan_agent.calculator import evaluate_expression
 
 DEFAULT_RESULT_MAX_CHARS = 20000
 MAX_PDF_PAGES_PER_CALL = 8
+_COMPACT_TABLE_THREAD_THRESHOLD_BYTES = 8 * 1024
 _BATCH_MILVUS_MAX_LIMIT = 16384
 _DEFAULT_SEARCH_VECTOR_DB_ANN = search_vector_db_ann
 FILE_IDS_PROPERTY = {
@@ -410,6 +411,16 @@ def compact_html_table(raw_content: str) -> str:
     return cleaned if cleaned and len(cleaned) <= len(raw_content) else raw_content
 
 
+async def _compact_html_table_async(raw_content: str) -> str:
+    """大表（>= 8KB）移入工作线程执行 HTMLParser 与正则清理，避免阻塞主事件循环。"""
+    if (
+        len(raw_content) >= _COMPACT_TABLE_THREAD_THRESHOLD_BYTES // 3
+        and len(raw_content.encode("utf-8")) >= _COMPACT_TABLE_THREAD_THRESHOLD_BYTES
+    ):
+        return await asyncio.to_thread(compact_html_table, raw_content)
+    return compact_html_table(raw_content)
+
+
 def _bounded_int(value: Any, name: str, default: int, minimum: int = 1, maximum: int = 20) -> int:
     if value is None:
         return default
@@ -471,11 +482,60 @@ def _json_result(
         result = {"truncated": True, "sources": sources, "original_chars": len(serialized), "message": message}
         text, key = serialized, "preview"
     result[key] = ""
+    base_serialized = encode(result)
+    base_tokens = (
+        count_tokens(base_serialized, encoding_name)
+        if max_tokens is not None
+        else 0
+    )
     # 极小预算或超长来源名称时退化为有明确标记的预览，保证 JSON 始终有效。
-    if not within_limits(encode(result)):
+    if len(base_serialized) > max_chars or (
+        max_tokens is not None and base_tokens > max_tokens
+    ):
         result = {"truncated": True, "message": message}
         text, key = serialized, "preview"
-    low, high = 0, min(len(text), max_chars)
+        result[key] = ""
+        base_serialized = encode(result)
+        if max_tokens is not None:
+            base_tokens = count_tokens(base_serialized, encoding_name)
+    if len(base_serialized) > max_chars or (
+        max_tokens is not None and base_tokens > max_tokens
+    ):
+        return base_serialized
+
+    char_room = max(0, max_chars - len(base_serialized))
+    low, high = 0, min(len(text), char_room)
+    if max_tokens is not None and high > 0:
+        token_room = max_tokens - base_tokens
+        if token_room <= 0:
+            high = 0
+        else:
+            # 字节/字符粗裁：先按保守比例探测一次以迅速收窄二分上界，减少反复 json.dumps + count_tokens
+            probe = min(high, max(16, token_room * 4))
+            result[key] = text[:probe]
+            probe_encoded = encode(result)
+            if len(probe_encoded) > max_chars:
+                high = probe - 1
+            else:
+                probe_tokens = count_tokens(probe_encoded, encoding_name)
+                if probe_tokens <= max_tokens:
+                    low = probe
+                else:
+                    added_tokens = max(1, probe_tokens - base_tokens)
+                    estimated_high = min(
+                        probe - 1,
+                        max(1, int(probe * token_room / added_tokens) + 16),
+                    )
+                    result[key] = text[:estimated_high]
+                    est_encoded = encode(result)
+                    if (
+                        len(est_encoded) <= max_chars
+                        and count_tokens(est_encoded, encoding_name) <= max_tokens
+                    ):
+                        low = estimated_high
+                        high = probe - 1
+                    else:
+                        high = estimated_high - 1
     while low < high:
         middle = (low + high + 1) // 2
         result[key] = text[:middle]
@@ -843,14 +903,17 @@ async def _search_vector_db_batch(
 
 
 async def execute_tool(name: str, args: dict[str, Any], context: AgentToolContext) -> ToolOutput:
-    def result_json(value: Any) -> str:
-        return _json_result(
-            value, context.tool_result_max_chars, context.tool_result_max_tokens,
+    async def result_json(value: Any) -> str:
+        return await asyncio.to_thread(
+            _json_result,
+            value,
+            context.tool_result_max_chars,
+            context.tool_result_max_tokens,
             encoding_name=context.encoding_name,
         )
 
     if name == "calculator":
-        return ToolOutput(result_json(evaluate_expression(args.get("expression"), args.get("precision"))))
+        return ToolOutput(await result_json(evaluate_expression(args.get("expression"), args.get("precision"))))
 
     available_files = context.iter_files()
     if not available_files:
@@ -867,6 +930,7 @@ async def execute_tool(name: str, args: dict[str, Any], context: AgentToolContex
         before = _bounded_int(args.get("context_before"), "context_before", 200, 0, 2000)
         after = _bounded_int(args.get("context_after"), "context_after", 200, 0, 2000)
         top_k = _bounded_int(args.get("top_k"), "top_k", 8)
+        # extraction_service.search_context 内部已拆为 _search_context_sync 并通过 asyncio.to_thread 执行
         rows = []
         for item in files:
             found = await search_context(
@@ -875,7 +939,7 @@ async def execute_tool(name: str, args: dict[str, Any], context: AgentToolContex
                 item.snapshot.chunks,
             )
             rows.extend(_tag_source(item, row) for row in found)
-        return ToolOutput(result_json(_merge_ranked(rows, top_k)))
+        return ToolOutput(await result_json(_merge_ranked(rows, top_k)))
 
     if name == "list_sections":
         result = []
@@ -885,7 +949,7 @@ async def execute_tool(name: str, args: dict[str, Any], context: AgentToolContex
                 _tag_source(item, {"section_index": section.index, "number": section.number, "title": section.title, "level": section.level, "numbered": section.numbered, "is_toc": section.is_toc})
                 for section in sections
             )
-        return ToolOutput(result_json(result))
+        return ToolOutput(await result_json(result))
 
     if name == "read_section":
         item = _selected_file(args, context)
@@ -900,7 +964,7 @@ async def execute_tool(name: str, args: dict[str, Any], context: AgentToolContex
                 section = min(body_matches, key=lambda entry: (entry.index < index, abs(entry.index - index)))
         body = item.snapshot.content[section.start_pos:section.tree_end_pos]
         result = _tag_source(item, {"section_index": section.index, "number": section.number, "title": section.title, "level": section.level, "content": body, "truncated": False})
-        return ToolOutput(result_json(result))
+        return ToolOutput(await result_json(result))
 
     if name == "search_rule":
         keywords = _keywords(args.get("keywords"))
@@ -915,15 +979,17 @@ async def execute_tool(name: str, args: dict[str, Any], context: AgentToolContex
         search_config = {"keywords": keywords, "direction": direction, "max_length": max_length, "max_results": top_k, "max_total_results": top_k}
         if stop_words is not None:
             search_config["stop_words"] = stop_words
+        # extraction_service.search_rule 内部已拆为 _search_rule_sync 并通过 asyncio.to_thread 执行
         rows = []
         for item in files:
             found = await search_rule(item.snapshot.content, search_config, item.snapshot.chunks)
             rows.extend(_tag_source(item, row) for row in found)
-        return ToolOutput(result_json(_merge_ranked(rows, top_k)))
+        return ToolOutput(await result_json(_merge_ranked(rows, top_k)))
 
     if name == "search_chunk_db":
         keywords = _keywords(args.get("keywords"))
         top_k = _bounded_int(args.get("top_k"), "top_k", 8)
+        # extraction_service.search_chunk_db 内部已拆为 _search_chunk_db_sync 并通过 asyncio.to_thread 执行
         rows = []
         for item in files:
             found = await search_chunk_db(
@@ -932,7 +998,7 @@ async def execute_tool(name: str, args: dict[str, Any], context: AgentToolContex
                 item.snapshot.chunks,
             )
             rows.extend(_tag_source(item, row) for row in found)
-        return ToolOutput(result_json(_merge_ranked(rows, top_k)))
+        return ToolOutput(await result_json(_merge_ranked(rows, top_k)))
 
     if name == "search_bm25":
         query = args.get("query_text")
@@ -943,7 +1009,7 @@ async def execute_tool(name: str, args: dict[str, Any], context: AgentToolContex
         for item in files:
             found = await asyncio.to_thread(search_bm25, item.file_id, {"query_text": query.strip(), "top_k": top_k}, item.snapshot.chunks)
             rows.extend(_tag_source(item, row) for row in found)
-        return ToolOutput(result_json(_merge_ranked(rows, top_k)))
+        return ToolOutput(await result_json(_merge_ranked(rows, top_k)))
 
     if name == "search_vector_db":
         query = args.get("query_text")
@@ -966,9 +1032,9 @@ async def execute_tool(name: str, args: dict[str, Any], context: AgentToolContex
                     rows.extend(_tag_source(item, row) for row in found)
                 except Exception as exc:
                     errors.append({"file_id": item.file_id, "file_name": item.file_name, "error": str(exc)})
-            return ToolOutput(result_json({"results": _merge_ranked(rows, top_k), "errors": errors}))
+            return ToolOutput(await result_json({"results": _merge_ranked(rows, top_k), "errors": errors}))
         results, errors = await _search_vector_db_batch(files, query_text, top_k)
-        return ToolOutput(result_json({"results": results, "errors": errors}))
+        return ToolOutput(await result_json({"results": results, "errors": errors}))
 
     if name == "search_page":
         page_range = args.get("page_range")
@@ -988,7 +1054,7 @@ async def execute_tool(name: str, args: dict[str, Any], context: AgentToolContex
                 fragment = (content or "")[:chars_left]
                 result.append(_tag_source(item, {"page_num": int(page), "content": fragment, "truncated": len(fragment) < len(content or "")}))
                 chars_left -= len(fragment)
-        return ToolOutput(result_json({"pages": result, "truncated": chars_left <= 0}))
+        return ToolOutput(await result_json({"pages": result, "truncated": chars_left <= 0}))
 
     if name == "list_tables":
         result = []
@@ -997,7 +1063,7 @@ async def execute_tool(name: str, args: dict[str, Any], context: AgentToolContex
                 _tag_source(item, {"table_index": table.table_index, "table_name": table.table_name or f"表格{table.table_index}", "page_num": table.page_num or ""})
                 for table in sorted(item.snapshot.tables, key=lambda entry: entry.table_index)
             )
-        return ToolOutput(result_json(result))
+        return ToolOutput(await result_json(result))
 
     if name == "read_table":
         item = _selected_file(args, context)
@@ -1005,9 +1071,9 @@ async def execute_tool(name: str, args: dict[str, Any], context: AgentToolContex
         table = next((entry for entry in item.snapshot.tables if entry.table_index == index), None)
         if table is None:
             raise ValueError("table_index 不存在；请先调用 list_tables，并确认 file_id")
-        content = compact_html_table(table.table_content or "")
+        content = await _compact_html_table_async(table.table_content or "")
         result = _tag_source(item, {"table_index": index, "table_name": table.table_name or f"表格{index}", "page_num": table.page_num or "", "table_content": content, "truncated": False})
-        return ToolOutput(result_json(result))
+        return ToolOutput(await result_json(result))
 
     if name == "web_search":
         query = args.get("query")
@@ -1019,7 +1085,7 @@ async def execute_tool(name: str, args: dict[str, Any], context: AgentToolContex
         if freshness is not None and freshness not in allowed_freshness:
             raise ValueError("freshness 不合法")
         formatted, results = await bocha_web_search(query.strip(), count=count, freshness=freshness)
-        return ToolOutput(result_json({"summary": formatted, "results": results}))
+        return ToolOutput(await result_json({"summary": formatted, "results": results}))
 
     if name == "pdf_reader":
         item = _selected_file(args, context)

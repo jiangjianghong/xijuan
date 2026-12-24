@@ -191,7 +191,12 @@ def _call_function(name: str, args: list[Decimal | list[Decimal]]) -> Decimal:
             return _from_float(math.log(x_val), "log")
         if scalars[1] <= 0 or scalars[1] == 1:
             raise ValueError("log 底数必须大于 0 且不等于 1")
-        return _from_float(math.log(x_val, _to_float(scalars[1], "log")), "log")
+        base_val = _to_float(scalars[1], "log")
+        try:
+            result = math.log(x_val, base_val)
+        except (ZeroDivisionError, ValueError, OverflowError) as exc:
+            raise ValueError("log 底数过于接近 1 或参数超出可计算范围") from exc
+        return _from_float(result, "log")
     if func == "log10":
         (x,) = _require_scalars(args, "log10", 1, 1)
         if x <= 0:

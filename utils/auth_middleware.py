@@ -307,7 +307,10 @@ class AuthMiddleware:
         async def secured_send(message):
             if message["type"] == "http.response.start":
                 headers = list(message.get("headers", []))
-                headers.extend([(b"cache-control", b"no-store"), (b"x-content-type-options", b"nosniff"),
+                # 仅在响应头尚未设置 cache-control 时补 no-store，保留附件私有缓存与 SSE no-cache。
+                if not any(name.lower() == b"cache-control" for name, _ in headers):
+                    headers.append((b"cache-control", b"no-store"))
+                headers.extend([(b"x-content-type-options", b"nosniff"),
                                 (b"x-frame-options", b"DENY"), (b"referrer-policy", b"same-origin")])
                 message = {**message, "headers": headers}
             await send(message)

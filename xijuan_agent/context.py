@@ -8,6 +8,8 @@ import copy
 import hashlib
 import inspect
 import json
+import threading
+from collections import OrderedDict
 from contextlib import aclosing, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Awaitable, Callable
@@ -61,6 +63,26 @@ _MIN_MASK_CHARS = 500
 _WEB_SEARCH_MIN_MASK_TOKENS = 1500
 
 
+_MESSAGE_TOKEN_CACHE_MAX_SIZE = 4096
+_message_token_cache_lock = threading.Lock()
+_message_token_cache: OrderedDict[tuple[Any, ...], int] = OrderedDict()
+
+
+def clear_message_token_cache() -> None:
+    """清空旁路消息级 token 估算缓存。"""
+    with _message_token_cache_lock:
+        _message_token_cache.clear()
+
+
+def _text_cache_key(text: str) -> tuple[Any, ...]:
+    if len(text) < 256:
+        return ("s", text)
+    digest = hashlib.blake2b(
+        text.encode("utf-8", errors="surrogatepass"), digest_size=16
+    ).digest()
+    return ("h", len(text), digest)
+
+
 def _public_message(message: dict[str, Any]) -> dict[str, Any]:
     """返回发往模型及用于 token 估算的公开消息视图，剥离 `_agent_*` 内部字段。"""
     return {
@@ -68,6 +90,93 @@ def _public_message(message: dict[str, Any]) -> dict[str, Any]:
         for key, value in message.items()
         if not key.startswith("_agent_")
     }
+
+
+def _summarize_data_image_url(url: str) -> str:
+    if url.startswith("data:image/") and ";base64," in url:
+        header, _, b64_data = url.partition(";base64,")
+        if len(b64_data) > 64:
+            return f"{header};base64,len={len(b64_data)},head={b64_data[:16]},tail={b64_data[-16:]}"
+    return url
+
+
+def _fingerprint_message(message: dict[str, Any]) -> dict[str, Any]:
+    """构造用于快照指纹哈希的消息视图：剥离 `_agent_*` 并将大 base64 页图转为摘要。"""
+    normalized = _public_message(message)
+    content = normalized.get("content")
+    if isinstance(content, list):
+        safe_content = []
+        changed = False
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "image_url":
+                img_obj = item.get("image_url")
+                if isinstance(img_obj, dict) and isinstance(img_obj.get("url"), str):
+                    summarized = _summarize_data_image_url(img_obj["url"])
+                    if summarized != img_obj["url"]:
+                        safe_content.append({
+                            **item,
+                            "image_url": {**img_obj, "url": summarized},
+                        })
+                        changed = True
+                        continue
+            safe_content.append(item)
+        if changed:
+            normalized["content"] = safe_content
+    return normalized
+
+
+def _clone_json_value(value: Any) -> Any:
+    """轻量克隆消息字典/列表容器，避免 copy.deepcopy 的递归反射开销。"""
+    if isinstance(value, dict):
+        return {k: _clone_json_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_clone_json_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_clone_json_value(item) for item in value)
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    return copy.deepcopy(value)
+
+
+def _clone_message_list(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [_clone_json_value(msg) for msg in messages]
+
+
+def estimate_single_message_tokens(
+    message: dict[str, Any], encoding_name: str | None = None
+) -> int:
+    """估算单条消息 token（使用旁路 LRU 缓存，绝不向消息字典写入私有字段）。"""
+    image_count = 0
+    normalized = _public_message(message)
+    content = normalized.get("content")
+    if isinstance(content, list):
+        safe_content = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "image_url":
+                image_count += 1
+                safe_content.append({"type": "image_url", "image_url": {"url": "[PDF page image]"}})
+            else:
+                safe_content.append(item)
+        normalized["content"] = safe_content
+    try:
+        encoded = json.dumps(normalized, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        encoded = str(normalized)
+
+    counter_fn = count_tokens
+    cache_key = (encoding_name, id(counter_fn), _text_cache_key(encoded))
+    with _message_token_cache_lock:
+        encoded_tokens = _message_token_cache.get(cache_key)
+        if encoded_tokens is not None:
+            _message_token_cache.move_to_end(cache_key)
+    if encoded_tokens is None:
+        encoded_tokens = counter_fn(encoded, encoding_name)
+        with _message_token_cache_lock:
+            _message_token_cache[cache_key] = encoded_tokens
+            _message_token_cache.move_to_end(cache_key)
+            while len(_message_token_cache) > _MESSAGE_TOKEN_CACHE_MAX_SIZE:
+                _message_token_cache.popitem(last=False)
+    return encoded_tokens + image_count * 1536
 
 
 def estimate_tokens(messages: list[dict[str, Any]], encoding_name: str | None = None) -> int:
@@ -78,23 +187,7 @@ def estimate_tokens(messages: list[dict[str, Any]], encoding_name: str | None = 
     """
     total = 0
     for message in messages:
-        image_count = 0
-        normalized = _public_message(message)
-        content = normalized.get("content")
-        if isinstance(content, list):
-            safe_content = []
-            for item in content:
-                if isinstance(item, dict) and item.get("type") == "image_url":
-                    image_count += 1
-                    safe_content.append({"type": "image_url", "image_url": {"url": "[PDF page image]"}})
-                else:
-                    safe_content.append(item)
-            normalized["content"] = safe_content
-        try:
-            encoded = json.dumps(normalized, ensure_ascii=False, separators=(",", ":"))
-        except (TypeError, ValueError):
-            encoded = str(normalized)
-        total += count_tokens(encoded, encoding_name) + image_count * 1536
+        total += estimate_single_message_tokens(message, encoding_name)
     return max(1, total)
 
 
@@ -172,56 +265,58 @@ def _truncate_markdown_to_tokens(
     if budget <= 0:
         return truncate_text_to_tokens(text, max_tokens, encoding_name=encoding_name)
 
-    kept_lines: list[str] = []
-    for line in text.splitlines():
-        candidate = "\n".join(kept_lines + [line])
+    lines = text.splitlines()
+    low, high = 0, len(lines)
+    while low < high:
+        mid = (low + high + 1) // 2
+        candidate = "\n".join(lines[:mid])
         if count_tokens(candidate, encoding_name) <= budget:
-            kept_lines.append(line)
+            low = mid
         else:
-            break
-    if kept_lines:
-        return "\n".join(kept_lines) + suffix
+            high = mid - 1
+    while low > 0 and count_tokens("\n".join(lines[:low]) + suffix, encoding_name) > max_tokens:
+        low -= 1
+    if low > 0:
+        return "\n".join(lines[:low]) + suffix
     return truncate_text_to_tokens(text, budget, encoding_name=encoding_name) + suffix
 
 
-def serialize_for_summary(
-    messages: list[dict[str, Any]],
+def _format_summary_line(message: dict[str, Any]) -> str:
+    """将单条消息格式化为供 L3 台账摘要提炼的文本行。"""
+    role = str(message.get("role") or "unknown")
+    if role == "assistant" and message.get("tool_calls"):
+        calls = []
+        for call in message.get("tool_calls") or []:
+            function = call.get("function") or {}
+            calls.append(
+                f"{function.get('name') or 'unknown'}({function.get('arguments') or '{}'})"
+            )
+        assistant_text = _content_text(message.get("content")).strip()
+        call_text = "调用工具：" + "; ".join(calls)
+        text = f"{assistant_text}\n{call_text}" if assistant_text else call_text
+    elif role == "tool":
+        call_id = message.get("tool_call_id") or ""
+        raw_content = message.get("_agent_raw_content")
+        if message.get("_agent_skill_inline"):
+            skill_name = str(message.get("_agent_skill_inline"))
+            body = json.dumps({"activated": skill_name}, ensure_ascii=False)
+        elif isinstance(raw_content, str) and raw_content:
+            body = raw_content
+        else:
+            body = _content_text(message.get("content"))
+        text = f"工具结果 {call_id}：{body}"
+    else:
+        text = _content_text(message.get("content"))
+    return f"{role}: {text}"
+
+
+def _finalize_summary_text(
+    lines: list[str],
     max_chars: int = 50000,
     *,
     max_tokens: int = 16000,
     encoding_name: str | None = None,
 ) -> str:
-    """序列化历史摘要，并同时受字符安全上限和 Token 预算约束。
-
-    若工具消息已被 L2 观察遮蔽，优先使用 `_agent_raw_content` 无损原文供 L3 台账提炼。
-    """
-    lines: list[str] = []
-    for message in messages:
-        role = str(message.get("role") or "unknown")
-        if role == "assistant" and message.get("tool_calls"):
-            calls = []
-            for call in message.get("tool_calls") or []:
-                function = call.get("function") or {}
-                calls.append(
-                    f"{function.get('name') or 'unknown'}({function.get('arguments') or '{}'})"
-                )
-            assistant_text = _content_text(message.get("content")).strip()
-            call_text = "调用工具：" + "; ".join(calls)
-            text = f"{assistant_text}\n{call_text}" if assistant_text else call_text
-        elif role == "tool":
-            call_id = message.get("tool_call_id") or ""
-            raw_content = message.get("_agent_raw_content")
-            if message.get("_agent_skill_inline"):
-                skill_name = str(message.get("_agent_skill_inline"))
-                body = json.dumps({"activated": skill_name}, ensure_ascii=False)
-            elif isinstance(raw_content, str) and raw_content:
-                body = raw_content
-            else:
-                body = _content_text(message.get("content"))
-            text = f"工具结果 {call_id}：{body}"
-        else:
-            text = _content_text(message.get("content"))
-        lines.append(f"{role}: {text}")
     text = "\n".join(lines)
     if len(text) > max_chars:
         marker = "\n[中间部分因摘要输入预算省略]\n"
@@ -242,10 +337,30 @@ def serialize_for_summary(
             if count_tokens(clipped, encoding_name) <= max_tokens:
                 text = clipped
                 break
-            side_budget -= 1
+            side_budget = max(0, side_budget - max(1, side_budget // 50))
         else:
             text = truncate_text_to_tokens(text, max_tokens, encoding_name=encoding_name)
     return text
+
+
+def serialize_for_summary(
+    messages: list[dict[str, Any]],
+    max_chars: int = 50000,
+    *,
+    max_tokens: int = 16000,
+    encoding_name: str | None = None,
+) -> str:
+    """序列化历史摘要，并同时受字符安全上限和 Token 预算约束。
+
+    若工具消息已被 L2 观察遮蔽，优先使用 `_agent_raw_content` 无损原文供 L3 台账提炼。
+    """
+    lines = [_format_summary_line(message) for message in messages]
+    return _finalize_summary_text(
+        lines,
+        max_chars=max_chars,
+        max_tokens=max_tokens,
+        encoding_name=encoding_name,
+    )
 
 
 def remove_image_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -325,6 +440,13 @@ def _tool_groups(messages: list[dict[str, Any]]) -> list[tuple[int, int]]:
     return groups
 
 
+def _last_assistant_index(messages: list[dict[str, Any]]) -> int:
+    for idx in range(len(messages) - 1, -1, -1):
+        if messages[idx].get("role") == "assistant":
+            return idx
+    return -1
+
+
 def _has_following_assistant(messages: list[dict[str, Any]], index_after: int) -> bool:
     return any(msg.get("role") == "assistant" for msg in messages[index_after:])
 
@@ -351,11 +473,12 @@ def offload_consumed_images(
     绝不卸载。
     """
     offloaded = 0
+    last_assistant_idx = _last_assistant_index(messages)
     for idx in range(max(0, start_index), len(messages)):
         message = messages[idx]
         if not _is_image_message(message):
             continue
-        if not _has_following_assistant(messages, idx + 1):
+        if idx >= last_assistant_idx:
             continue
         content = message.get("content")
         image_count = sum(
@@ -590,6 +713,22 @@ def _tool_call_lookup(messages: list[dict[str, Any]]) -> dict[str, tuple[str, st
     return lookup
 
 
+def _apply_calibration(
+    msg_tokens: int,
+    *,
+    overhead_tokens: int = 0,
+    tool_schema_tokens: int = 0,
+    reserved_output_tokens: int = 0,
+    calibration_ratio: float = 1.0,
+) -> int:
+    safe_msg_tokens = max(1, msg_tokens)
+    if tool_schema_tokens > 0 or reserved_output_tokens > 0:
+        prompt_tokens = max(1, round((safe_msg_tokens + tool_schema_tokens) * calibration_ratio))
+        return prompt_tokens + reserved_output_tokens
+    prompt_tokens = max(1, round(safe_msg_tokens * calibration_ratio))
+    return prompt_tokens + overhead_tokens
+
+
 def _calibrated_total_tokens(
     messages: list[dict[str, Any]],
     *,
@@ -600,11 +739,92 @@ def _calibrated_total_tokens(
     encoding_name: str | None = None,
 ) -> int:
     msg_tokens = estimate_tokens(messages, encoding_name)
-    if tool_schema_tokens > 0 or reserved_output_tokens > 0:
-        prompt_tokens = max(1, round((msg_tokens + tool_schema_tokens) * calibration_ratio))
-        return prompt_tokens + reserved_output_tokens
-    prompt_tokens = max(1, round(msg_tokens * calibration_ratio))
-    return prompt_tokens + overhead_tokens
+    return _apply_calibration(
+        msg_tokens,
+        overhead_tokens=overhead_tokens,
+        tool_schema_tokens=tool_schema_tokens,
+        reserved_output_tokens=reserved_output_tokens,
+        calibration_ratio=calibration_ratio,
+    )
+
+
+def _plan_observation_masks(
+    messages: list[dict[str, Any]],
+    *,
+    keep_recent_groups: int,
+    trigger_tokens: int,
+    target_tokens: int,
+    overhead_tokens: int = 0,
+    tool_schema_tokens: int = 0,
+    reserved_output_tokens: int = 0,
+    start_index: int = 0,
+    calibration_ratio: float = 1.0,
+    encoding_name: str | None = None,
+    force: bool = False,
+) -> tuple[int, dict[int, dict[str, Any]]]:
+    """线性复杂度计算 L2 观察遮蔽替换表（纯读不改写输入列表，便于线程化安全执行）。"""
+    per_msg_tokens = [estimate_single_message_tokens(msg, encoding_name) for msg in messages]
+    total_msg_tokens = sum(per_msg_tokens)
+    current_tokens = _apply_calibration(
+        total_msg_tokens,
+        overhead_tokens=overhead_tokens,
+        tool_schema_tokens=tool_schema_tokens,
+        reserved_output_tokens=reserved_output_tokens,
+        calibration_ratio=calibration_ratio,
+    )
+    if not force and current_tokens <= trigger_tokens:
+        return 0, {}
+
+    groups = _tool_groups(messages)
+    eligible_count = max(0, len(groups) - max(1, keep_recent_groups))
+    if eligible_count <= 0:
+        return 0, {}
+
+    last_assistant_idx = _last_assistant_index(messages)
+    call_lookup = _tool_call_lookup(messages)
+    replacements: dict[int, dict[str, Any]] = {}
+    masked_count = 0
+    for start, end in groups[:eligible_count]:
+        if start < start_index:
+            continue
+        if end > last_assistant_idx:
+            continue
+        group_changed = False
+        for idx in range(start + 1, end):
+            msg = messages[idx]
+            if msg.get("role") != "tool":
+                continue
+            if msg.get("_agent_masked") or msg.get("_agent_skill_inline"):
+                continue
+            raw_content = msg.get("content")
+            if not isinstance(raw_content, str):
+                continue
+            tool_name, raw_args = call_lookup.get(str(msg.get("tool_call_id") or ""), ("", "{}"))
+            masked_text = _build_masked_tool_content(tool_name, raw_args, raw_content, encoding_name)
+            if masked_text is None:
+                continue
+            updated = dict(msg)
+            updated["_agent_raw_content"] = raw_content
+            updated["_agent_masked"] = True
+            updated["content"] = masked_text
+            old_tok = per_msg_tokens[idx]
+            new_tok = estimate_single_message_tokens(updated, encoding_name)
+            total_msg_tokens += new_tok - old_tok
+            per_msg_tokens[idx] = new_tok
+            replacements[idx] = updated
+            masked_count += 1
+            group_changed = True
+        if group_changed:
+            current_tokens = _apply_calibration(
+                total_msg_tokens,
+                overhead_tokens=overhead_tokens,
+                tool_schema_tokens=tool_schema_tokens,
+                reserved_output_tokens=reserved_output_tokens,
+                calibration_ratio=calibration_ratio,
+            )
+            if current_tokens <= target_tokens:
+                break
+    return masked_count, replacements
 
 
 def mask_old_observations(
@@ -628,61 +848,21 @@ def mask_old_observations(
     - 绝不遮蔽尚未被模型消费的工具组（其后必须已有 `assistant` 消息）；
     - 原文暂存在 `_agent_raw_content`，供后续 L3 台账摘要提炼无损事实。
     """
-    current_tokens = _calibrated_total_tokens(
+    masked_count, replacements = _plan_observation_masks(
         messages,
+        keep_recent_groups=keep_recent_groups,
+        trigger_tokens=trigger_tokens,
+        target_tokens=target_tokens,
         overhead_tokens=overhead_tokens,
         tool_schema_tokens=tool_schema_tokens,
         reserved_output_tokens=reserved_output_tokens,
+        start_index=start_index,
         calibration_ratio=calibration_ratio,
         encoding_name=encoding_name,
+        force=force,
     )
-    if not force and current_tokens <= trigger_tokens:
-        return 0
-
-    groups = _tool_groups(messages)
-    eligible_count = max(0, len(groups) - max(1, keep_recent_groups))
-    if eligible_count <= 0:
-        return 0
-
-    call_lookup = _tool_call_lookup(messages)
-    masked_count = 0
-    for start, end in groups[:eligible_count]:
-        if start < start_index:
-            continue
-        if not _has_following_assistant(messages, end):
-            continue
-        group_changed = False
-        for idx in range(start + 1, end):
-            msg = messages[idx]
-            if msg.get("role") != "tool":
-                continue
-            if msg.get("_agent_masked") or msg.get("_agent_skill_inline"):
-                continue
-            raw_content = msg.get("content")
-            if not isinstance(raw_content, str):
-                continue
-            tool_name, raw_args = call_lookup.get(str(msg.get("tool_call_id") or ""), ("", "{}"))
-            masked_text = _build_masked_tool_content(tool_name, raw_args, raw_content, encoding_name)
-            if masked_text is None:
-                continue
-            updated = dict(msg)
-            updated["_agent_raw_content"] = raw_content
-            updated["_agent_masked"] = True
-            updated["content"] = masked_text
-            messages[idx] = updated
-            masked_count += 1
-            group_changed = True
-        if group_changed:
-            current_tokens = _calibrated_total_tokens(
-                messages,
-                overhead_tokens=overhead_tokens,
-                tool_schema_tokens=tool_schema_tokens,
-                reserved_output_tokens=reserved_output_tokens,
-                calibration_ratio=calibration_ratio,
-                encoding_name=encoding_name,
-            )
-            if current_tokens <= target_tokens:
-                break
+    for idx, updated in replacements.items():
+        messages[idx] = updated
     return masked_count
 
 
@@ -819,7 +999,7 @@ class CompactionPlan:
             "content": f"{MEMORY_MARKER}\n{_MEMORY_HEADER}\n{body}",
         }
 
-        retained = copy.deepcopy(self.retained)
+        retained = _clone_message_list(self.retained)
         # 若前缀中包含本轮内联激活的 Skill，在合并重建时顺带升格为顶部稳定 Skill system 消息。
         if self.promoted_skills and self.resolve_skill_message is not None:
             existing_system_contents = {
@@ -894,10 +1074,11 @@ def _select_force_cutoff(
         return None
 
     # 保护尚未被模型消费的末尾 PDF 页图组。
+    last_assistant_idx = _last_assistant_index(messages)
     last_start, last_end = groups[-1]
     last_has_unread_image = (
         any(_is_image_message(item) for item in messages[last_start:last_end])
-        and not _has_following_assistant(messages, last_end)
+        and last_end > last_assistant_idx
     )
     eligible_groups = groups[:-1] if last_has_unread_image else groups
     if not eligible_groups:
@@ -907,53 +1088,45 @@ def _select_force_cutoff(
         return eligible_groups[0][1]
 
     goal = target_tokens if target_tokens is not None else int(max_tokens * 0.72)
-    current_total = _calibrated_total_tokens(
-        messages,
+    per_msg_tokens = [estimate_single_message_tokens(msg, encoding_name) for msg in messages]
+    total_msg_tokens = sum(per_msg_tokens)
+    current_total = _apply_calibration(
+        total_msg_tokens,
         overhead_tokens=overhead_tokens,
         tool_schema_tokens=tool_schema_tokens,
         reserved_output_tokens=reserved_output_tokens,
         calibration_ratio=calibration_ratio,
-        encoding_name=encoding_name,
     )
     if current_total <= goal:
         return eligible_groups[0][1]
 
-    def _projected_after_cutoff(cutoff: int) -> int:
-        prefix = messages[:cutoff]
-        retained = [
-            msg for idx, msg in enumerate(prefix)
-            if idx == latest_question or (msg.get("role") == "system" and not _is_memory(msg))
-        ]
-        removed = [
-            msg for idx, msg in enumerate(prefix)
-            if idx != latest_question and (msg.get("role") != "system" or _is_memory(msg))
-        ]
-        removed_tokens = estimate_tokens(removed, encoding_name) if removed else 0
-        # 粗估摘要后新增台账开销（受总预算比例与实际移除体积双约束）。
-        est_ledger = min(
-            min(2000, max(120, int(max_tokens * 0.12))),
-            max(80, removed_tokens // 3),
-        )
-        return _calibrated_total_tokens(
-            retained + messages[cutoff:],
-            overhead_tokens=overhead_tokens,
-            tool_schema_tokens=tool_schema_tokens,
-            reserved_output_tokens=reserved_output_tokens,
-            calibration_ratio=calibration_ratio,
-            encoding_name=encoding_name,
-        ) + round(est_ledger * calibration_ratio)
-
-    # 第一阶段：尽量保留最后一组新鲜证据，在 older_groups 内一次找到满足 goal 的最小切点。
+    # 第一阶段：用单调前缀累加 O(N) 扫描较早组，找到满足 goal 的最小切点。
     older_groups = eligible_groups[:-1] if len(eligible_groups) > 1 else []
     if older_groups:
+        ledger_ratio_cap = min(2000, max(120, int(max_tokens * 0.12)))
+        removed_tokens = 0
+        cursor = 0
+        last_projected = current_total
         for group_idx in range(len(older_groups)):
             cutoff = older_groups[group_idx][1]
-            if _projected_after_cutoff(cutoff) <= goal:
+            for idx in range(cursor, cutoff):
+                msg = messages[idx]
+                if idx != latest_question and (msg.get("role") != "system" or _is_memory(msg)):
+                    removed_tokens += per_msg_tokens[idx]
+            cursor = cutoff
+            est_ledger = min(ledger_ratio_cap, max(80, removed_tokens // 3))
+            last_projected = _apply_calibration(
+                total_msg_tokens - removed_tokens,
+                overhead_tokens=overhead_tokens,
+                tool_schema_tokens=tool_schema_tokens,
+                reserved_output_tokens=reserved_output_tokens,
+                calibration_ratio=calibration_ratio,
+            ) + round(est_ledger * calibration_ratio)
+            if last_projected <= goal:
                 return cutoff
         # 若切掉全部较早组已能满足硬上限 max_tokens，仍优先保住最后一组新鲜工具结果。
-        last_older_cutoff = older_groups[-1][1]
-        if _projected_after_cutoff(last_older_cutoff) <= max_tokens:
-            return last_older_cutoff
+        if last_projected <= max_tokens:
+            return older_groups[-1][1]
 
     # 第二阶段：单靠较早组无法满足硬上限（或只有 1 组且不含未读页图），纳入全部可选组。
     return eligible_groups[-1][1]
@@ -997,45 +1170,86 @@ def plan_compaction(
         cutoff = max(0, latest_question)
 
     prefix = messages[:cutoff]
-    retained = [
-        message for index, message in enumerate(prefix)
-        if index == latest_question or (message.get("role") == "system" and not _is_memory(message))
-    ]
-    removed = [
-        message for index, message in enumerate(prefix)
-        if index != latest_question and (message.get("role") != "system" or _is_memory(message))
-    ]
+    retained_indices: list[int] = []
+    removed_indices: list[int] = []
+    memory_flags: list[bool] = []
+    for index, message in enumerate(prefix):
+        is_mem = _is_memory(message)
+        memory_flags.append(is_mem)
+        if index == latest_question or (message.get("role") == "system" and not is_mem):
+            retained_indices.append(index)
+        else:
+            removed_indices.append(index)
     # 只有记忆或当前问题时不能继续摘要自己，否则会每轮重复整理。
-    if not any(not _is_memory(message) for message in removed):
+    if not any(not memory_flags[index] for index in removed_indices):
         return None
 
-    existing_memories = [_extract_memory_body(msg) for msg in prefix if _is_memory(msg)]
+    retained = [prefix[index] for index in retained_indices]
+    existing_memories = [
+        _extract_memory_body(prefix[index])
+        for index in range(len(prefix))
+        if memory_flags[index]
+    ]
     existing_ledger = "\n\n".join(part for part in existing_memories if part).strip()
 
-    delta_messages = [msg for msg in prefix if msg.get("role") != "system"]
-    delta_transcript = serialize_for_summary(delta_messages, encoding_name=encoding_name)
-    full_transcript = serialize_for_summary(
-        [msg for msg in prefix if msg.get("role") != "system" or _is_memory(msg)],
-        encoding_name=encoding_name,
+    # 单次格式化全部前缀消息行，并按索引子集复用序列化文本与 token 计数
+    summary_lines = [_format_summary_line(msg) for msg in prefix]
+    delta_indices = tuple(
+        index for index, msg in enumerate(prefix) if msg.get("role") != "system"
     )
-    removed_new = [msg for msg in removed if not _is_memory(msg)]
-    removed_new_transcript = serialize_for_summary(removed_new, encoding_name=encoding_name)
-    removed_total_transcript = serialize_for_summary(removed, encoding_name=encoding_name)
+    full_indices = tuple(
+        index
+        for index, msg in enumerate(prefix)
+        if msg.get("role") != "system" or memory_flags[index]
+    )
+    removed_new_indices = tuple(
+        index for index in removed_indices if not memory_flags[index]
+    )
+    removed_total_indices = tuple(removed_indices)
+
+    transcript_cache: dict[tuple[int, ...], tuple[str, int]] = {}
+
+    def _build_transcript(indices: tuple[int, ...], *, need_tokens: bool) -> tuple[str, int]:
+        cached = transcript_cache.get(indices)
+        if cached is not None:
+            text_val, tok_val = cached
+            if not need_tokens or tok_val >= 0:
+                return text_val, tok_val
+            tok_val = count_tokens(text_val, encoding_name)
+            transcript_cache[indices] = (text_val, tok_val)
+            return text_val, tok_val
+        text_val = _finalize_summary_text(
+            [summary_lines[index] for index in indices],
+            encoding_name=encoding_name,
+        )
+        tok_val = count_tokens(text_val, encoding_name) if need_tokens else -1
+        transcript_cache[indices] = (text_val, tok_val)
+        return text_val, tok_val
+
+    delta_transcript, _ = _build_transcript(delta_indices, need_tokens=False)
+    full_transcript, _ = _build_transcript(full_indices, need_tokens=False)
+    _, removed_new_tokens = _build_transcript(removed_new_indices, need_tokens=True)
+    _, removed_total_tokens = _build_transcript(removed_total_indices, need_tokens=True)
 
     summary_tokens = _compute_ledger_budget(
         max_tokens=max_tokens,
         existing_ledger=existing_ledger,
-        removed_new_tokens=count_tokens(removed_new_transcript, encoding_name),
-        removed_total_tokens=count_tokens(removed_total_transcript, encoding_name),
+        removed_new_tokens=removed_new_tokens,
+        removed_total_tokens=removed_total_tokens,
         encoding_name=encoding_name,
     )
     promoted_skills = tuple(_inline_skill_names_in(prefix))
     fingerprint = hashlib.sha256(
-        json.dumps([_public_message(m) for m in prefix], ensure_ascii=False, sort_keys=True).encode()
+        json.dumps(
+            [_fingerprint_message(m) for m in prefix],
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
     ).hexdigest()
     return CompactionPlan(
-        prefix=copy.deepcopy(prefix),
-        retained=copy.deepcopy(retained),
+        prefix=_clone_message_list(prefix),
+        retained=_clone_message_list(retained),
         transcript=full_transcript,
         fingerprint=fingerprint,
         summary_tokens=summary_tokens,
@@ -1093,6 +1307,7 @@ class ContextWindow:
         self.plan: CompactionPlan | None = None
         self.attempted: set[str] = set()
         self.sequence = 0
+        self.mutation_version = 0
 
     def record_actual_usage(
         self,
@@ -1138,6 +1353,8 @@ class ContextWindow:
             return None
         summary = self.task.result()
         changed = self.plan.apply(messages, summary) if self.plan else False
+        if changed:
+            self.mutation_version += 1
         self.task = None
         self.plan = None
         return {
@@ -1164,13 +1381,16 @@ class ContextWindow:
             # 在途 L3 任务锁定了 messages[:prefix_len]，L1/L2 与推理链清理仅操作其后区间，避免误伤快照匹配。
             locked_prefix_len = len(self.plan.prefix) if (self.task is not None and self.plan is not None) else 0
 
-            strip_stale_reasoning(messages, start_index=locked_prefix_len)
+            if strip_stale_reasoning(messages, start_index=locked_prefix_len) > 0:
+                self.mutation_version += 1
 
             if self.enable_image_offload:
-                offload_consumed_images(messages, start_index=locked_prefix_len)
+                if offload_consumed_images(messages, start_index=locked_prefix_len) > 0:
+                    self.mutation_version += 1
 
-            tokens = self.estimate_request_tokens(
-                messages,
+            tokens = await asyncio.to_thread(
+                self.estimate_request_tokens,
+                list(messages),
                 overhead_tokens=overhead_tokens,
                 tool_schema_tokens=tool_schema_tokens,
                 reserved_output_tokens=reserved_output_tokens,
@@ -1179,8 +1399,9 @@ class ContextWindow:
 
             if self.enable_observation_masking:
                 keep_groups = 1 if over_budget else self.mask_recent_tool_rounds
-                masked = mask_old_observations(
-                    messages,
+                masked, replacements = await asyncio.to_thread(
+                    _plan_observation_masks,
+                    list(messages),
                     keep_recent_groups=keep_groups,
                     trigger_tokens=self.mask_threshold_tokens,
                     target_tokens=self.mask_target_tokens,
@@ -1193,8 +1414,12 @@ class ContextWindow:
                     force=over_budget,
                 )
                 if masked > 0:
-                    tokens = self.estimate_request_tokens(
-                        messages,
+                    for idx, updated in replacements.items():
+                        messages[idx] = updated
+                    self.mutation_version += 1
+                    tokens = await asyncio.to_thread(
+                        self.estimate_request_tokens,
+                        list(messages),
                         overhead_tokens=overhead_tokens,
                         tool_schema_tokens=tool_schema_tokens,
                         reserved_output_tokens=reserved_output_tokens,
@@ -1209,8 +1434,9 @@ class ContextWindow:
                 continue
             if tokens <= self.threshold_tokens and not over_budget:
                 return
-            plan = plan_compaction(
-                messages,
+            plan = await asyncio.to_thread(
+                plan_compaction,
+                list(messages),
                 recent_tool_rounds=self.recent_tool_rounds,
                 max_tokens=self.max_tokens,
                 overhead_tokens=overhead_tokens,
@@ -1221,8 +1447,9 @@ class ContextWindow:
                 resolve_skill_message=self.resolve_skill_message,
             )
             if over_budget and (plan is None or plan.fingerprint in self.attempted):
-                plan = plan_compaction(
-                    messages,
+                plan = await asyncio.to_thread(
+                    plan_compaction,
+                    list(messages),
                     recent_tool_rounds=self.recent_tool_rounds,
                     force=True,
                     max_tokens=self.max_tokens,

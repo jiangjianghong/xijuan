@@ -413,30 +413,66 @@ async def agent_page():
     return FileResponse(_PAGE, media_type="text/html; charset=utf-8")
 
 
+_MAX_FILE_SEARCH_PAGE_SIZE = 50
+_MAX_FILE_SEARCH_QUERY_LEN = 100
+_MAX_FILE_SEARCH_PAGE = 1000
+
+
 @router.get("/files")
 async def list_agent_files(
-    q: str = Query(default="", max_length=200),
-    page: int = Query(default=1, ge=1),
-    page_size: int = Query(default=20, ge=1, le=50),
+    q: str = Query(default="", max_length=_MAX_FILE_SEARCH_QUERY_LEN),
+    type_id: str | None = Query(default=None, max_length=64),
+    page: int = Query(default=1, ge=1, le=_MAX_FILE_SEARCH_PAGE),
+    page_size: int = Query(default=20, ge=1, le=_MAX_FILE_SEARCH_PAGE_SIZE),
 ):
-    """给工作台选择器使用的已处理文件搜索列表。"""
+    """给工作台选择器使用的已处理文件搜索列表（优先按状态/类型过滤，避免无条件前导通配符扫表）。"""
+    resolved_q = "" if isinstance(q, QueryParam) else str(q or "")
+    resolved_type_id = (
+        None if isinstance(type_id, QueryParam) or type_id is None else str(type_id).strip()
+    )
+    resolved_page = 1 if isinstance(page, QueryParam) else max(1, min(int(page), _MAX_FILE_SEARCH_PAGE))
+    resolved_page_size = (
+        20
+        if isinstance(page_size, QueryParam)
+        else max(1, min(int(page_size), _MAX_FILE_SEARCH_PAGE_SIZE))
+    )
+
+    filters = [FileModel.progress == "complete"]
+    if resolved_type_id:
+        filters.append(FileModel.type_id == resolved_type_id)
+    query = resolved_q.strip()[:_MAX_FILE_SEARCH_QUERY_LEN]
+    if query:
+        escaped_query = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        if len(query) == 1:
+            # 单字符仅做前缀匹配，避免前导 % 触发全表扫描
+            prefix_pattern = f"{escaped_query}%"
+            filters.append(
+                or_(
+                    FileModel.file_name.ilike(prefix_pattern, escape="\\"),
+                    FileModel.file_id.ilike(prefix_pattern, escape="\\"),
+                )
+            )
+        else:
+            name_pattern = f"%{escaped_query}%"
+            id_pattern = f"%{escaped_query}%" if len(query) >= 6 else f"{escaped_query}%"
+            filters.append(
+                or_(
+                    FileModel.file_name.ilike(name_pattern, escape="\\"),
+                    FileModel.file_id.ilike(id_pattern, escape="\\"),
+                )
+            )
     async with get_session_factory()() as session:
-        filters = [FileModel.progress == "complete"]
-        query = q.strip()
-        if query:
-            escaped_query = query.replace("%", "\\%").replace("_", "\\_")
-            pattern = f"%{escaped_query}%"
-            filters.append(or_(FileModel.file_name.ilike(pattern, escape="\\"), FileModel.file_id.ilike(pattern, escape="\\")))
         total = await session.scalar(select(func.count(FileModel.file_id)).where(*filters)) or 0
         rows = (
             await session.execute(
                 select(FileModel.file_id, FileModel.file_name, FileModel.create_time, FileModel.type_id)
                 .where(*filters)
                 .order_by(FileModel.create_time.desc())
-                .offset((page - 1) * page_size)
-                .limit(page_size)
+                .offset((resolved_page - 1) * resolved_page_size)
+                .limit(resolved_page_size)
             )
         ).all()
+        await release_read_transaction(session)
     return {
         "items": [
             {
@@ -448,8 +484,8 @@ async def list_agent_files(
             for row in rows
         ],
         "total": total,
-        "page": page,
-        "page_size": page_size,
+        "page": resolved_page,
+        "page_size": resolved_page_size,
     }
 
 

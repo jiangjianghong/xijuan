@@ -22,7 +22,7 @@ from utils.config import (
     resolve_agent_helper_config,
 )
 from utils.tokenizer import encoding_name_for, truncate_text_to_tokens
-from utils.token_usage import has_token_usage_scope, record_token_usage
+from utils.token_usage import has_complete_usage, has_token_usage_scope, record_token_usage
 from service.extraction_service import parse_sections
 from service.extraction_snapshot import (
     ChunkRow,
@@ -49,6 +49,9 @@ from xijuan_agent.tools import (
     limit_tool_output,
 )
 
+
+MAX_TOOL_CALLS_PER_ROUND = 10
+SINGLE_TOOL_TIMEOUT_SEC = 30.0
 
 SYSTEM_PROMPT = """你是析卷文档研究智能体。用户会在当前对话中添加一个或多个已处理的 PDF 文件；这些文件在对话期间持续有效，开始新对话后清空。你可以迭代调用文档检索、表格读取、联网搜索、PDF 图片阅读和计算器工具。
 
@@ -400,16 +403,19 @@ async def _stream_turn(
                     if tool_calls:
                         assistant_message["tool_calls"] = [tool_calls[index] for index in sorted(tool_calls)]
                     if has_token_usage_scope():
-                        encoding_name = encoding_name_for(get_config())
-                        prompt_estimate = estimate_tokens(messages, encoding_name)
-                        if tool_schemas:
-                            prompt_estimate += estimate_tokens([
-                                {"role": "system", "content": tool_schemas}
-                            ], encoding_name)
-                        record_token_usage(
-                            "agent", usage, estimated_prompt_tokens=prompt_estimate,
-                            estimated_completion_tokens=estimate_tokens([assistant_message], encoding_name),
-                        )
+                        if has_complete_usage(usage):
+                            record_token_usage("agent", usage)
+                        else:
+                            encoding_name = encoding_name_for(get_config())
+                            prompt_estimate = estimate_tokens(messages, encoding_name)
+                            if tool_schemas:
+                                prompt_estimate += estimate_tokens([
+                                    {"role": "system", "content": tool_schemas}
+                                ], encoding_name)
+                            record_token_usage(
+                                "agent", usage, estimated_prompt_tokens=prompt_estimate,
+                                estimated_completion_tokens=estimate_tokens([assistant_message], encoding_name),
+                            )
                     yield {"type": "turn_complete", "round": round_number, "message": assistant_message, "usage": usage}
                     return
                 except (httpx.HTTPError, RuntimeError, ValueError) as exc:
@@ -941,6 +947,11 @@ async def iter_agent_events(
         )
         used_rounds = 0
         last_usage = None
+        last_actual_prompt_tokens: int | None = None
+        last_uncalibrated_prompt_tokens: int | None = None
+        last_actual_msg_count = 0
+        last_actual_schema_tokens = 0
+        last_actual_mutation_version = -1
 
         while True:
             tool_schemas = (
@@ -960,13 +971,38 @@ async def iter_agent_events(
             )) as prepare_events:
                 async for event in prepare_events:
                     yield event
-            raw_msg_tokens = estimate_tokens(messages, encoding_name)
-            calibrated_msg_tokens = max(1, round(raw_msg_tokens * window.calibration_ratio))
-            calibrated_request_tokens = window.estimate_request_tokens(
-                messages,
-                tool_schema_tokens=tool_schema_tokens,
-                reserved_output_tokens=reserved_output_tokens,
+            can_incremental_estimate = (
+                last_actual_prompt_tokens is not None
+                and last_uncalibrated_prompt_tokens is not None
+                and window.mutation_version == last_actual_mutation_version
+                and len(messages) >= last_actual_msg_count
+                and tool_schema_tokens == last_actual_schema_tokens
             )
+            if can_incremental_estimate:
+                tail_messages = messages[last_actual_msg_count:]
+                tail_tokens = (
+                    await asyncio.to_thread(estimate_tokens, tail_messages, encoding_name)
+                    if tail_messages
+                    else 0
+                )
+                prompt_estimate = last_actual_prompt_tokens + tail_tokens
+                raw_prompt_estimate = last_uncalibrated_prompt_tokens + tail_tokens
+                calibrated_msg_tokens = max(1, prompt_estimate - tool_schema_tokens)
+                calibrated_request_tokens = prompt_estimate + reserved_output_tokens
+            else:
+                raw_msg_tokens = await asyncio.to_thread(
+                    estimate_tokens, list(messages), encoding_name
+                )
+                raw_prompt_estimate = raw_msg_tokens + tool_schema_tokens
+                calibrated_msg_tokens = max(1, round(raw_msg_tokens * window.calibration_ratio))
+                calibrated_request_tokens = (
+                    max(1, round(raw_prompt_estimate * window.calibration_ratio))
+                    + reserved_output_tokens
+                    if (tool_schema_tokens > 0 or reserved_output_tokens > 0)
+                    else calibrated_msg_tokens
+                )
+            request_msg_count = len(messages)
+            request_mutation_version = window.mutation_version
             yield {
                 "type": "context_window",
                 "estimated_tokens": calibrated_msg_tokens,
@@ -979,7 +1015,6 @@ async def iter_agent_events(
             turn_message = None
             turn_error = None
             turn_usage = None
-            raw_prompt_estimate = raw_msg_tokens + tool_schema_tokens
             async with aclosing(_stream_turn(
                 messages, config, round_number=round_number, tool_schemas=tool_schemas
             )) as turn_stream:
@@ -1005,6 +1040,16 @@ async def iter_agent_events(
                 if actual_prompt is None:
                     actual_prompt = turn_usage.get("input_tokens")
                 window.record_actual_usage(raw_prompt_estimate, actual_prompt)
+                if (
+                    isinstance(actual_prompt, int)
+                    and not isinstance(actual_prompt, bool)
+                    and actual_prompt > 0
+                ):
+                    last_actual_prompt_tokens = actual_prompt
+                    last_uncalibrated_prompt_tokens = raw_prompt_estimate
+                    last_actual_msg_count = request_msg_count
+                    last_actual_schema_tokens = tool_schema_tokens
+                    last_actual_mutation_version = request_mutation_version
             calls = turn_message.get("tool_calls") or []
             if not calls:
                 messages.append(turn_message)
@@ -1034,6 +1079,24 @@ async def iter_agent_events(
                 call_id = call.get("id") or f"call_{used_rounds}_{len(messages)}"
                 activated_inline_skill: str | None = None
                 public_tool_content: str | None = None
+                if call_index >= MAX_TOOL_CALLS_PER_ROUND:
+                    output = _tool_error(f"单轮工具调用超过上限 {MAX_TOOL_CALLS_PER_ROUND}，请分批调用")
+                    tool_message: dict[str, Any] = {
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": output.content,
+                        "_agent_tool_round": used_rounds,
+                    }
+                    messages.append(tool_message)
+                    yield {
+                        "type": "tool_result",
+                        "round": used_rounds,
+                        "tool_call_id": call_id,
+                        "name": name,
+                        "content": output.content,
+                        "images": [],
+                    }
+                    continue
                 try:
                     arguments = _tool_arguments(call)
                 except ValueError as exc:
@@ -1085,7 +1148,19 @@ async def iter_agent_events(
                             output = _tool_error(f"工具未由当前 Skill 启用: {name}")
                         else:
                             try:
-                                output = await execute_tool(name, arguments, context)
+                                output = await asyncio.wait_for(
+                                    execute_tool(name, arguments, context),
+                                    timeout=SINGLE_TOOL_TIMEOUT_SEC,
+                                )
+                            except asyncio.TimeoutError:
+                                logger.warning(
+                                    "Agent 工具 {} 执行超时（超过 {}s）",
+                                    name,
+                                    SINGLE_TOOL_TIMEOUT_SEC,
+                                )
+                                output = _tool_error(
+                                    f"工具执行超时（超过 {SINGLE_TOOL_TIMEOUT_SEC:g} 秒），请缩小查询范围或稍后重试"
+                                )
                             except Exception as exc:
                                 logger.warning("Agent 工具 {} 执行失败: {}", name, exc)
                                 output = _tool_error(str(exc))

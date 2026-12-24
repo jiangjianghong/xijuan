@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import re
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -13,6 +15,33 @@ import yaml
 
 SKILLS_ROOT = Path(__file__).parent / "skills"
 _NAME_PATTERN = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
+_SKILL_CACHE_MAX_SIZE = 128
+_cache_lock = threading.Lock()
+_metadata_cache: OrderedDict[tuple[str, int, int, str], tuple[SkillMetadata, tuple[str, ...]]] = OrderedDict()
+_skill_cache: OrderedDict[tuple[str, int, int, str], "LoadedSkill"] = OrderedDict()
+
+
+def clear_skill_cache() -> None:
+    """清空技能元数据与正文解析缓存。"""
+    with _cache_lock:
+        _metadata_cache.clear()
+        _skill_cache.clear()
+
+
+def _lru_get(cache: OrderedDict, key: tuple[str, int, int, str]):
+    with _cache_lock:
+        value = cache.get(key)
+        if value is not None:
+            cache.move_to_end(key)
+        return value
+
+
+def _lru_set(cache: OrderedDict, key: tuple[str, int, int, str], value: Any) -> None:
+    with _cache_lock:
+        cache[key] = value
+        cache.move_to_end(key)
+        while len(cache) > _SKILL_CACHE_MAX_SIZE:
+            cache.popitem(last=False)
 
 
 @dataclass(frozen=True)
@@ -86,6 +115,14 @@ def _frontmatter(lines: list[str], directory_name: str) -> tuple[SkillMetadata, 
 
 
 def _read_metadata(skill_file: Path, directory_name: str) -> SkillMetadata:
+    st = skill_file.stat()
+    cache_key = (str(skill_file.resolve(strict=True)), st.st_mtime_ns, st.st_size, directory_name)
+    cached = _lru_get(_metadata_cache, cache_key)
+    if cached is not None:
+        metadata, allowed_tools = cached
+        if not set(allowed_tools) <= _registered_tool_names():
+            raise _InvalidSkill("allowed-tools contains duplicate or unregistered tools")
+        return metadata
     with skill_file.open("r", encoding="utf-8") as stream:
         lines = [stream.readline()]
         if lines[0].rstrip("\r\n") != "---":
@@ -96,7 +133,8 @@ def _read_metadata(skill_file: Path, directory_name: str) -> SkillMetadata:
                 break
         else:
             raise _InvalidSkill("unterminated YAML frontmatter")
-    metadata, _, _ = _frontmatter(lines, directory_name)
+    metadata, allowed_tools, _ = _frontmatter(lines, directory_name)
+    _lru_set(_metadata_cache, cache_key, (metadata, allowed_tools))
     return metadata
 
 
@@ -148,15 +186,25 @@ def load_skill(name: str, root: Path = SKILLS_ROOT) -> LoadedSkill:
         raise ValueError(f"Skill not found: {name}")
 
     try:
+        resolved_file = skill_file.resolve(strict=True)
+        st = skill_file.stat()
+        cache_key = (str(resolved_file), st.st_mtime_ns, st.st_size, name)
+        cached = _lru_get(_skill_cache, cache_key)
+        if cached is not None:
+            if not set(cached.allowed_tools) <= _registered_tool_names():
+                raise _InvalidSkill("allowed-tools contains duplicate or unregistered tools")
+            return cached
         raw = skill_file.read_bytes()
         text = raw.decode("utf-8")
-        metadata, allowed_tools, end = _frontmatter(text.splitlines(keepends=True), name)
+        lines = text.splitlines(keepends=True)
+        metadata, allowed_tools, end = _frontmatter(lines, name)
     except (OSError, UnicodeError, _InvalidSkill, yaml.YAMLError) as exc:
         raise ValueError(f"Skill is unavailable: {name}") from exc
-    lines = text.splitlines(keepends=True)
-    return LoadedSkill(
+    loaded = LoadedSkill(
         metadata=metadata,
         body="".join(lines[end + 1 :]).strip("\r\n"),
         allowed_tools=allowed_tools,
         content_hash=hashlib.sha256(raw).hexdigest(),
     )
+    _lru_set(_skill_cache, cache_key, loaded)
+    return loaded
