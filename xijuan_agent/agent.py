@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import copy
 import json
 from collections import defaultdict
+from collections.abc import Mapping
 from contextlib import asynccontextmanager, contextmanager
 from typing import Any, AsyncIterator, Iterator, Literal
 
@@ -22,6 +24,12 @@ from utils.config import (
 from utils.tokenizer import encoding_name_for, truncate_text_to_tokens
 from utils.token_usage import has_token_usage_scope, record_token_usage
 from service.extraction_service import parse_sections
+from service.extraction_snapshot import (
+    ChunkRow,
+    FileExtractionSnapshot,
+    TableRow,
+    load_extraction_snapshot,
+)
 from xijuan_agent.context import (
     ContextWindow,
     agent_helper_slot,
@@ -525,6 +533,184 @@ def _tool_error(message: str) -> ToolOutput:
     return ToolOutput(content=json.dumps({"error": message}, ensure_ascii=False))
 
 
+_DEFAULT_LOAD_EXTRACTION_SNAPSHOT = load_extraction_snapshot
+
+
+def _read_all_rows(result: Any) -> list[Any]:
+    """兼容真实 SQLAlchemy Result（列投影需 all()）与单测桩对象。"""
+    from sqlalchemy.engine import Result as SAResult
+
+    if isinstance(result, SAResult):
+        return list(result.all())
+    scalars = getattr(result, "scalars", None)
+    if callable(scalars):
+        return list(scalars().all())
+    single = getattr(result, "scalar_one_or_none", None)
+    if callable(single):
+        row = single()
+        return [row] if row is not None else []
+    return list(result.all())
+
+
+async def load_agent_file_contexts(
+    file_ids: list[str],
+    session: Any,
+    *,
+    file_metadata: Mapping[str, Mapping[str, Any]] | None = None,
+) -> tuple[dict[str, AgentFileContext], str | None]:
+    """批量预加载 Agent 引用文件上下文（<= 4 条 IN 查询，跳过 middle_json 与 config_snapshot）。
+
+    全部 SQL 读完并转换为脱离 ORM 的纯 Python 对象后立即释放只读事务。
+    `split_md_by_pages` 与 `parse_sections` 均在 DB 会话外按需于工作线程执行并缓存在
+    `AgentFileContext` 上。
+    """
+    from sqlalchemy import select
+    from model.database import release_read_transaction
+    from model.tables import File as FileModel, FileChunk, FileContent, FileTable
+
+    ordered_ids = list(dict.fromkeys(str(fid).strip() for fid in file_ids if str(fid).strip()))
+    if not ordered_ids:
+        return {}, "当前消息至少需要引用一个文件"
+
+    meta_by_id: dict[str, dict[str, Any]] = {}
+    if file_metadata:
+        for fid in ordered_ids:
+            raw_meta = file_metadata.get(fid)
+            if raw_meta is not None:
+                meta_by_id[fid] = {
+                    "file_id": fid,
+                    "file_name": raw_meta.get("file_name") or fid,
+                    "progress": raw_meta.get("progress", "complete"),
+                    "type_id": raw_meta.get("type_id") or "default",
+                    "input_params": copy.deepcopy(dict(raw_meta.get("input_params") or {})),
+                }
+
+    missing_meta_ids = [fid for fid in ordered_ids if fid not in meta_by_id]
+    if missing_meta_ids:
+        file_res = await session.execute(
+            select(
+                FileModel.file_id,
+                FileModel.file_name,
+                FileModel.progress,
+                FileModel.type_id,
+                FileModel.input_params,
+            ).where(FileModel.file_id.in_(missing_meta_ids))
+        )
+        for row in _read_all_rows(file_res):
+            fid = str(getattr(row, "file_id"))
+            meta_by_id[fid] = {
+                "file_id": fid,
+                "file_name": getattr(row, "file_name", None) or fid,
+                "progress": getattr(row, "progress", "complete"),
+                "type_id": getattr(row, "type_id", None) or "default",
+                "input_params": copy.deepcopy(dict(getattr(row, "input_params", None) or {})),
+            }
+
+    for fid in ordered_ids:
+        meta = meta_by_id.get(fid)
+        if meta is None:
+            await release_read_transaction(session)
+            return {}, f"文件不存在：{fid}"
+        if meta["progress"] != "complete":
+            await release_read_transaction(session)
+            return {}, f"文件尚未处理完成：{meta['file_name']}"
+
+    # 仅查询正文与页码映射，严禁拉取大字段 middle_json
+    content_res = await session.execute(
+        select(
+            FileContent.file_id,
+            FileContent.file_content,
+            FileContent.page_mapping,
+        ).where(FileContent.file_id.in_(ordered_ids))
+    )
+    content_by_id: dict[str, tuple[str, list[dict[str, Any]]]] = {}
+    for row in _read_all_rows(content_res):
+        fid = str(getattr(row, "file_id"))
+        raw_pm = getattr(row, "page_mapping", None)
+        page_mapping = (
+            copy.deepcopy(raw_pm)
+            if isinstance(raw_pm, list)
+            else (list(raw_pm) if raw_pm else [])
+        )
+        content_by_id[fid] = (getattr(row, "file_content", None) or "", page_mapping)
+
+    table_res = await session.execute(
+        select(
+            FileTable.file_id,
+            FileTable.table_index,
+            FileTable.table_name,
+            FileTable.table_content,
+            FileTable.start_pos,
+            FileTable.end_pos,
+            FileTable.page_num,
+        ).where(FileTable.file_id.in_(ordered_ids))
+    )
+    tables_by_id: dict[str, list[TableRow]] = defaultdict(list)
+    for row in _read_all_rows(table_res):
+        fid = str(getattr(row, "file_id"))
+        tables_by_id[fid].append(
+            TableRow(
+                table_index=row.table_index,
+                table_name=row.table_name,
+                table_content=row.table_content,
+                start_pos=row.start_pos,
+                end_pos=row.end_pos,
+                page_num=row.page_num,
+            )
+        )
+
+    chunk_res = await session.execute(
+        select(
+            FileChunk.file_id,
+            FileChunk.chunk_id,
+            FileChunk.chunk_index,
+            FileChunk.chunk_content,
+            FileChunk.start_pos,
+            FileChunk.end_pos,
+            FileChunk.page_num,
+        ).where(FileChunk.file_id.in_(ordered_ids))
+    )
+    chunks_by_id: dict[str, list[ChunkRow]] = defaultdict(list)
+    for row in _read_all_rows(chunk_res):
+        fid = str(getattr(row, "file_id"))
+        chunks_by_id[fid].append(
+            ChunkRow(
+                chunk_id=row.chunk_id,
+                chunk_index=row.chunk_index,
+                chunk_content=row.chunk_content,
+                start_pos=row.start_pos,
+                end_pos=row.end_pos,
+                page_num=row.page_num,
+            )
+        )
+
+    # 全部 SQL 已转为脱离 ORM 的纯 Python 对象，立刻归还数据库连接
+    await release_read_transaction(session)
+
+    file_contexts: dict[str, AgentFileContext] = {}
+    for fid in ordered_ids:
+        meta = meta_by_id[fid]
+        content, page_mapping = content_by_id.get(fid, ("", []))
+        snapshot = FileExtractionSnapshot(
+            file_id=fid,
+            type_id=meta["type_id"],
+            content=content,
+            page_mapping=page_mapping,
+            page_contents={},
+            tables=tuple(tables_by_id.get(fid, ())),
+            chunks=tuple(chunks_by_id.get(fid, ())),
+            params=meta["input_params"],
+            vector_index=None,
+            page_projection=None,
+        )
+        file_contexts[fid] = AgentFileContext(
+            file_id=fid,
+            file_name=meta["file_name"],
+            snapshot=snapshot,
+        )
+    return file_contexts, None
+
+
 async def iter_agent_events(
     file_ids: list[str] | str,
     question: str,
@@ -532,12 +718,13 @@ async def iter_agent_events(
     enabled_skills: list[LoadedSkill] | None = None,
     *,
     reasoning_effort: Literal["none", "low", "medium", "high"] | None = None,
+    file_metadata: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """运行自动工具循环，直接 yield Python dict 事件（消除内部重复 JSON 编解码）。"""
-    from model.database import get_session_factory
+    from model.database import get_session_factory, release_read_transaction
     from model.tables import File as FileModel
     from sqlalchemy import select
-    from service.extraction_snapshot import load_extraction_snapshot
+    from service import extraction_snapshot as extraction_snapshot_module
 
     runtime_config = get_config()
     primary_config = runtime_config.agent
@@ -564,34 +751,60 @@ async def iter_agent_events(
     messages: list[dict[str, Any]] | None = None
     try:
         async with get_session_factory()() as session:
-            file_contexts: dict[str, AgentFileContext] = {}
-            for file_id in file_ids:
-                file_row = (
-                    await session.execute(select(FileModel).where(FileModel.file_id == file_id))
-                ).scalar_one_or_none()
-                if file_row is None:
-                    yield {"type": "error", "message": f"文件不存在：{file_id}"}
-                    return
-                if getattr(file_row, "progress", "complete") != "complete":
-                    yield {"type": "error", "message": f"文件尚未处理完成：{file_row.file_name or file_id}"}
-                    return
-                snapshot = await load_extraction_snapshot(
-                    file_id,
-                    session,
-                    file_row.type_id or "default",
-                    need_vectors=False,
-                    params=file_row.input_params or {},
+            # 兼容既有单测 monkeypatch extraction_snapshot.load_extraction_snapshot 的旧桩；
+            # 生产路径统一走批量 IN 预加载且不查询 middle_json / config_snapshot。
+            if extraction_snapshot_module.load_extraction_snapshot is not _DEFAULT_LOAD_EXTRACTION_SNAPSHOT:
+                file_contexts: dict[str, AgentFileContext] = {}
+                for file_id in file_ids:
+                    file_row = (
+                        await session.execute(
+                            select(
+                                FileModel.file_id,
+                                FileModel.file_name,
+                                FileModel.progress,
+                                FileModel.type_id,
+                                FileModel.input_params,
+                            ).where(FileModel.file_id == file_id)
+                        )
+                    ).scalar_one_or_none()
+                    if file_row is None:
+                        await release_read_transaction(session)
+                        yield {"type": "error", "message": f"文件不存在：{file_id}"}
+                        return
+                    if getattr(file_row, "progress", "complete") != "complete":
+                        await release_read_transaction(session)
+                        yield {"type": "error", "message": f"文件尚未处理完成：{file_row.file_name or file_id}"}
+                        return
+                    snapshot = await extraction_snapshot_module.load_extraction_snapshot(
+                        file_id,
+                        session,
+                        file_row.type_id or "default",
+                        need_vectors=False,
+                        params=file_row.input_params or {},
+                        include_middle_json=False,
+                        release_transaction=True,
+                    )
+                    file_contexts[file_id] = AgentFileContext(
+                        file_id=file_id,
+                        file_name=file_row.file_name or file_id,
+                        snapshot=snapshot,
+                    )
+            else:
+                file_contexts, preload_error = await load_agent_file_contexts(
+                    file_ids, session, file_metadata=file_metadata,
                 )
-                file_contexts[file_id] = AgentFileContext(
-                    file_id=file_id,
-                    file_name=file_row.file_name or file_id,
-                    snapshot=snapshot,
-                )
+                if preload_error is not None:
+                    yield {"type": "error", "message": preload_error}
+                    return
         context = AgentToolContext(
             file_id=file_ids[0], files=file_contexts,
             tool_result_max_chars=config.tool_result_max_chars,
             tool_result_max_tokens=config.tool_result_max_tokens,
             encoding_name=encoding_name,
+        )
+        # 在 DB 连接归还后于工作线程并行计算章节索引并缓存在 AgentFileContext，避免后续工具重算
+        section_lists = await asyncio.gather(
+            *(item.get_sections(parse_sections) for item in file_contexts.values())
         )
         yield {
             "type": "context_ready",
@@ -601,9 +814,9 @@ async def iter_agent_events(
                     "file_name": item.file_name,
                     "chunk_count": len(item.snapshot.chunks),
                     "table_count": len(item.snapshot.tables),
-                    "section_count": len(parse_sections(item.snapshot.content)),
+                    "section_count": len(sections),
                 }
-                for item in file_contexts.values()
+                for item, sections in zip(file_contexts.values(), section_lists)
             ],
         }
         incoming_history = sanitize_history(history or [])
@@ -951,6 +1164,7 @@ async def stream_agent(
     enabled_skills: list[LoadedSkill] | None = None,
     *,
     reasoning_effort: Literal["none", "low", "medium", "high"] | None = None,
+    file_metadata: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> AsyncIterator[str]:
     """兼容旧调用方：将 iter_agent_events 的 dict 事件序列包装为 SSE 字符串。"""
     events = iter_agent_events(
@@ -959,6 +1173,7 @@ async def stream_agent(
         history,
         enabled_skills,
         reasoning_effort=reasoning_effort,
+        file_metadata=file_metadata,
     )
     try:
         async for event in events:

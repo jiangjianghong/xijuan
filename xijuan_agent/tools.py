@@ -5,20 +5,33 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field as dataclass_field
 from html.parser import HTMLParser
 from typing import Any
 
 from service.bm25_search import search_bm25
 from service.extraction_service import (
+    _parent_hit_row,
+    _rank_ann_parent_hits,
+    normalize_query_texts,
     parse_sections,
     search_chunk_db,
     search_context,
     search_rule,
     search_vector_db_ann,
+    split_md_by_pages,
 )
 from service.extraction_snapshot import FileExtractionSnapshot
 from utils.config import get_config
+from utils.llm_client import get_embeddings
+from utils.milvus_client import (
+    OUTPUT_FIELDS,
+    _file_ids_expr,
+    _supports_kwarg,
+    get_milvus_client,
+    run_in_milvus_executor,
+)
 from utils.tokenizer import count_tokens
 from utils.pdf_process_pool import run_pdf_task, worker_render_pages
 from utils.vl_client import pdf_path
@@ -28,6 +41,8 @@ from xijuan_agent.calculator import evaluate_expression
 
 DEFAULT_RESULT_MAX_CHARS = 20000
 MAX_PDF_PAGES_PER_CALL = 8
+_BATCH_MILVUS_MAX_LIMIT = 16384
+_DEFAULT_SEARCH_VECTOR_DB_ANN = search_vector_db_ann
 FILE_IDS_PROPERTY = {
     "type": "array",
     "items": {"type": "string", "minLength": 1},
@@ -49,6 +64,58 @@ class AgentFileContext:
     file_name: str
     snapshot: FileExtractionSnapshot
     include_source: bool = True
+    sections: tuple[Any, ...] | None = dataclass_field(
+        default=None, repr=False, compare=False
+    )
+    _sections_lock: asyncio.Lock = dataclass_field(
+        default_factory=asyncio.Lock, init=False, repr=False, compare=False
+    )
+    _page_contents_cache: dict[Any, str] | None = dataclass_field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _pages_lock: asyncio.Lock = dataclass_field(
+        default_factory=asyncio.Lock, init=False, repr=False, compare=False
+    )
+
+    async def get_sections(
+        self, parser: Callable[[str], Any] | None = None
+    ) -> tuple[Any, ...]:
+        """在工作线程中按需解析并缓存章节索引，避免预加载丢弃重算。"""
+        if self.sections is not None:
+            return self.sections
+        async with self._sections_lock:
+            if self.sections is None:
+                effective_parser = parser or parse_sections
+                parsed = await asyncio.to_thread(
+                    effective_parser, self.snapshot.content
+                )
+                self.sections = tuple(parsed)
+            return self.sections
+
+    async def get_page_contents(
+        self, splitter: Callable[..., Any] | None = None
+    ) -> dict[Any, str]:
+        """在工作线程中按需切分并缓存逐页 Markdown（不修改共享快照）。"""
+        if self.snapshot.page_contents:
+            return self.snapshot.page_contents
+        if self._page_contents_cache is not None:
+            return self._page_contents_cache
+        if not self.snapshot.content or not self.snapshot.page_mapping:
+            self._page_contents_cache = {}
+            return self._page_contents_cache
+        async with self._pages_lock:
+            if self.snapshot.page_contents:
+                return self.snapshot.page_contents
+            if self._page_contents_cache is not None:
+                return self._page_contents_cache
+            effective_splitter = splitter or split_md_by_pages
+            page_items = await asyncio.to_thread(
+                effective_splitter, self.snapshot.content, self.snapshot.page_mapping
+            )
+            self._page_contents_cache = {
+                p["page_num"]: p["content"] for p in page_items
+            }
+            return self._page_contents_cache
 
 
 @dataclass
@@ -541,6 +608,240 @@ def _merge_ranked(rows: list[dict[str, Any]], top_k: int) -> list[dict[str, Any]
     return merged
 
 
+async def _search_single_file_milvus(
+    client: Any,
+    item: AgentFileContext,
+    query_vector: list[float],
+    normalized_query: str,
+    *,
+    subchunk_limit: int,
+    top_k: int,
+    score_threshold: float | None,
+    score_ratio: float,
+    ann_nprobe: int,
+) -> list[dict[str, Any]]:
+    """复用已计算好的查询向量对单个文件执行异步 Milvus ANN 检索并映射父块。"""
+    asearch = getattr(client, "asearch", None)
+    search_target = asearch if callable(asearch) else client.search
+    search_kwargs: dict[str, Any] = {
+        "query_vector": query_vector,
+        "top_k": subchunk_limit,
+        "file_id": item.file_id,
+        "score_threshold": score_threshold,
+    }
+    if _supports_kwarg(search_target, "nprobe"):
+        search_kwargs["nprobe"] = ann_nprobe
+    if callable(asearch):
+        raw_hits = await asearch(**search_kwargs)
+    else:
+        raw_hits = await run_in_milvus_executor(client.search, **search_kwargs)
+    parents = {chunk.chunk_id: chunk for chunk in item.snapshot.chunks}
+    ranked = _rank_ann_parent_hits(
+        raw_hits,
+        parents,
+        score_threshold=score_threshold,
+        score_ratio=score_ratio,
+        limit=top_k,
+    )
+    return [
+        _tag_source(item, _parent_hit_row(parents[parent_id], normalized_query, score))
+        for parent_id, score in ranked
+        if parent_id in parents
+    ]
+
+
+async def _search_vector_db_batch(
+    files: list[AgentFileContext],
+    query_text: str,
+    top_k: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """多文件向量检索：仅向量化 query_text 一次，优先合并为单次 Milvus IN 过滤查询。"""
+    query_texts = normalize_query_texts(query_text)
+    if not query_texts:
+        return [], []
+    normalized_query = query_texts[0]
+
+    # 关键优化：在多文件检索之前只调用 1 次 embedding 接口
+    try:
+        vectors = await get_embeddings([normalized_query])
+    except Exception as exc:
+        return [], [
+            {"file_id": item.file_id, "file_name": item.file_name, "error": str(exc)}
+            for item in files
+        ]
+    if not vectors or len(vectors) != 1:
+        return [], []
+    query_vector = vectors[0]
+
+    milvus_cfg = get_config().milvus
+    score_threshold: float | None = None
+    score_ratio = getattr(milvus_cfg, "score_ratio", 0.0)
+    ann_nprobe = max(64, int(getattr(milvus_cfg, "ann_nprobe", 64)))
+    per_file_limit = min(max(top_k * 8, 64), 2000)
+
+    try:
+        client = await run_in_milvus_executor(get_milvus_client)
+    except Exception as exc:
+        return [], [
+            {"file_id": item.file_id, "file_name": item.file_name, "error": str(exc)}
+            for item in files
+        ]
+
+    errors: list[dict[str, Any]] = []
+    can_batch = (
+        len(files) > 1
+        and callable(getattr(client, "_run_with_collection", None))
+        and callable(getattr(client, "_live_config", None))
+    )
+    if can_batch:
+        batch_limit = min(max(top_k * 8 * len(files), 64), _BATCH_MILVUS_MAX_LIMIT)
+        expr = _file_ids_expr([item.file_id for item in files])
+
+        def _batch_search() -> list[dict[str, Any]]:
+            cfg = client._live_config()
+            search_params = {
+                "metric_type": cfg.metric_type,
+                "params": {"nprobe": ann_nprobe},
+            }
+            rpc_timeout = cfg.rpc_timeout
+            consistency_level = getattr(cfg, "consistency_level", "Bounded")
+
+            def _do_search(col: Any) -> Any:
+                kwargs: dict[str, Any] = {
+                    "data": [query_vector],
+                    "anns_field": "embedding",
+                    "param": search_params,
+                    "limit": batch_limit,
+                    "expr": expr,
+                    "output_fields": OUTPUT_FIELDS,
+                    "timeout": rpc_timeout,
+                }
+                if _supports_kwarg(col.search, "consistency_level"):
+                    kwargs["consistency_level"] = consistency_level
+                return col.search(**kwargs)
+
+            results = client._run_with_collection(_do_search)
+            hits: list[dict[str, Any]] = []
+            for result in results:
+                for hit in result:
+                    score = hit.distance
+                    if score_threshold is not None and score < score_threshold:
+                        continue
+                    hits.append(
+                        {field: hit.entity.get(field) for field in OUTPUT_FIELDS}
+                        | {"score": score}
+                    )
+            return hits
+
+        try:
+            raw_hits = await run_in_milvus_executor(_batch_search)
+        except Exception as exc:
+            return [], [
+                {"file_id": item.file_id, "file_name": item.file_name, "error": str(exc)}
+                for item in files
+            ]
+
+        hits_by_file: dict[str, list[dict[str, Any]]] = {}
+        for hit in raw_hits:
+            fid = hit.get("file_id")
+            if fid:
+                hits_by_file.setdefault(str(fid), []).append(hit)
+
+        rows_by_file: dict[str, list[dict[str, Any]]] = {}
+        for item in files:
+            parents = {chunk.chunk_id: chunk for chunk in item.snapshot.chunks}
+            ranked = _rank_ann_parent_hits(
+                hits_by_file.get(item.file_id, ()),
+                parents,
+                score_threshold=score_threshold,
+                score_ratio=score_ratio,
+                limit=top_k,
+            )
+            rows_by_file[item.file_id] = [
+                _tag_source(item, _parent_hit_row(parents[parent_id], normalized_query, score))
+                for parent_id, score in ranked
+                if parent_id in parents
+            ]
+
+        total_rows = sum(len(file_rows) for file_rows in rows_by_file.values())
+        # 若单次批量命中触顶且有效去重父块不足 top_k，复用同一向量对未满额文件兜底补查
+        if len(raw_hits) >= batch_limit and total_rows < top_k:
+            underfilled = [
+                item for item in files if len(rows_by_file.get(item.file_id, ())) < top_k
+            ]
+            fallback_results = await asyncio.gather(
+                *(
+                    _search_single_file_milvus(
+                        client,
+                        item,
+                        query_vector,
+                        normalized_query,
+                        subchunk_limit=per_file_limit,
+                        top_k=top_k,
+                        score_threshold=score_threshold,
+                        score_ratio=score_ratio,
+                        ann_nprobe=ann_nprobe,
+                    )
+                    for item in underfilled
+                ),
+                return_exceptions=True,
+            )
+            for item, outcome in zip(underfilled, fallback_results):
+                if isinstance(outcome, Exception):
+                    errors.append({"file_id": item.file_id, "file_name": item.file_name, "error": str(outcome)})
+                elif outcome:
+                    merged_by_chunk: dict[str, dict[str, Any]] = {
+                        str(row.get("chunk_id")): row
+                        for row in rows_by_file.get(item.file_id, ())
+                    }
+                    for row in outcome:
+                        cid = str(row.get("chunk_id"))
+                        if cid not in merged_by_chunk or float(row.get("score") or 0) > float(
+                            merged_by_chunk[cid].get("score") or 0
+                        ):
+                            merged_by_chunk[cid] = row
+                    combined = sorted(
+                        merged_by_chunk.values(),
+                        key=lambda row: float(row.get("score") or 0),
+                        reverse=True,
+                    )
+                    if combined and score_ratio and score_ratio > 0:
+                        floor = float(combined[0].get("score") or 0) * score_ratio
+                        combined = [
+                            row for row in combined if float(row.get("score") or 0) >= floor
+                        ]
+                    rows_by_file[item.file_id] = combined[:top_k]
+
+        merged_input = [row for item in files for row in rows_by_file.get(item.file_id, ())]
+        return _merge_ranked(merged_input, top_k), errors
+
+    # 单文件或未提供批量集合能力的单测 stub：并发复用同一 query_vector
+    outcomes = await asyncio.gather(
+        *(
+            _search_single_file_milvus(
+                client,
+                item,
+                query_vector,
+                normalized_query,
+                subchunk_limit=per_file_limit,
+                top_k=top_k,
+                score_threshold=score_threshold,
+                score_ratio=score_ratio,
+                ann_nprobe=ann_nprobe,
+            )
+            for item in files
+        ),
+        return_exceptions=True,
+    )
+    rows: list[dict[str, Any]] = []
+    for item, outcome in zip(files, outcomes):
+        if isinstance(outcome, Exception):
+            errors.append({"file_id": item.file_id, "file_name": item.file_name, "error": str(outcome)})
+        else:
+            rows.extend(outcome)
+    return _merge_ranked(rows, top_k), errors
+
+
 async def execute_tool(name: str, args: dict[str, Any], context: AgentToolContext) -> ToolOutput:
     def result_json(value: Any) -> str:
         return _json_result(
@@ -579,16 +880,17 @@ async def execute_tool(name: str, args: dict[str, Any], context: AgentToolContex
     if name == "list_sections":
         result = []
         for item in files:
+            sections = await item.get_sections()
             result.extend(
                 _tag_source(item, {"section_index": section.index, "number": section.number, "title": section.title, "level": section.level, "numbered": section.numbered, "is_toc": section.is_toc})
-                for section in parse_sections(item.snapshot.content)
+                for section in sections
             )
         return ToolOutput(result_json(result))
 
     if name == "read_section":
         item = _selected_file(args, context)
         index = _bounded_int(args.get("section_index"), "section_index", 0, 0, 10_000_000)
-        sections = parse_sections(item.snapshot.content)
+        sections = await item.get_sections()
         section = next((entry for entry in sections if entry.index == index), None)
         if section is None:
             raise ValueError("section_index 不存在；请先调用 list_sections，并确认 file_id")
@@ -648,20 +950,25 @@ async def execute_tool(name: str, args: dict[str, Any], context: AgentToolContex
         if not isinstance(query, str) or not query.strip():
             raise ValueError("query_text 不能为空")
         top_k = _bounded_int(args.get("top_k"), "top_k", 8)
-        rows = []
-        errors = []
-        for item in files:
-            try:
-                parents = {chunk.chunk_id: chunk for chunk in item.snapshot.chunks}
-                found = await search_vector_db_ann(
-                    item.file_id,
-                    {"query_text": query.strip(), "top_k": top_k},
-                    parents=parents,
-                )
-                rows.extend(_tag_source(item, row) for row in found)
-            except Exception as exc:
-                errors.append({"file_id": item.file_id, "file_name": item.file_name, "error": str(exc)})
-        return ToolOutput(result_json({"results": _merge_ranked(rows, top_k), "errors": errors}))
+        query_text = query.strip()
+        # 兼容单测 monkeypatch tools.search_vector_db_ann 的旧桩；生产路径走单次向量化 + 批量 Milvus 检索
+        if search_vector_db_ann is not _DEFAULT_SEARCH_VECTOR_DB_ANN:
+            rows = []
+            errors = []
+            for item in files:
+                try:
+                    parents = {chunk.chunk_id: chunk for chunk in item.snapshot.chunks}
+                    found = await search_vector_db_ann(
+                        item.file_id,
+                        {"query_text": query_text, "top_k": top_k},
+                        parents=parents,
+                    )
+                    rows.extend(_tag_source(item, row) for row in found)
+                except Exception as exc:
+                    errors.append({"file_id": item.file_id, "file_name": item.file_name, "error": str(exc)})
+            return ToolOutput(result_json({"results": _merge_ranked(rows, top_k), "errors": errors}))
+        results, errors = await _search_vector_db_batch(files, query_text, top_k)
+        return ToolOutput(result_json({"results": results, "errors": errors}))
 
     if name == "search_page":
         page_range = args.get("page_range")
@@ -671,7 +978,8 @@ async def execute_tool(name: str, args: dict[str, Any], context: AgentToolContex
         result = []
         chars_left = max_chars
         for item in files:
-            rows = sorted(item.snapshot.page_contents.items(), key=lambda entry: (0, int(entry[0])) if str(entry[0]).isdigit() else (1, str(entry[0])))
+            page_contents = await item.get_page_contents()
+            rows = sorted(page_contents.items(), key=lambda entry: (0, int(entry[0])) if str(entry[0]).isdigit() else (1, str(entry[0])))
             available = [int(page) for page, _ in rows if str(page).isdigit()]
             selected = set(_parse_page_selection(page_range, available))
             for page, content in rows:

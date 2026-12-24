@@ -16,10 +16,11 @@ from fastapi.responses import FileResponse, StreamingResponse
 from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import func, or_, select
+from sqlalchemy.engine import Result as SAResult
 from starlette.background import BackgroundTask
 from starlette.types import Send
 
-from model.database import get_session_factory
+from model.database import get_session_factory, release_read_transaction
 from model.tables import File as FileModel
 from utils.config import get_config
 from utils.token_usage import token_usage_scope
@@ -501,9 +502,22 @@ async def run_agent_stream(payload: AgentRunRequest):
     max_active_sessions = max(1, int(getattr(config, "max_active_sessions", 20)))
 
     async with get_session_factory()() as session:
+        # 显式 5 列投影，排除 config_snapshot 等大 JSON 列，并透传给 agent 避免重复查询 File 表
+        file_res = await session.execute(
+            select(
+                FileModel.file_id,
+                FileModel.file_name,
+                FileModel.progress,
+                FileModel.type_id,
+                FileModel.input_params,
+            ).where(FileModel.file_id.in_(file_ids))
+        )
         rows = (
-            await session.execute(select(FileModel).where(FileModel.file_id.in_(file_ids)))
-        ).scalars().all()
+            file_res.all()
+            if isinstance(file_res, SAResult)
+            else file_res.scalars().all()
+        )
+        await release_read_transaction(session)
         by_id = {row.file_id: row for row in rows}
         missing = [file_id for file_id in file_ids if file_id not in by_id]
         if missing:
@@ -511,8 +525,18 @@ async def run_agent_stream(payload: AgentRunRequest):
         incomplete = [row.file_name or row.file_id for row in rows if row.progress != "complete"]
         if incomplete:
             raise HTTPException(status_code=409, detail=f"文件尚未处理完成：{', '.join(incomplete)}")
+        file_metadata = {
+            file_id: {
+                "file_id": file_id,
+                "file_name": by_id[file_id].file_name or file_id,
+                "progress": by_id[file_id].progress,
+                "type_id": getattr(by_id[file_id], "type_id", None) or "default",
+                "input_params": dict(getattr(by_id[file_id], "input_params", None) or {}),
+            }
+            for file_id in file_ids
+        }
         files = [
-            {"file_id": file_id, "file_name": by_id[file_id].file_name or file_id}
+            {"file_id": file_id, "file_name": file_metadata[file_id]["file_name"]}
             for file_id in file_ids
         ]
 
@@ -848,13 +872,12 @@ async def run_agent_stream(payload: AgentRunRequest):
                         # 生产路径直接消费 dict 事件消除内部重复 JSON 编解码；
                         # 若测试 monkeypatch 了 router.stream_agent，则兼容走旧入口。
                         if stream_agent is _DEFAULT_STREAM_AGENT:
-                            agent_stream = (
-                                iter_agent_events(
-                                    file_ids, question, messages, enabled_skills,
-                                    reasoning_effort=payload.reasoning_effort,
-                                )
-                                if payload.reasoning_effort is not None
-                                else iter_agent_events(file_ids, question, messages, enabled_skills)
+                            iter_kwargs: dict[str, Any] = {"file_metadata": file_metadata}
+                            if payload.reasoning_effort is not None:
+                                iter_kwargs["reasoning_effort"] = payload.reasoning_effort
+                            agent_stream = iter_agent_events(
+                                file_ids, question, messages, enabled_skills,
+                                **iter_kwargs,
                             )
                         else:
                             agent_stream = (
