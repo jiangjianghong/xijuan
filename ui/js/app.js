@@ -4,6 +4,8 @@
  */
 
 const MAX_CONCURRENT_UPLOADS = 3;
+const MAX_DEQUEUE_STATUS_CONCURRENCY = 4;
+const FILE_LIST_DEBOUNCE_MS = 300;
 
 const App = {
     // 有界上传并发池状态（排队任务锁定入队瞬间的 typeId/params/parser）
@@ -207,6 +209,7 @@ const App = {
         this.els.statusFilter.addEventListener('change', () => {
             this.state.statusFilter = this.els.statusFilter.value;
             this.state.currentPage = 1;
+            this.cancelScheduledLoadFileList();
             this.loadFileList();
         });
 
@@ -438,15 +441,16 @@ const App = {
                 Toast.info(result.message || `${file.name} 已提交`);
             }
 
-            this.loadFileList();
+            this.scheduleLoadFileList();
         } catch (error) {
             if (task.cancelled) return;
             const item = this.state.queue.get(tempId);
             if (item) {
-                item.stage = 'upload_failed';
-                item.error = error.message;
-                item.progress = 0;
-                this.renderQueue();
+                this.updateQueueItem(tempId, {
+                    stage: 'upload_failed',
+                    error: error.message,
+                    progress: 0,
+                });
             }
             Toast.error(`上传失败: ${error.message}`);
         } finally {
@@ -483,7 +487,7 @@ const App = {
         this._pumpUploadQueue();
     },
 
-    cancelUpload(id) {
+    cancelUpload(id, options = {}) {
         this._ensureUploadScheduler();
         const task = this._uploadTasks.get(id);
         if (task) {
@@ -496,17 +500,204 @@ const App = {
             }
         }
         this.state.queue.delete(id);
-        this.renderQueue();
+        if (!options.skipRender) this.renderQueue();
     },
 
     // ─────────────────────────────────────────────────────────
     // 队列管理
     // ─────────────────────────────────────────────────────────
 
-    addToQueue(id, fileName, stage, progress, extra = {}) {
+    _ensureQueueRenderState() {
+        if (!(this._queueCardSnapshots instanceof Map)) {
+            this._queueCardSnapshots = new Map();
+        }
+        if (typeof this._queueRenderGeneration !== 'number') {
+            this._queueRenderGeneration = 0;
+        }
+    },
+
+    _isQueueUploadCardStage(stage) {
+        return stage === 'waiting_upload' || stage === 'uploading' || stage === 'upload_failed';
+    },
+
+    _buildQueueSnapshot(item) {
+        const isUpload = this._isQueueUploadCardStage(item.stage);
+        const stageText = isUpload
+            ? (item.stage === 'waiting_upload' ? '等待上传' : (item.stage === 'upload_failed' ? '上传失败' : '上传中'))
+            : Utils.getStatusText(item.stage);
+        return {
+            kind: isUpload ? 'upload' : 'pipeline',
+            stage: item.stage,
+            progress: Number(item.progress) || 0,
+            fileName: String(item.fileName ?? ''),
+            error: isUpload && item.stage === 'upload_failed' ? String(item.error || '') : '',
+            uploadProgress: item.stage === 'upload_failed'
+                ? 100
+                : (item.stage === 'uploading' ? item.uploadProgress : null),
+            text: stageText,
+        };
+    },
+
+    _buildUploadActionsHtml(stage) {
+        if (stage === 'upload_failed') {
+            return '<button type="button" class="queue-upload-action" data-queue-action="retry-upload" title="重试上传"><i data-lucide="rotate-ccw"></i><span>重试</span></button><button type="button" class="queue-upload-action" data-queue-action="remove-upload" title="移除"><i data-lucide="x"></i><span>移除</span></button>';
+        }
+        if (stage === 'waiting_upload') {
+            return '<button type="button" class="queue-upload-action" data-queue-action="cancel-upload" title="取消等待上传"><i data-lucide="x"></i><span>取消</span></button>';
+        }
+        return '<span class="queue-upload-percent" data-upload-percent>上传中</span><button type="button" class="queue-upload-action" data-queue-action="cancel-upload" title="取消上传"><i data-lucide="x"></i><span>取消</span></button>';
+    },
+
+    _buildQueueCardHtml(id, snapshot) {
+        const safeId = Utils.escapeHtml(id);
+        const safeName = Utils.escapeHtml(snapshot.fileName);
+        if (snapshot.kind === 'upload') {
+            const waiting = snapshot.stage === 'waiting_upload';
+            const failed = snapshot.stage === 'upload_failed';
+            const errorHtml = failed && snapshot.error
+                ? `<div class="queue-upload-error" title="${Utils.escapeHtml(snapshot.error)}">${Utils.escapeHtml(snapshot.error)}</div>`
+                : '';
+            return `
+                <div class="queue-upload-card${failed ? ' is-upload-failed' : ''}${waiting ? ' is-waiting-upload' : ''}" data-id="${safeId}">
+                    <svg class="queue-upload-outline" viewBox="0 0 266 108" aria-hidden="true">
+                        <path data-upload-progress-guide d="M133 2 H246 A18 18 0 0 1 264 20 V88 A18 18 0 0 1 246 106 H20 A18 18 0 0 1 2 88 V20 A18 18 0 0 1 20 2 H133" fill="none" stroke="none"></path>
+                        <path data-upload-progress-path d="" fill="none"></path>
+                    </svg>
+                    <div class="queue-upload-main">
+                        <div class="queue-upload-icon"><i data-lucide="${waiting ? 'clock' : 'upload-cloud'}"></i></div>
+                        <div class="queue-upload-copy">
+                            <div class="queue-card-name" title="${safeName}">${safeName}</div>
+                            <div class="queue-card-stage">${snapshot.text}</div>
+                            ${errorHtml}
+                        </div>
+                    </div>
+                    <div class="queue-upload-actions">${this._buildUploadActionsHtml(snapshot.stage)}</div>
+                </div>
+            `;
+        }
+        return `
+            <div class="queue-card" data-id="${safeId}">
+                <div class="queue-card-name" title="${safeName}">${safeName}</div>
+                <div class="queue-progress">
+                    <div class="queue-progress-bar" style="width: ${snapshot.progress}%"></div>
+                </div>
+                <div class="queue-card-stage">${Utils.escapeHtml(snapshot.text)}</div>
+            </div>
+        `;
+    },
+
+    _createQueueCardElement(id, snapshot) {
+        const wrapper = document.createElement('div');
+        wrapper.innerHTML = this._buildQueueCardHtml(id, snapshot).trim();
+        return wrapper.firstElementChild || (wrapper.children && wrapper.children[0]) || null;
+    },
+
+    _createEmptyQueueElement() {
+        const el = document.createElement('div');
+        el.className = 'queue-empty';
+        const title = document.createElement('span');
+        title.textContent = '队列已就绪';
+        const desc = document.createElement('small');
+        desc.textContent = '上传文件后，可在这里跟踪处理进度';
+        el.appendChild(title);
+        el.appendChild(desc);
+        return el;
+    },
+
+    _hydrateQueueIcons(rootEl) {
+        if (!rootEl || typeof lucide === 'undefined' || typeof lucide.createIcons !== 'function') return;
+        if (typeof rootEl.querySelectorAll !== 'function') return;
+        if (rootEl.querySelectorAll('[data-lucide]').length === 0) return;
+        // 当前引入的 lucide 版本支持 root 参数，仅扫描新增/变更的局部节点
+        lucide.createIcons({ root: rootEl });
+    },
+
+    _patchQueueCard(card, prev, next) {
+        if (next.kind === 'upload') {
+            if (!prev || prev.stage !== next.stage) {
+                const waiting = next.stage === 'waiting_upload';
+                const failed = next.stage === 'upload_failed';
+                const nextClass = `queue-upload-card${failed ? ' is-upload-failed' : ''}${waiting ? ' is-waiting-upload' : ''}`;
+                if (card.className !== nextClass) card.className = nextClass;
+
+                const prevWaiting = prev && prev.stage === 'waiting_upload';
+                if (!prev || prevWaiting !== waiting) {
+                    const iconWrap = card.querySelector('.queue-upload-icon');
+                    if (iconWrap) {
+                        iconWrap.innerHTML = `<i data-lucide="${waiting ? 'clock' : 'upload-cloud'}"></i>`;
+                        this._hydrateQueueIcons(iconWrap);
+                    }
+                }
+
+                const actionsEl = card.querySelector('.queue-upload-actions');
+                if (actionsEl) {
+                    actionsEl.innerHTML = this._buildUploadActionsHtml(next.stage);
+                    this._hydrateQueueIcons(actionsEl);
+                }
+            }
+
+            if (!prev || prev.fileName !== next.fileName) {
+                const nameEl = card.querySelector('.queue-card-name');
+                if (nameEl) {
+                    nameEl.textContent = next.fileName;
+                    nameEl.setAttribute('title', next.fileName);
+                }
+            }
+
+            if (!prev || prev.text !== next.text) {
+                const stageEl = card.querySelector('.queue-card-stage');
+                if (stageEl) stageEl.textContent = next.text;
+            }
+
+            if (!prev || prev.error !== next.error) {
+                const copyEl = card.querySelector('.queue-upload-copy');
+                let errorEl = card.querySelector('.queue-upload-error');
+                if (next.error) {
+                    if (!errorEl && copyEl) {
+                        errorEl = document.createElement('div');
+                        errorEl.className = 'queue-upload-error';
+                        copyEl.appendChild(errorEl);
+                    }
+                    if (errorEl) {
+                        errorEl.textContent = next.error;
+                        errorEl.setAttribute('title', next.error);
+                    }
+                } else if (errorEl && errorEl.parentNode) {
+                    errorEl.parentNode.removeChild(errorEl);
+                }
+            }
+
+            if ((next.stage === 'uploading' || next.stage === 'upload_failed')
+                && (!prev || prev.stage !== next.stage || prev.uploadProgress !== next.uploadProgress)
+                && typeof QueueProgress !== 'undefined') {
+                QueueProgress.updateCard(card, next.uploadProgress);
+            }
+            return;
+        }
+
+        if (!prev || prev.fileName !== next.fileName) {
+            const nameEl = card.querySelector('.queue-card-name');
+            if (nameEl) {
+                nameEl.textContent = next.fileName;
+                nameEl.setAttribute('title', next.fileName);
+            }
+        }
+        if (!prev || prev.progress !== next.progress) {
+            const barEl = card.querySelector('.queue-progress-bar');
+            if (barEl && barEl.style) {
+                barEl.style.width = `${next.progress}%`;
+            }
+        }
+        if (!prev || prev.text !== next.text) {
+            const stageEl = card.querySelector('.queue-card-stage');
+            if (stageEl) stageEl.textContent = next.text;
+        }
+    },
+
+    addToQueue(id, fileName, stage, progress, extra = {}, options = {}) {
         const current = this.state.queue.get(id) || {};
         this.state.queue.set(id, { ...current, ...extra, fileName, stage, progress });
-        this.renderQueue();
+        if (!options.skipRender) this.renderQueue();
     },
 
     replaceQueueId(oldId, newId, nextItem) {
@@ -524,6 +715,9 @@ const App = {
         const item = this.state.queue.get(id);
         if (!item) return;
         item.uploadProgress = percent;
+        this._ensureQueueRenderState();
+        const snap = this._queueCardSnapshots.get(id);
+        if (snap && snap.stage === 'uploading') snap.uploadProgress = percent;
         const safeId = typeof CSS !== 'undefined' && CSS.escape
             ? CSS.escape(id)
             : String(id).replace(/(["\\])/g, '\\$1');
@@ -538,92 +732,145 @@ const App = {
         await this.uploadFile(item.file, id, item.typeId, item.params || {}, item.parser || null);
     },
 
-    updateQueueItem(id, stage, progress) {
+    updateQueueItem(id, patchOrStage, progressOrOptions, maybeOptions) {
         const item = this.state.queue.get(id);
-        if (item) {
-            item.stage = stage;
-            item.progress = progress;
+        if (!item) return false;
+
+        let patch;
+        let options;
+        if (patchOrStage && typeof patchOrStage === 'object') {
+            patch = patchOrStage;
+            options = progressOrOptions || {};
+        } else {
+            patch = { stage: patchOrStage, progress: progressOrOptions };
+            options = maybeOptions || {};
+        }
+
+        let changed = false;
+        const allowedKeys = ['fileName', 'stage', 'progress', 'error', 'uploadProgress', 'typeId', 'parser', 'params', 'file'];
+        for (const key of allowedKeys) {
+            if (!Object.prototype.hasOwnProperty.call(patch, key)) continue;
+            const nextVal = patch[key];
+            if (item[key] !== nextVal) {
+                item[key] = nextVal;
+                changed = true;
+            }
+        }
+
+        if (changed && !options.skipRender) {
             this.renderQueue();
         }
+        return changed;
     },
 
-    removeFromQueue(id) {
+    removeFromQueue(id, options = {}) {
         this._ensureUploadScheduler();
         const task = this._uploadTasks.get(id);
         if (task && !task.cancelled) {
-            this.cancelUpload(id);
+            this.cancelUpload(id, options);
             return;
         }
-        this.state.queue.delete(id);
-        this.renderQueue();
+        const existed = this.state.queue.delete(id);
+        if (existed && !options.skipRender) this.renderQueue();
     },
 
     renderQueue() {
+        this._ensureQueueRenderState();
+        this._queueRenderGeneration += 1;
         document.dispatchEvent(new CustomEvent('workbench:queue', { detail: { items: [...this.state.queue.values()] } }));
+
+        const container = this.els && this.els.queueContainer;
+        if (!container) return;
+
         if (this.state.queue.size === 0) {
-            this.els.queueContainer.innerHTML = '<div class="queue-empty"><span>队列已就绪</span><small>上传文件后，可在这里跟踪处理进度</small></div>';
+            this._queueCardSnapshots.clear();
+            const children = Array.from(container.children || []);
+            const alreadyEmpty = children.length === 1
+                && children[0].classList
+                && children[0].classList.contains('queue-empty');
+            if (alreadyEmpty) return;
+            for (const child of children) {
+                container.removeChild(child);
+            }
+            container.appendChild(this._createEmptyQueueElement());
             return;
         }
 
-        let html = '';
-        this.state.queue.forEach((item, id) => {
-            const escapeAttr = value => Utils.escapeHtml(value).replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-            const safeId = escapeAttr(id);
-            const safeName = Utils.escapeHtml(item.fileName);
-            const safeNameAttr = escapeAttr(item.fileName);
-            if (item.stage === 'waiting_upload' || item.stage === 'uploading' || item.stage === 'upload_failed') {
-                const waiting = item.stage === 'waiting_upload';
-                const failed = item.stage === 'upload_failed';
-                const stageText = waiting ? '等待上传' : (failed ? '上传失败' : '上传中');
-                const error = failed && item.error ? `<div class="queue-upload-error" title="${escapeAttr(item.error)}">${Utils.escapeHtml(item.error)}</div>` : '';
-                let actionsHtml = '';
-                if (failed) {
-                    actionsHtml = `<div class="queue-upload-actions"><button type="button" class="queue-upload-action" data-queue-action="retry-upload" title="重试上传"><i data-lucide="rotate-ccw"></i><span>重试</span></button><button type="button" class="queue-upload-action" data-queue-action="remove-upload" title="移除"><i data-lucide="x"></i><span>移除</span></button></div>`;
-                } else if (waiting) {
-                    actionsHtml = `<div class="queue-upload-actions"><button type="button" class="queue-upload-action" data-queue-action="cancel-upload" title="取消等待上传"><i data-lucide="x"></i><span>取消</span></button></div>`;
-                } else {
-                    actionsHtml = `<div class="queue-upload-actions"><span class="queue-upload-percent" data-upload-percent>上传中</span><button type="button" class="queue-upload-action" data-queue-action="cancel-upload" title="取消上传"><i data-lucide="x"></i><span>取消</span></button></div>`;
+        // 1) 索引现存卡片并移除已出队/占位/重复节点
+        const existingCards = new Map();
+        const children = Array.from(container.children || []);
+        for (const child of children) {
+            const cardId = typeof child.getAttribute === 'function'
+                ? child.getAttribute('data-id')
+                : (child.dataset ? child.dataset.id : null);
+            if (!cardId || !this.state.queue.has(cardId) || existingCards.has(cardId)) {
+                container.removeChild(child);
+                if (cardId && !this.state.queue.has(cardId)) {
+                    this._queueCardSnapshots.delete(cardId);
                 }
-                html += `
-                    <div class="queue-upload-card${failed ? ' is-upload-failed' : ''}${waiting ? ' is-waiting-upload' : ''}" data-id="${safeId}">
-                        <svg class="queue-upload-outline" viewBox="0 0 266 108" aria-hidden="true">
-                            <path data-upload-progress-guide d="M133 2 H246 A18 18 0 0 1 264 20 V88 A18 18 0 0 1 246 106 H20 A18 18 0 0 1 2 88 V20 A18 18 0 0 1 20 2 H133" fill="none" stroke="none"></path>
-                            <path data-upload-progress-path d="" fill="none"></path>
-                        </svg>
-                        <div class="queue-upload-main">
-                            <div class="queue-upload-icon"><i data-lucide="${waiting ? 'clock' : 'upload-cloud'}"></i></div>
-                            <div class="queue-upload-copy">
-                                <div class="queue-card-name" title="${safeNameAttr}">${safeName}</div>
-                                <div class="queue-card-stage">${stageText}</div>
-                                ${error}
-                            </div>
-                        </div>
-                        ${actionsHtml}
-                    </div>
-                `;
-                return;
+            } else {
+                existingCards.set(cardId, child);
             }
-            const stageText = Utils.getStatusText(item.stage);
-            html += `
-                <div class="queue-card" data-id="${safeId}">
-                    <div class="queue-card-name" title="${safeNameAttr}">${safeName}</div>
-                    <div class="queue-progress">
-                        <div class="queue-progress-bar" style="width: ${item.progress}%"></div>
-                    </div>
-                    <div class="queue-card-stage">${stageText}</div>
-                </div>
-            `;
-        });
-        this.els.queueContainer.innerHTML = html;
+        }
+        for (const cachedId of Array.from(this._queueCardSnapshots.keys())) {
+            if (!this.state.queue.has(cachedId)) {
+                this._queueCardSnapshots.delete(cachedId);
+            }
+        }
+
+        // 2) 按队列顺序增量新增/差异更新/按需重排，绝不整容器覆写 innerHTML
+        let cursor = container.firstElementChild || null;
         this.state.queue.forEach((item, id) => {
-            if (item.stage !== 'uploading' && item.stage !== 'upload_failed') return;
-            const safeId = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(id) : String(id).replace(/(["\\])/g, '\\$1');
-            const card = this.els.queueContainer.querySelector(`[data-id="${safeId}"]`);
-            if (card && typeof QueueProgress !== 'undefined') {
-                QueueProgress.updateCard(card, item.stage === 'upload_failed' ? 100 : item.uploadProgress);
+            const nextSnap = this._buildQueueSnapshot(item);
+            const prevSnap = this._queueCardSnapshots.get(id);
+            let card = existingCards.get(id);
+
+            const cardIsUpload = card && card.classList && typeof card.classList.contains === 'function'
+                ? card.classList.contains('queue-upload-card')
+                : (prevSnap ? prevSnap.kind === 'upload' : nextSnap.kind === 'upload');
+            const kindChanged = !!card && ((cardIsUpload ? 'upload' : 'pipeline') !== nextSnap.kind);
+
+            if (!card || kindChanged) {
+                const newCard = this._createQueueCardElement(id, nextSnap);
+                if (!newCard) return;
+                if (card) {
+                    if (card === cursor) {
+                        container.replaceChild(newCard, card);
+                    } else {
+                        container.removeChild(card);
+                        container.insertBefore(newCard, cursor);
+                    }
+                } else {
+                    container.insertBefore(newCard, cursor);
+                }
+                card = newCard;
+                existingCards.set(id, card);
+                this._hydrateQueueIcons(card);
+                if ((nextSnap.stage === 'uploading' || nextSnap.stage === 'upload_failed')
+                    && typeof QueueProgress !== 'undefined') {
+                    QueueProgress.updateCard(card, nextSnap.uploadProgress);
+                }
+                this._queueCardSnapshots.set(id, nextSnap);
+            } else {
+                if (card !== cursor) {
+                    container.insertBefore(card, cursor);
+                }
+                const isSame = prevSnap
+                    && prevSnap.kind === nextSnap.kind
+                    && prevSnap.stage === nextSnap.stage
+                    && prevSnap.progress === nextSnap.progress
+                    && prevSnap.fileName === nextSnap.fileName
+                    && prevSnap.error === nextSnap.error
+                    && prevSnap.text === nextSnap.text
+                    && prevSnap.uploadProgress === nextSnap.uploadProgress;
+                if (!isSame) {
+                    this._patchQueueCard(card, prevSnap, nextSnap);
+                    this._queueCardSnapshots.set(id, nextSnap);
+                }
             }
+
+            cursor = card.nextElementSibling || null;
         });
-        if (typeof lucide !== 'undefined') lucide.createIcons();
     },
 
     // ─────────────────────────────────────────────────────────
@@ -717,7 +964,25 @@ const App = {
     // 文件列表
     // ─────────────────────────────────────────────────────────
 
+    cancelScheduledLoadFileList() {
+        if (this._loadFileListTimer) {
+            clearTimeout(this._loadFileListTimer);
+            this._loadFileListTimer = null;
+        }
+    },
+
+    scheduleLoadFileList(delay = FILE_LIST_DEBOUNCE_MS) {
+        const waitMs = Math.max(0, Number(delay) || 0);
+        this.cancelScheduledLoadFileList();
+        this._loadFileListTimer = setTimeout(() => {
+            this._loadFileListTimer = null;
+            this.loadFileList();
+        }, waitMs);
+    },
+
     async loadFileList() {
+        // 主动刷新立即取消待决防抖，防止旧请求定时器紧跟其后再发一次或覆盖新筛选视图
+        this.cancelScheduledLoadFileList();
         const generation = this._fileListGeneration = (this._fileListGeneration || 0) + 1;
         const typeId = API.getCurrentTypeId();
         const section = document.querySelector('.file-list-section');
@@ -891,6 +1156,7 @@ const App = {
         this.state.currentPage = page;
         this.state.selectedIds.clear();
         this.els.selectAll.checked = false;
+        this.cancelScheduledLoadFileList();
         this.loadFileList();
     },
 
@@ -1895,6 +2161,9 @@ const App = {
         });
 
         let listNeedsRefresh = false;
+        let queueDirty = false;
+        const dequeuedItems = [];
+
         for (const [typeId, group] of groups.entries()) {
             let processing;
             try {
@@ -1906,10 +2175,15 @@ const App = {
             const stillIds = new Set(processing.map(p => p.file_id));
             const canDiscover = typeId === currentTypeId && API.getCurrentTypeId() === currentTypeId;
 
-            // 1) 当前类型可发现新任务；同步更新上方队列卡片与下方文件列表阶段。
+            // 1) 当前类型可发现新任务；循环内仅标记脏位，避免无变化或逐项全量重绘
             processing.forEach(p => {
                 if (this.state.queue.has(p.file_id)) {
-                    this.updateQueueItem(p.file_id, p.progress, Utils.getStageProgress(p.progress));
+                    const changed = this.updateQueueItem(
+                        p.file_id,
+                        { stage: p.progress, progress: Utils.getStageProgress(p.progress) },
+                        { skipRender: true },
+                    );
+                    if (changed) queueDirty = true;
                 } else if (canDiscover) {
                     this.state.queue.set(p.file_id, {
                         fileName: p.file_name,
@@ -1917,7 +2191,7 @@ const App = {
                         progress: Utils.getStageProgress(p.progress),
                         typeId: p.type_id || typeId,
                     });
-                    this.renderQueue();
+                    queueDirty = true;
                 }
 
                 if (canDiscover) {
@@ -1942,30 +2216,47 @@ const App = {
                 if (hasStaleProcessingRow) listNeedsRefresh = true;
             }
 
-            // 2) 已从处理中消失的：查最终态，立即原地更新列表行、弹完成/失败提示并刷新列表
+            // 2) 先统一移出已出队卡片，合并为本轮至多 1 次渲染
             for (const [fileId, item] of group) {
                 if (stillIds.has(fileId)) continue;
                 const liveItem = this.state.queue.get(fileId);
                 if (!liveItem || this._isUploadStage(liveItem.stage)) continue;
-                this.removeFromQueue(fileId);
+                this.removeFromQueue(fileId, { skipRender: true });
+                queueDirty = true;
                 listNeedsRefresh = true;
-                try {
-                    const status = await API.getFileStatus(fileId);
-                    this.syncFileListRow(fileId, status.progress);
-                    if (status.progress === 'complete') {
-                        Toast.success(`${item.fileName} 处理完成`);
-                    } else if (Utils.isFailed(status.progress)) {
-                        Toast.error(`${item.fileName} 处理失败`);
-                    }
-                    if (this.state.currentFileId === fileId) {
-                        this.loadDrawerContent(fileId);
-                    }
-                } catch (error) {
-                    // 文件可能已被删除，静默
-                }
+                dequeuedItems.push({ fileId, item });
             }
         }
-        if (listNeedsRefresh) this.loadFileList();
+
+        if (queueDirty) this.renderQueue();
+
+        // 3) 出队终态查询采用有界并发池，避免同批完成时串行等待
+        if (dequeuedItems.length > 0) {
+            let cursor = 0;
+            const workerCount = Math.min(MAX_DEQUEUE_STATUS_CONCURRENCY, dequeuedItems.length);
+            const workers = Array.from({ length: workerCount }, async () => {
+                while (cursor < dequeuedItems.length) {
+                    const current = dequeuedItems[cursor++];
+                    try {
+                        const status = await API.getFileStatus(current.fileId);
+                        this.syncFileListRow(current.fileId, status.progress);
+                        if (status.progress === 'complete') {
+                            Toast.success(`${current.item.fileName} 处理完成`);
+                        } else if (Utils.isFailed(status.progress)) {
+                            Toast.error(`${current.item.fileName} 处理失败`);
+                        }
+                        if (this.state.currentFileId === current.fileId) {
+                            this.loadDrawerContent(current.fileId);
+                        }
+                    } catch (error) {
+                        // 文件可能已被删除，静默
+                    }
+                }
+            });
+            await Promise.allSettled(workers);
+        }
+
+        if (listNeedsRefresh) this.scheduleLoadFileList();
     },
 };
 

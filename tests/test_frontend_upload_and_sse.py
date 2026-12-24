@@ -106,7 +106,88 @@ let currentTypeId = 'type_a';
 let idSeq = 0;
 const toasts = [];
 let loadFileListCalls = 0;
-const queueEl = { innerHTML: '', querySelector: () => null, addEventListener() {} };
+function makeDomNode(tagName = 'DIV') {
+  const node = {
+    tagName,
+    className: '',
+    textContent: '',
+    _innerHTML: '',
+    attrs: {},
+    dataset: {},
+    children: [],
+    parentNode: null,
+    style: {},
+    classList: {
+      contains(cls) { return node.className.split(/\s+/).includes(cls); },
+    },
+    get innerHTML() { return this._innerHTML; },
+    set innerHTML(val) {
+      this._innerHTML = String(val ?? '');
+      if (this._innerHTML.includes('data-id=')) {
+        const m = this._innerHTML.match(/data-id="([^"]*)"/);
+        const cm = this._innerHTML.match(/class="([^"]*)"/);
+        const child = makeDomNode('DIV');
+        child._innerHTML = this._innerHTML;
+        child.textContent = this._innerHTML.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+        if (m) {
+          child.attrs['data-id'] = m[1];
+          child.dataset.id = m[1];
+        }
+        if (cm) child.className = cm[1];
+        this.children = [child];
+        child.parentNode = this;
+      } else {
+        this.children = [];
+      }
+    },
+    get firstElementChild() { return this.children[0] || null; },
+    get nextElementSibling() {
+      if (!this.parentNode) return null;
+      const idx = this.parentNode.children.indexOf(this);
+      return idx >= 0 ? (this.parentNode.children[idx + 1] || null) : null;
+    },
+    setAttribute(k, v) { this.attrs[k] = String(v); if (k === 'data-id') this.dataset.id = String(v); },
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; },
+    appendChild(child) {
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      this.children.push(child);
+      return child;
+    },
+    insertBefore(child, ref) {
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      const idx = ref ? this.children.indexOf(ref) : -1;
+      if (idx >= 0) this.children.splice(idx, 0, child);
+      else this.children.push(child);
+      return child;
+    },
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx >= 0) this.children.splice(idx, 1);
+      child.parentNode = null;
+      return child;
+    },
+    replaceChild(newChild, oldChild) {
+      const idx = this.children.indexOf(oldChild);
+      if (newChild.parentNode) newChild.parentNode.removeChild(newChild);
+      newChild.parentNode = this;
+      if (idx >= 0) this.children.splice(idx, 1, newChild);
+      oldChild.parentNode = null;
+      return oldChild;
+    },
+    querySelector(sel) {
+      const m = sel.match(/^\[data-id="([^"]*)"\]$/);
+      if (m) return this.children.find(c => c.attrs['data-id'] === m[1]) || null;
+      return null;
+    },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+  };
+  return node;
+}
+
+const queueEl = makeDomNode('DIV');
 const fileInputEl = { value: 'dirty.pdf' };
 
 const sandbox = {
@@ -117,6 +198,7 @@ const sandbox = {
   CustomEvent: class CustomEvent { constructor(type, opts) { this.type = type; this.detail = opts && opts.detail; } },
   window: { addEventListener() {}, location: { search: '' } },
   document: {
+    createElement: tag => makeDomNode(String(tag || 'DIV').toUpperCase()),
     getElementById: () => null,
     querySelector: () => null,
     querySelectorAll: () => [],
@@ -166,7 +248,7 @@ const flush = () => new Promise(r => setImmediate(r));
   await App.handleFiles(files);
 
   const initialStages = Array.from(App.state.queue.values()).map(item => item.stage);
-  const initialWaitingHtml = queueEl.innerHTML.includes('等待上传');
+  const initialWaitingHtml = queueEl.children.some(c => c.textContent.includes('等待上传'));
   const initialXhrCount = xhrInstances.length;
   const initialActive = App.activeUploads;
 
@@ -221,6 +303,8 @@ const flush = () => new Promise(r => setImmediate(r));
   const dupXhrCount = xhrInstances.filter(x => x.url.includes('type_id=type_a')).length - 7;
   xhrInstances.at(-1).resolveJson(200, { data: { file_id: 'real_dup' } });
   await flush();
+  // 等待 300ms loadFileList 防抖窗口落定
+  await new Promise(r => setTimeout(r, 350));
 
   console.log(JSON.stringify({
     maxConst: sandbox.__MAX,

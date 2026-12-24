@@ -524,6 +524,7 @@ App.els = {
   apiMock.processingQueue = [];
   apiMock.statuses.f_live = { progress: 'complete' };
   await App.pollQueueStatus();
+  await new Promise(r => setTimeout(r, 350));
   const s2Progress = App._fileItems.f_live.progress;
   const s2BadgeText = rows.f_live.statusBadge.textContent;
   const s2BadgeClass = rows.f_live.statusBadge.className;
@@ -537,6 +538,7 @@ App.els = {
   };
   apiMock.processingQueue = [];
   await App.pollQueueStatus();
+  await new Promise(r => setTimeout(r, 350));
   const s3Loads = loadCount;
 
   console.log(JSON.stringify({
