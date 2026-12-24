@@ -1,3 +1,9 @@
+const HIDDEN_DISCONNECT_DELAY_MS = 30000;
+const RECONNECT_BASE_DELAY_MS = 1000;
+const RECONNECT_MAX_DELAY_MS = 30000;
+const RECONNECT_JITTER_RATIO = 0.2;
+const MAX_RECONNECT_ATTEMPTS = 10;
+
 /**
  * 实时日志查看器：通过 EventSource 订阅 /log/stream。
  */
@@ -11,6 +17,13 @@ const LogViewer = {
     maxEntries: 5000,
     filters: { fileId: '', typeId: '' },
     els: {},
+    reconnectTimer: null,
+    reconnectAttempts: 0,
+    hiddenDisconnectTimer: null,
+    disconnectedByHidden: false,
+    authBlocked: false,
+    manualDisconnect: false,
+    visibilityBound: false,
 
     init() {
         this.cacheElements();
@@ -39,8 +52,10 @@ const LogViewer = {
     },
 
     bindEvents() {
+        this.bindVisibilityEvents();
+
         this.els.connectBtn?.addEventListener('click', () => {
-            if (this.source) {
+            if (this.source || this.reconnectTimer) {
                 this.disconnect();
             } else {
                 this.connect();
@@ -54,12 +69,30 @@ const LogViewer = {
 
         [this.els.fileSelect, this.els.levelSelect, this.els.tailSelect].forEach(el => {
             el?.addEventListener('change', () => {
-                if (this.source) this.connect();
+                if (this.source || this.reconnectTimer) this.connect();
             });
         });
 
-        // 点击行内 file_id / type_id 激活筛选（事件委托，避免逐行绑定）
+        // 状态文本在重连超上限后可点击重连
+        this.els.status?.addEventListener('click', () => {
+            if (this.els.status?.dataset?.reconnectReady === 'true') {
+                this.connect();
+            }
+        });
+        this.els.status?.addEventListener('keydown', event => {
+            if ((event.key === 'Enter' || event.key === ' ') && this.els.status?.dataset?.reconnectReady === 'true') {
+                event.preventDefault();
+                this.connect();
+            }
+        });
+
+        // 点击行内 file_id / type_id 激活筛选，或点击重连提示按钮（事件委托）
         this.els.container?.addEventListener('click', event => {
+            const reconnectBtn = event.target.closest('[data-log-action="reconnect"]');
+            if (reconnectBtn) {
+                this.connect();
+                return;
+            }
             const target = event.target.closest('[data-filter-key]');
             if (!target) return;
             this.toggleFilter(target.dataset.filterKey, target.dataset.filterValue || '');
@@ -100,20 +133,149 @@ const LogViewer = {
         }
     },
 
+    bindVisibilityEvents() {
+        if (this.visibilityBound || typeof document === 'undefined' || typeof document.addEventListener !== 'function') {
+            return;
+        }
+        document.addEventListener('visibilitychange', () => this.handleVisibilityChange());
+        this.visibilityBound = true;
+    },
+
+    isDocumentHidden() {
+        return typeof document !== 'undefined' && (document.visibilityState === 'hidden' || document.hidden === true);
+    },
+
+    clearReconnectTimer() {
+        if (this.reconnectTimer != null) {
+            clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = null;
+        }
+    },
+
+    clearHiddenDisconnectTimer() {
+        if (this.hiddenDisconnectTimer != null) {
+            clearTimeout(this.hiddenDisconnectTimer);
+            this.hiddenDisconnectTimer = null;
+        }
+    },
+
+    closeSource() {
+        const oldSource = this.source;
+        this.source = null;
+        if (!oldSource) return;
+        oldSource.onerror = null;
+        try {
+            oldSource.close();
+        } catch (error) {
+            // 忽略已关闭实例的重复关闭异常
+        }
+    },
+
+    computeReconnectDelay(attemptIndex) {
+        const exponent = Math.max(0, Number(attemptIndex) || 0);
+        const base = Math.min(RECONNECT_MAX_DELAY_MS, RECONNECT_BASE_DELAY_MS * Math.pow(2, exponent));
+        const jitter = 1 + (Math.random() * 2 - 1) * RECONNECT_JITTER_RATIO;
+        return Math.max(100, Math.round(base * jitter));
+    },
+
+    handleVisibilityChange() {
+        if (this.isDocumentHidden()) {
+            if (!this.source && this.reconnectTimer == null) return;
+            this.clearHiddenDisconnectTimer();
+            this.hiddenDisconnectTimer = setTimeout(() => {
+                this.hiddenDisconnectTimer = null;
+                if (!this.isDocumentHidden()) return;
+                if (!this.source && this.reconnectTimer == null) return;
+                this.disconnectedByHidden = true;
+                this.clearReconnectTimer();
+                this.closeSource();
+                this.setConnectButton(false);
+                this.setStatus('disconnected', '后台已暂停');
+            }, HIDDEN_DISCONNECT_DELAY_MS);
+            return;
+        }
+
+        this.clearHiddenDisconnectTimer();
+        if (this.active && this.disconnectedByHidden && !this.manualDisconnect && !this.authBlocked) {
+            this.disconnectedByHidden = false;
+            this.connect();
+        }
+    },
+
+    scheduleReconnect() {
+        this.clearReconnectTimer();
+        if (this.authBlocked || this.manualDisconnect || this.disconnectedByHidden) return;
+        if (this.reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
+            this.showReconnectPrompt();
+            return;
+        }
+        const delay = this.computeReconnectDelay(this.reconnectAttempts);
+        this.reconnectAttempts += 1;
+        this.setStatus('reconnecting', `重连中 (${this.reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS})`);
+        this.reconnectTimer = setTimeout(() => {
+            this.reconnectTimer = null;
+            if (this.authBlocked || this.manualDisconnect || this.disconnectedByHidden) return;
+            this.connect({ resetAttempts: false });
+        }, delay);
+    },
+
+    showReconnectPrompt() {
+        this.clearReconnectTimer();
+        this.closeSource();
+        this.setConnectButton(false);
+        this.setStatus('disconnected', '连接已断开，点击重连');
+        if (this.els.status) {
+            if (this.els.status.dataset) this.els.status.dataset.reconnectReady = 'true';
+            this.els.status.setAttribute?.('role', 'button');
+            this.els.status.setAttribute?.('tabindex', '0');
+            this.els.status.title = '点击重新连接日志流';
+        }
+        if (this.els.container) {
+            this.els.container.querySelector('.runtime-log-reconnect-prompt')?.remove();
+            const prompt = document.createElement('div');
+            prompt.className = 'runtime-log-reconnect-prompt';
+            prompt.innerHTML = '<button type="button" class="runtime-log-btn primary" data-log-action="reconnect">连接已断开，点击重连</button>';
+            this.els.container.appendChild(prompt);
+        }
+    },
+
+    clearReconnectPrompt() {
+        if (this.els.status) {
+            if (this.els.status.dataset) delete this.els.status.dataset.reconnectReady;
+            this.els.status.removeAttribute?.('role');
+            this.els.status.removeAttribute?.('tabindex');
+            if (this.els.status.title === '点击重新连接日志流') this.els.status.title = '';
+        }
+        this.els.container?.querySelector('.runtime-log-reconnect-prompt')?.remove();
+    },
+
     activate() {
+        this.bindVisibilityEvents();
         this.active = true;
         this.loadFiles().finally(() => {
-            if (!this.source) this.connect();
+            if (this.active && !this.source && !this.authBlocked) this.connect();
         });
     },
 
     deactivate() {
         this.active = false;
+        this.clearHiddenDisconnectTimer();
+        this.disconnectedByHidden = false;
         this.disconnect(false);
     },
 
-    connect() {
-        this.disconnect(false);
+    connect(options = {}) {
+        const resetAttempts = options.resetAttempts !== false;
+        // 重连前清理旧定时器与旧 EventSource，避免快速切页产生双连接
+        this.clearReconnectTimer();
+        this.clearHiddenDisconnectTimer();
+        this.closeSource();
+        this.clearReconnectPrompt();
+        this.disconnectedByHidden = false;
+        this.manualDisconnect = false;
+        this.authBlocked = false;
+        if (resetAttempts) this.reconnectAttempts = 0;
+
         this.clear();
 
         const params = new URLSearchParams();
@@ -126,46 +288,63 @@ const LogViewer = {
         if (level) params.set('level', level);
 
         this.setStatus('reconnecting', '连接中');
-        this.source = new EventSource(`/log/stream?${params.toString()}`);
-        this.source.addEventListener('auth_required', () => {
-            this.disconnect();
-            if (typeof Auth !== 'undefined') Auth.lock();
+        const source = new EventSource(`/log/stream?${params.toString()}`);
+        this.source = source;
+        source.addEventListener('auth_required', () => {
+            if (this.source !== source) return;
+            this.authBlocked = true;
+            this.reconnectAttempts = 0;
+            this.disconnect(false);
+            this.setStatus('disconnected', '登录已失效');
+            if (typeof Auth !== 'undefined' && typeof Auth.lock === 'function') Auth.lock();
         });
         this.setConnectButton(true);
 
-        this.source.addEventListener('ready', event => {
+        source.addEventListener('ready', event => {
+            if (this.source !== source) return;
             const data = this.parseEvent(event);
+            this.reconnectAttempts = 0;
             this.setStatus('connected', '已连接');
             this.setCurrentFile(data.file || '当前最新');
         });
 
-        this.source.addEventListener('rotated', event => {
+        source.addEventListener('rotated', event => {
+            if (this.source !== source) return;
             const data = this.parseEvent(event);
             this.setCurrentFile(data.file || '当前最新');
             this.appendSystemLine(data.message || '日志文件已切换');
         });
 
-        this.source.addEventListener('line', event => {
+        source.addEventListener('line', event => {
+            if (this.source !== source) return;
             this.handleLine(this.parseEvent(event));
         });
 
-        this.source.addEventListener('heartbeat', event => {
+        source.addEventListener('heartbeat', event => {
+            if (this.source !== source) return;
             const data = this.parseEvent(event);
             if (data.file) this.setCurrentFile(data.file);
-            if (this.source) this.setStatus('connected', '已连接');
+            this.reconnectAttempts = 0;
+            if (this.source === source) this.setStatus('connected', '已连接');
         });
 
-        this.source.onerror = () => {
-            if (!this.source) return;
-            this.setStatus('reconnecting', '重连中');
+        // 禁用原生 EventSource 3s 无限重连：主动 close 并改用手动指数退避
+        source.onerror = () => {
+            if (this.source !== source) return;
+            this.closeSource();
+            this.setConnectButton(false);
+            if (this.authBlocked || this.manualDisconnect) return;
+            this.scheduleReconnect();
         };
     },
 
     disconnect(showStatus = true) {
-        if (this.source) {
-            this.source.close();
-            this.source = null;
-        }
+        this.manualDisconnect = true;
+        this.clearReconnectTimer();
+        this.clearHiddenDisconnectTimer();
+        this.disconnectedByHidden = false;
+        this.closeSource();
+        this.clearReconnectPrompt();
         this.setConnectButton(false);
         if (showStatus) this.setStatus('disconnected', '已断开');
     },
@@ -391,6 +570,11 @@ const LogViewer = {
         if (!this.els.status) return;
         this.els.status.className = `runtime-log-status ${state}`;
         this.els.status.textContent = text;
+        if (text !== '连接已断开，点击重连') {
+            if (this.els.status.dataset) delete this.els.status.dataset.reconnectReady;
+            this.els.status.removeAttribute?.('role');
+            this.els.status.removeAttribute?.('tabindex');
+        }
     },
 
     setCurrentFile(fileName) {

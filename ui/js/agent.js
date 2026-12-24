@@ -13,6 +13,10 @@
         ["activate_skill", "激活技能", "sparkles"],
     ];
     const THINKING_STORAGE_KEY = "xijuan_agent_thinking_pref";
+    const MAX_BACKGROUND_RUNS = 2;
+    const TITLE_POLL_INTERVAL_MS = 3000;
+    const TITLE_POLL_MAX_ATTEMPTS = 10;
+    let pendingBackgroundSeq = 0;
     const REASONING_LEVELS = [
         { value: "none", label: "关" },
         { value: "low", label: "低" },
@@ -92,6 +96,25 @@
     function isCurrentConversationBusy() {
         return !!state.controller || !!backgroundRunFor();
     }
+    function activeBackgroundRunCount() {
+        let count = 0;
+        for (const run of state.backgroundRuns.values()) {
+            if (run && !run.discarded && !run.terminal && !run.finishedInBackground) count += 1;
+        }
+        return count;
+    }
+    function isDocumentHidden() {
+        return typeof document !== "undefined" && (document.visibilityState === "hidden" || document.hidden === true);
+    }
+    function scheduleTimer(callback, delayMs) {
+        const fn = typeof window !== "undefined" && typeof window.setTimeout === "function" ? window.setTimeout : setTimeout;
+        return fn(callback, delayMs);
+    }
+    function clearTimer(timerId) {
+        if (timerId == null) return;
+        const fn = typeof window !== "undefined" && typeof window.clearTimeout === "function" ? window.clearTimeout : clearTimeout;
+        fn(timerId);
+    }
     function detachCurrentRun() {
         const run = state.currentRun;
         if (!run) return;
@@ -103,7 +126,13 @@
         run.conversationFiles = state.conversationFiles.map(file => ({ ...file }));
         run.hasStarted = state.hasStarted;
         run.title = state.conversationTitle;
-        if (run.conversationId) state.backgroundRuns.set(run.conversationId, run);
+        if (run.conversationId) {
+            state.backgroundRuns.set(run.conversationId, run);
+        } else {
+            // 尚未收到 conversation_id 的流也计入后台并发配额
+            run.tempBackgroundKey ||= `bg-pending-${++pendingBackgroundSeq}`;
+            state.backgroundRuns.set(run.tempBackgroundKey, run);
+        }
         state.currentRun = null;
         state.controller = null;
         syncComposer();
@@ -1121,6 +1150,10 @@
                 run.conversationId = event.conversation_id;
                 run.title = event.title || run.title;
                 run.titleGenerationDue = !!event.title_generation_due;
+                if (run.tempBackgroundKey && state.backgroundRuns.get(run.tempBackgroundKey) === run) {
+                    state.backgroundRuns.delete(run.tempBackgroundKey);
+                    run.tempBackgroundKey = null;
+                }
                 if (visible) {
                     state.conversationId = event.conversation_id;
                     state.conversationLoadTarget = event.conversation_id;
@@ -1331,6 +1364,10 @@
         const originalDraft = els.question.value;
         const question = originalDraft.trim();
         if (!question || state.controller || state.conversationDetailLoading) return;
+        if (activeBackgroundRunCount() >= MAX_BACKGROUND_RUNS) {
+            toast(`当前已有 ${MAX_BACKGROUND_RUNS} 个后台对话在生成中，请等待完成或停止其中一个后再发起`);
+            return;
+        }
         if (!state.conversationFiles.length) { toast("先选择研究文档，问题会为你保留"); openPicker(); return; }
         cancelFollowUpSuggestions();
         const previousFollowUps = [...els["chat-inner"].querySelectorAll(".follow-up-section")];
@@ -1423,6 +1460,10 @@
                 const conversationId = run.conversationId;
                 run.finishedInBackground = true;
                 if (conversationId && state.backgroundRuns.get(conversationId) === run) state.backgroundRuns.delete(conversationId);
+                if (run.tempBackgroundKey && state.backgroundRuns.get(run.tempBackgroundKey) === run) {
+                    state.backgroundRuns.delete(run.tempBackgroundKey);
+                    run.tempBackgroundKey = null;
+                }
                 if (conversationId) await loadConversations();
                 if (conversationId && state.conversationLoadTarget === conversationId && !state.conversationDetailLoading) {
                     await loadConversation(conversationId, true);
@@ -1543,6 +1584,10 @@
         if (!run.chatFragment && !isInCurrentDom) return false;
         run.detached = false;
         state.backgroundRuns.delete(conversationId);
+        if (run.tempBackgroundKey && state.backgroundRuns.get(run.tempBackgroundKey) === run) {
+            state.backgroundRuns.delete(run.tempBackgroundKey);
+            run.tempBackgroundKey = null;
+        }
         state.conversationDetailLoading = false;
         state.conversationLoadTarget = conversationId;
         state.conversationId = conversationId;
@@ -1773,37 +1818,120 @@
     }
     function cancelTitleWatch(conversationId) {
         const watcher = state.titleWatchers.get(conversationId);
-        if (watcher) watcher.cancelled = true;
+        if (watcher) {
+            watcher.cancelled = true;
+            clearTimer(watcher.timer);
+            watcher.timer = null;
+            watcher.pausedByVisibility = false;
+            if (typeof watcher.resolve === "function") {
+                const resolve = watcher.resolve;
+                watcher.resolve = null;
+                resolve();
+            }
+        }
         state.titleWatchers.delete(conversationId);
+    }
+    function handleTitleWatchVisibilityChange() {
+        if (isDocumentHidden()) {
+            for (const watcher of state.titleWatchers.values()) {
+                if (watcher.timer != null) {
+                    clearTimer(watcher.timer);
+                    watcher.timer = null;
+                }
+                watcher.pausedByVisibility = true;
+            }
+            return;
+        }
+        for (const watcher of [...state.titleWatchers.values()]) {
+            if (!watcher.cancelled && watcher.pausedByVisibility && !watcher.inFlight) {
+                watcher.pausedByVisibility = false;
+                watcher.runCheck();
+            }
+        }
     }
     function watchConversationTitle(run, previousTitle) {
         const conversationId = run.conversationId;
         if (!conversationId || run.titleUpdated) return;
         cancelTitleWatch(conversationId);
-        const watcher = { cancelled: false };
-        state.titleWatchers.set(conversationId, watcher);
-        const deadline = Date.now() + 30000;
-        return (async () => {
-            while (!watcher.cancelled && Date.now() < deadline) {
+        return new Promise(resolve => {
+            const watcher = {
+                cancelled: false,
+                timer: null,
+                attempts: 0,
+                inFlight: false,
+                pausedByVisibility: false,
+                resolve,
+                runCheck: null,
+            };
+            const finish = async (shouldRefreshList) => {
+                if (watcher.cancelled) return;
+                watcher.cancelled = true;
+                clearTimer(watcher.timer);
+                watcher.timer = null;
+                if (state.titleWatchers.get(conversationId) === watcher) state.titleWatchers.delete(conversationId);
+                if (shouldRefreshList) await loadConversations();
+                if (typeof watcher.resolve === "function") {
+                    const done = watcher.resolve;
+                    watcher.resolve = null;
+                    done();
+                }
+            };
+            const scheduleNext = () => {
+                if (watcher.cancelled) return;
+                if (watcher.attempts >= TITLE_POLL_MAX_ATTEMPTS) {
+                    finish(true);
+                    return;
+                }
+                if (isDocumentHidden()) {
+                    watcher.pausedByVisibility = true;
+                    return;
+                }
+                clearTimer(watcher.timer);
+                watcher.timer = scheduleTimer(() => {
+                    watcher.timer = null;
+                    watcher.runCheck();
+                }, TITLE_POLL_INTERVAL_MS);
+            };
+            watcher.runCheck = async () => {
+                if (watcher.cancelled || watcher.inFlight) return;
+                if (isDocumentHidden()) {
+                    watcher.pausedByVisibility = true;
+                    clearTimer(watcher.timer);
+                    watcher.timer = null;
+                    return;
+                }
+                if (watcher.attempts >= TITLE_POLL_MAX_ATTEMPTS) {
+                    await finish(true);
+                    return;
+                }
+                watcher.attempts += 1;
+                watcher.inFlight = true;
                 try {
                     const response = await fetch(`/agent/conversations/${encodeURIComponent(conversationId)}`, { credentials: "same-origin" });
+                    if (watcher.cancelled) return;
+                    if (response.status === 401) {
+                        cancelTitleWatch(conversationId);
+                        return;
+                    }
                     if (response.ok) {
                         const detail = await response.json();
                         if (watcher.cancelled) return;
                         if (detail.title_edited || (detail.title && detail.title !== previousTitle)) {
                             run.title = detail.title || run.title;
                             if (state.conversationId === conversationId) setConversationTitle(detail.title);
-                            await loadConversations();
-                            cancelTitleWatch(conversationId);
+                            await finish(true);
                             return;
                         }
                     }
                 } catch {}
-                await new Promise(resolve => window.setTimeout(resolve, 1000));
-            }
-            if (!watcher.cancelled) await loadConversations();
-            if (state.titleWatchers.get(conversationId) === watcher) state.titleWatchers.delete(conversationId);
-        })();
+                finally {
+                    watcher.inFlight = false;
+                }
+                scheduleNext();
+            };
+            state.titleWatchers.set(conversationId, watcher);
+            watcher.runCheck();
+        });
     }
     async function saveConversationTitle() {
         const title = els["title-input"].value.trim();
@@ -2155,6 +2283,7 @@
             submit({ preventDefault() {} });
         }
     });
+    document.addEventListener("visibilitychange", handleTitleWatchVisibilityChange);
     loadThinkingPreference(); renderThinkingControl();
     renderCatalog(); renderReferences(); toggleRail(false); refreshIcons();
     if (typeof window.fetch === "function") { loadConversations(); loadSkillCatalog(); }

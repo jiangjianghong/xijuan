@@ -3,7 +3,14 @@
  * 上传和重试均使用异步接口，队列进度通过轮询 /file/processing 更新（出队时查 /file/{id}/status 定最终态）
  */
 
+const MAX_CONCURRENT_UPLOADS = 3;
+
 const App = {
+    // 有界上传并发池状态（排队任务锁定入队瞬间的 typeId/params/parser）
+    uploadQueue: [],
+    activeUploads: 0,
+    _uploadTasks: new Map(),
+
     // 状态
     state: {
         currentPage: 1,
@@ -57,9 +64,9 @@ const App = {
             const items = await API.getProcessing(typeId);
             if (generation !== this.state.queueRequestGeneration || API.getCurrentTypeId() !== typeId) return;
             const processingIds = new Set(items.map(item => item.file_id));
-            // 只重建当前类型；保留本页正在上传及切换类型前已跟踪的管线任务。
+            // 只重建当前类型；保留本页正在等待/上传及切换类型前已跟踪的管线任务。
             for (const [id, it] of Array.from(this.state.queue.entries())) {
-                if (!it.stage.startsWith('upload') && it.typeId === typeId && !processingIds.has(id)) {
+                if (!this._isUploadStage(it.stage) && it.typeId === typeId && !processingIds.has(id)) {
                     this.state.queue.delete(id);
                 }
             }
@@ -235,13 +242,14 @@ const App = {
             btn.addEventListener('click', (e) => this.switchTab(e.currentTarget.dataset.tab));
         });
 
-        // 上传失败卡片操作
+        // 上传队列卡片操作（等待中/上传中取消、失败重试与移除）
         this.els.queueContainer.addEventListener('click', (e) => {
             const button = e.target.closest('[data-queue-action]');
             if (!button) return;
             const card = button.closest('[data-id]');
             if (!card) return;
             if (button.dataset.queueAction === 'retry-upload') this.retryUpload(card.dataset.id);
+            if (button.dataset.queueAction === 'cancel-upload') this.cancelUpload(card.dataset.id);
             if (button.dataset.queueAction === 'remove-upload') this.removeFromQueue(card.dataset.id);
         });
     },
@@ -270,27 +278,148 @@ const App = {
             return;
         }
 
-        pdfFiles.forEach(file => this.uploadFile(file, null, typeId, selection.params, selection.parser));
+        // 锁定入队瞬间的 typeId、入参与解析器，防止排队期间切换类型导致上传错目标
+        const lockedParams = { ...(selection.params || {}) };
+        const lockedParser = selection.parser || null;
+        this._ensureUploadScheduler();
+        pdfFiles.forEach(file => {
+            const queueId = Utils.generateId();
+            const task = {
+                queueId,
+                file,
+                typeId,
+                params: { ...lockedParams },
+                parser: lockedParser,
+                cancelled: false,
+                started: false,
+                xhr: null,
+            };
+            this._uploadTasks.set(queueId, task);
+            this.uploadQueue.push(task);
+            this.state.queue.set(queueId, {
+                fileName: file.name,
+                stage: 'waiting_upload',
+                progress: 0,
+                file,
+                typeId,
+                parser: task.parser,
+                params: task.params,
+                uploadProgress: 0,
+                error: null,
+            });
+        });
+        this.renderQueue();
+        this._pumpUploadQueue();
     },
 
-    async uploadFile(file, retryId = null, uploadTypeId = null, params = null, parser = null) {
-        const tempId = retryId || Utils.generateId();
-        const typeId = uploadTypeId || API.getCurrentTypeId();
-        const targetParser = parser || null;
+    _ensureUploadScheduler() {
+        if (!Array.isArray(this.uploadQueue)) this.uploadQueue = [];
+        if (typeof this.activeUploads !== 'number' || !Number.isFinite(this.activeUploads)) this.activeUploads = 0;
+        if (!(this._uploadTasks instanceof Map)) this._uploadTasks = new Map();
+    },
+
+    _isUploadStage(stage) {
+        return typeof stage === 'string' && (stage === 'waiting_upload' || stage.startsWith('upload'));
+    },
+
+    _pumpUploadQueue() {
+        this._ensureUploadScheduler();
+        while (this.activeUploads < MAX_CONCURRENT_UPLOADS && this.uploadQueue.length > 0) {
+            const task = this.uploadQueue.shift();
+            if (!task || task.cancelled) continue;
+            if (!this.state.queue.has(task.queueId)) {
+                task.cancelled = true;
+                this._uploadTasks.delete(task.queueId);
+                continue;
+            }
+            task.started = true;
+            this.activeUploads += 1;
+            this._startSingleUpload(task).finally(() => {
+                task.xhr = null;
+                this._uploadTasks.delete(task.queueId);
+                this.activeUploads = Math.max(0, this.activeUploads - 1);
+                this._pumpUploadQueue();
+            });
+        }
+    },
+
+    _uploadFileWithXhr(task, onProgress) {
+        if (typeof XMLHttpRequest !== 'function') {
+            return API.uploadFileAsync(task.file, task.typeId, onProgress, task.params || {}, task.parser || null);
+        }
+        return new Promise((resolve, reject) => {
+            if (task.cancelled) {
+                reject(new Error('上传已取消'));
+                return;
+            }
+            const formData = new FormData();
+            formData.append('file', task.file);
+            if (task.params && Object.keys(task.params).length > 0) {
+                formData.append('params', JSON.stringify(task.params));
+            }
+            const baseUrl = (typeof API !== 'undefined' && API.baseUrl) ? API.baseUrl : '';
+            const tid = encodeURIComponent(task.typeId);
+            const parserQuery = task.parser ? `&parser=${encodeURIComponent(task.parser)}` : '';
+            const formatError = (typeof API !== 'undefined' && typeof API._formatError === 'function')
+                ? (detail) => API._formatError(detail)
+                : (detail) => (typeof detail === 'string' ? detail : '');
+            const xhr = new XMLHttpRequest();
+            task.xhr = xhr;
+            xhr.open('POST', `${baseUrl}/file/parse?mode=async&type_id=${tid}${parserQuery}`);
+            xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+
+            xhr.upload.onprogress = event => {
+                if (typeof onProgress !== 'function') return;
+                onProgress(event.lengthComputable && event.total > 0
+                    ? event.loaded / event.total * 100
+                    : null);
+            };
+
+            xhr.onload = () => {
+                if (xhr.status === 401 && typeof Auth !== 'undefined' && typeof Auth.lock === 'function') {
+                    Auth.lock();
+                }
+                let payload = {};
+                try {
+                    payload = xhr.responseText ? JSON.parse(xhr.responseText) : {};
+                } catch (error) {
+                    reject(new Error('上传响应格式错误'));
+                    return;
+                }
+                if (xhr.status >= 200 && xhr.status < 300) {
+                    if (typeof onProgress === 'function') onProgress(100);
+                    resolve(payload);
+                    return;
+                }
+                reject(new Error(formatError(payload.detail) || `上传失败: ${xhr.status}`));
+            };
+            xhr.onerror = () => reject(new Error('上传失败: 网络连接异常'));
+            xhr.onabort = () => reject(new Error('上传已取消'));
+            xhr.send(formData);
+        });
+    },
+
+    async _startSingleUpload(task) {
+        if (task.cancelled || !this.state.queue.has(task.queueId)) return;
+        const tempId = task.queueId;
+        const file = task.file;
+        const typeId = task.typeId;
+
         this.addToQueue(tempId, file.name, 'uploading', 0, {
             file,
             typeId,
-            parser: targetParser,
+            parser: task.parser || null,
             // 入队时把参数与解析器存下来，重试上传直接复用，不再弹窗
-            params: params || {},
+            params: task.params || {},
             uploadProgress: 0,
             error: null,
         });
 
         try {
-            const result = await API.uploadFileAsync(file, typeId, percent => {
+            const result = await this._uploadFileWithXhr(task, percent => {
                 this.updateUploadProgress(tempId, percent);
-            }, params || {}, targetParser);
+            });
+            if (task.cancelled || !this.state.queue.has(tempId)) return;
             const fileId = result.data && result.data.file_id;
 
             if (fileId) {
@@ -311,6 +440,7 @@ const App = {
 
             this.loadFileList();
         } catch (error) {
+            if (task.cancelled) return;
             const item = this.state.queue.get(tempId);
             if (item) {
                 item.stage = 'upload_failed';
@@ -319,9 +449,54 @@ const App = {
                 this.renderQueue();
             }
             Toast.error(`上传失败: ${error.message}`);
+        } finally {
+            if (this.els.fileInput) this.els.fileInput.value = '';
         }
+    },
 
-        this.els.fileInput.value = '';
+    uploadFile(file, retryId = null, uploadTypeId = null, params = null, parser = null) {
+        this._ensureUploadScheduler();
+        const tempId = retryId || Utils.generateId();
+        const existing = this._uploadTasks.get(tempId);
+        if (existing && !existing.cancelled) return;
+        const typeId = uploadTypeId || API.getCurrentTypeId();
+        const task = {
+            queueId: tempId,
+            file,
+            typeId,
+            params: { ...(params || {}) },
+            parser: parser || null,
+            cancelled: false,
+            started: false,
+            xhr: null,
+        };
+        this._uploadTasks.set(tempId, task);
+        this.uploadQueue.push(task);
+        this.addToQueue(tempId, file.name, 'waiting_upload', 0, {
+            file,
+            typeId,
+            parser: task.parser,
+            params: task.params,
+            uploadProgress: 0,
+            error: null,
+        });
+        this._pumpUploadQueue();
+    },
+
+    cancelUpload(id) {
+        this._ensureUploadScheduler();
+        const task = this._uploadTasks.get(id);
+        if (task) {
+            task.cancelled = true;
+            if (!task.started) {
+                this.uploadQueue = this.uploadQueue.filter(item => item.queueId !== id);
+                this._uploadTasks.delete(id);
+            } else if (task.xhr && typeof task.xhr.abort === 'function') {
+                task.xhr.abort();
+            }
+        }
+        this.state.queue.delete(id);
+        this.renderQueue();
     },
 
     // ─────────────────────────────────────────────────────────
@@ -373,6 +548,12 @@ const App = {
     },
 
     removeFromQueue(id) {
+        this._ensureUploadScheduler();
+        const task = this._uploadTasks.get(id);
+        if (task && !task.cancelled) {
+            this.cancelUpload(id);
+            return;
+        }
         this.state.queue.delete(id);
         this.renderQueue();
     },
@@ -390,25 +571,34 @@ const App = {
             const safeId = escapeAttr(id);
             const safeName = Utils.escapeHtml(item.fileName);
             const safeNameAttr = escapeAttr(item.fileName);
-            if (item.stage === 'uploading' || item.stage === 'upload_failed') {
+            if (item.stage === 'waiting_upload' || item.stage === 'uploading' || item.stage === 'upload_failed') {
+                const waiting = item.stage === 'waiting_upload';
                 const failed = item.stage === 'upload_failed';
-                const stageText = failed ? '上传失败' : '上传中';
+                const stageText = waiting ? '等待上传' : (failed ? '上传失败' : '上传中');
                 const error = failed && item.error ? `<div class="queue-upload-error" title="${escapeAttr(item.error)}">${Utils.escapeHtml(item.error)}</div>` : '';
+                let actionsHtml = '';
+                if (failed) {
+                    actionsHtml = `<div class="queue-upload-actions"><button type="button" class="queue-upload-action" data-queue-action="retry-upload" title="重试上传"><i data-lucide="rotate-ccw"></i><span>重试</span></button><button type="button" class="queue-upload-action" data-queue-action="remove-upload" title="移除"><i data-lucide="x"></i><span>移除</span></button></div>`;
+                } else if (waiting) {
+                    actionsHtml = `<div class="queue-upload-actions"><button type="button" class="queue-upload-action" data-queue-action="cancel-upload" title="取消等待上传"><i data-lucide="x"></i><span>取消</span></button></div>`;
+                } else {
+                    actionsHtml = `<div class="queue-upload-actions"><span class="queue-upload-percent" data-upload-percent>上传中</span><button type="button" class="queue-upload-action" data-queue-action="cancel-upload" title="取消上传"><i data-lucide="x"></i><span>取消</span></button></div>`;
+                }
                 html += `
-                    <div class="queue-upload-card${failed ? ' is-upload-failed' : ''}" data-id="${safeId}">
+                    <div class="queue-upload-card${failed ? ' is-upload-failed' : ''}${waiting ? ' is-waiting-upload' : ''}" data-id="${safeId}">
                         <svg class="queue-upload-outline" viewBox="0 0 266 108" aria-hidden="true">
                             <path data-upload-progress-guide d="M133 2 H246 A18 18 0 0 1 264 20 V88 A18 18 0 0 1 246 106 H20 A18 18 0 0 1 2 88 V20 A18 18 0 0 1 20 2 H133" fill="none" stroke="none"></path>
                             <path data-upload-progress-path d="" fill="none"></path>
                         </svg>
                         <div class="queue-upload-main">
-                            <div class="queue-upload-icon"><i data-lucide="upload-cloud"></i></div>
+                            <div class="queue-upload-icon"><i data-lucide="${waiting ? 'clock' : 'upload-cloud'}"></i></div>
                             <div class="queue-upload-copy">
                                 <div class="queue-card-name" title="${safeNameAttr}">${safeName}</div>
                                 <div class="queue-card-stage">${stageText}</div>
                                 ${error}
                             </div>
                         </div>
-                        ${failed ? `<div class="queue-upload-actions"><button type="button" class="queue-upload-action" data-queue-action="retry-upload" title="重试上传"><i data-lucide="rotate-ccw"></i><span>重试</span></button><button type="button" class="queue-upload-action" data-queue-action="remove-upload" title="移除"><i data-lucide="x"></i><span>移除</span></button></div>` : '<span class="queue-upload-percent" data-upload-percent>上传中</span>'}
+                        ${actionsHtml}
                     </div>
                 `;
                 return;
@@ -1691,9 +1881,9 @@ const App = {
     async pollQueueStatus() {
         const currentTypeId = API.getCurrentTypeId();
         const generation = ++this.state.queueRequestGeneration;
-        // 跟踪队列里的真实文件（跳过上传中的临时项）
+        // 跟踪队列里的真实文件（跳过等待上传/上传中的临时项）
         const tracked = Array.from(this.state.queue.entries()).filter(
-            ([id, item]) => !item.stage.startsWith('upload')
+            ([id, item]) => !this._isUploadStage(item.stage)
         );
 
         // 当前类型始终参与对账，用来发现其他浏览器新建的任务。
@@ -1756,7 +1946,7 @@ const App = {
             for (const [fileId, item] of group) {
                 if (stillIds.has(fileId)) continue;
                 const liveItem = this.state.queue.get(fileId);
-                if (!liveItem || liveItem.stage.startsWith('upload')) continue;
+                if (!liveItem || this._isUploadStage(liveItem.stage)) continue;
                 this.removeFromQueue(fileId);
                 listNeedsRefresh = true;
                 try {
