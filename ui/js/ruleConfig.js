@@ -46,13 +46,25 @@ const RuleConfig = {
 
     async loadPromptDefaults() {
         if (this.PROMPT_DEFAULTS) return this.PROMPT_DEFAULTS;
+        const timeout = typeof createTimeoutSignal === 'function'
+            ? createTimeoutSignal(15000)
+            : (typeof API !== 'undefined' && typeof API.createTimeoutSignal === 'function'
+                ? API.createTimeoutSignal(15000)
+                : (() => {
+                    if (typeof AbortController !== 'function') return { signal: undefined, cleanup: () => {} };
+                    const controller = new AbortController();
+                    const timer = setTimeout(() => controller.abort(), 15000);
+                    return { signal: controller.signal, cleanup: () => clearTimeout(timer) };
+                })());
         try {
-            const resp = await fetch('/extraction/match-prompt-defaults');
+            const resp = await fetch('/extraction/match-prompt-defaults', timeout.signal ? { signal: timeout.signal } : undefined);
             const body = await resp.json();
             this.PROMPT_DEFAULTS = body.data || {};
         } catch (e) {
             console.error('拉取默认提示词模板失败', e);
             this.PROMPT_DEFAULTS = {};
+        } finally {
+            timeout.cleanup();
         }
         return this.PROMPT_DEFAULTS;
     },
@@ -112,14 +124,40 @@ const RuleConfig = {
         this.bindPassiveRefresh();
     },
 
+    _isAuthLocked() {
+        return typeof Auth !== 'undefined' && Boolean(Auth.locked);
+    },
+
     // 被动探测：切回浏览器 tab / 窗口重新获得焦点时立刻探一次，
-    // 不必干等下一个轮询周期。checkConfigVersion 内部有 watch.active 守卫，
-    // 因此不在配置页时这两个监听不会产生任何请求。
+    // 不必干等下一个轮询周期。checkConfigVersion 内部有 watch.active 与锁屏守卫，
+    // 因此不在配置页或锁屏时这些监听不会产生任何请求。
     bindPassiveRefresh() {
-        document.addEventListener('visibilitychange', () => {
-            if (!document.hidden) this.checkConfigVersion();
-        });
-        window.addEventListener('focus', () => this.checkConfigVersion());
+        if (this._passiveRefreshBound) return;
+        this._passiveRefreshBound = true;
+        if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+            document.addEventListener('visibilitychange', () => {
+                if (document.hidden) {
+                    this.stopPolling();
+                } else if (this.watch.active && !this._isAuthLocked()) {
+                    this.checkConfigVersion();
+                    this.startPolling();
+                }
+            });
+        }
+        if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+            window.addEventListener('focus', () => {
+                if (this.watch.active && !this._isAuthLocked() && !(typeof document !== 'undefined' && document.hidden)) {
+                    this.checkConfigVersion();
+                }
+            });
+            window.addEventListener('auth:locked', () => this.stopPolling());
+            window.addEventListener('auth:unlocked', () => {
+                if (this.watch.active && !(typeof document !== 'undefined' && document.hidden)) {
+                    this.checkConfigVersion();
+                    this.startPolling();
+                }
+            });
+        }
     },
 
     cacheElements() {
@@ -504,12 +542,16 @@ const RuleConfig = {
     watch: {
         active: false,       // 是否停在配置页
         timer: null,
+        inFlight: false,     // 探测请求防重入锁
+        abortController: null,
         baseline: null,      // 上次确认过的版本快照（JSON 字符串）；null=尚未对齐
         pendingStale: false, // 表单开着期间探到的变更，关表单后补刷
     },
 
     activate() {
+        this.bindPassiveRefresh();
         this.watch.active = true;
+        if (this._isAuthLocked() || (typeof document !== 'undefined' && document.hidden)) return;
         // 进页面先对齐基线再开轮询，否则首次探测必然「发现变化」而误报
         this.syncBaseline();
         this.startPolling();
@@ -522,6 +564,7 @@ const RuleConfig = {
 
     startPolling() {
         this.stopPolling();
+        if (!this.watch.active || this._isAuthLocked() || (typeof document !== 'undefined' && document.hidden)) return;
         this.watch.timer = setInterval(() => this.checkConfigVersion(), this.POLL_INTERVAL_MS);
     },
 
@@ -530,29 +573,57 @@ const RuleConfig = {
             clearInterval(this.watch.timer);
             this.watch.timer = null;
         }
+        if (this.watch.abortController) {
+            try { this.watch.abortController.abort(); } catch (_) {}
+            this.watch.abortController = null;
+        }
     },
 
     // 把当前版本记为基线但不触发任何刷新。
     // 用于：进入配置页、切换文档类型、以及自己保存之后
     // （自己的保存也会推高 updated_at，不对齐就会把自己的改动误报成「他人更新」）
     async syncBaseline() {
+        if (this._isAuthLocked() || this.watch.inFlight) return;
+        this.watch.inFlight = true;
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        this.watch.abortController = controller;
         try {
-            this.watch.baseline = JSON.stringify(await API.getConfigVersion());
+            const version = await API.getConfigVersion(
+                undefined,
+                controller ? { signal: controller.signal } : undefined,
+            );
+            if (this._isAuthLocked() || (controller && controller.signal.aborted)) return;
+            this.watch.baseline = JSON.stringify(version);
         } catch (e) {
+            if (this._isAuthLocked() || (controller && controller.signal.aborted)) return;
             // 探针失败就放弃本次对齐，下一轮再来；不弹提示以免网络抖动时反复打扰
             this.watch.baseline = null;
+        } finally {
+            if (this.watch.abortController === controller) this.watch.abortController = null;
+            this.watch.inFlight = false;
         }
     },
 
     async checkConfigVersion() {
-        if (!this.watch.active) return;
-        if (document.hidden) return;   // 浏览器 tab 不可见时不打扰后端
+        if (!this.watch.active || this._isAuthLocked() || this.watch.inFlight) return;
+        if (typeof document !== 'undefined' && document.hidden) return;   // 浏览器 tab 不可见时不打扰后端
 
+        this.watch.inFlight = true;
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        this.watch.abortController = controller;
         let snapshot;
         try {
-            snapshot = JSON.stringify(await API.getConfigVersion());
+            const version = await API.getConfigVersion(
+                undefined,
+                controller ? { signal: controller.signal } : undefined,
+            );
+            if (!this.watch.active || this._isAuthLocked() || (controller && controller.signal.aborted)) return;
+            snapshot = JSON.stringify(version);
         } catch (e) {
-            return;   // 网络抖动静默跳过，等下一轮
+            return;   // 网络抖动/锁屏取消静默跳过，等下一轮
+        } finally {
+            if (this.watch.abortController === controller) this.watch.abortController = null;
+            this.watch.inFlight = false;
         }
 
         if (this.watch.baseline === null) {

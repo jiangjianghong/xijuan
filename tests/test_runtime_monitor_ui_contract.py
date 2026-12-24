@@ -53,7 +53,7 @@ def test_runtime_history_comes_from_backend_not_local_accumulation():
     # 历史一律由后端下发；本地累积会导致刷新清零、多标签页各看各的
     assert "appendFixedHistory" not in javascript
     assert "applyHistory" in javascript
-    assert "getRuntimeConcurrency(this.state.window)" in javascript
+    assert "getRuntimeConcurrency(this.state.window" in javascript
     assert 'id="runtime-window-select"' in html
     for label in ("最近 60 秒", "最近 5 分钟", "最近 30 分钟"):
         assert label in html

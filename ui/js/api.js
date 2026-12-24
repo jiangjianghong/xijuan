@@ -2,8 +2,77 @@
  * API 封装模块
  */
 
+const REQUEST_TIMEOUT_MS = 15000;
+const UPLOAD_TIMEOUT_MS = 120000;
+const REQUEST_TIMEOUT_MESSAGE = '请求超时，请检查网络后重试';
+const UPLOAD_TIMEOUT_MESSAGE = '上传超时，请检查网络后重试';
+
+/** 判断 URL 是否为 SSE 长流接口，禁止对其套用普通 15s 默认超时。 */
+function isSseRequestUrl(url) {
+    const target = String(url || '');
+    return /\/agent\/stream(?:[?#]|$)/.test(target)
+        || /\/log\/stream(?:[?#]|$)/.test(target)
+        || /[?&](?:stream=true|mode=stream)(?:[&#]|$)/.test(target);
+}
+
+/** 构造兼容旧浏览器内核的超时 + 外部取消组合 signal，并在 finally 调用 cleanup。 */
+function createTimeoutSignal(timeoutMs, externalSignal) {
+    const ms = Number(timeoutMs);
+    const useTimeout = Number.isFinite(ms) && ms > 0;
+    if (typeof AbortController !== 'function') {
+        return {
+            signal: externalSignal,
+            didTimeout: () => false,
+            cleanup: () => {},
+        };
+    }
+
+    const controller = new AbortController();
+    let timedOut = false;
+    let timer = null;
+
+    const onExternalAbort = () => {
+        controller.abort(externalSignal ? externalSignal.reason : undefined);
+    };
+
+    if (externalSignal) {
+        if (externalSignal.aborted) {
+            onExternalAbort();
+        } else if (typeof externalSignal.addEventListener === 'function') {
+            externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+        }
+    }
+
+    if (useTimeout && !controller.signal.aborted) {
+        timer = setTimeout(() => {
+            timedOut = true;
+            const timeoutError = typeof DOMException === 'function'
+                ? new DOMException(REQUEST_TIMEOUT_MESSAGE, 'TimeoutError')
+                : Object.assign(new Error(REQUEST_TIMEOUT_MESSAGE), { name: 'TimeoutError' });
+            controller.abort(timeoutError);
+        }, ms);
+    }
+
+    return {
+        signal: controller.signal,
+        didTimeout: () => timedOut,
+        cleanup: () => {
+            if (timer !== null) {
+                clearTimeout(timer);
+                timer = null;
+            }
+            if (externalSignal && typeof externalSignal.removeEventListener === 'function') {
+                externalSignal.removeEventListener('abort', onExternalAbort);
+            }
+        },
+    };
+}
+
 const API = {
     baseUrl: '',
+    REQUEST_TIMEOUT_MS,
+    UPLOAD_TIMEOUT_MS,
+    createTimeoutSignal,
 
     /**
      * 当前选中的文档类型 ID（持久化在 localStorage）
@@ -35,23 +104,48 @@ const API = {
      * 通用请求方法
      */
     async request(url, options = {}) {
-        const response = await fetch(this.baseUrl + url, {
-            headers: {
-                'Content-Type': 'application/json',
-                ...options.headers,
-            },
-            ...options,
-        });
+        const {
+            timeoutMs,
+            signal: externalSignal,
+            headers: optionHeaders,
+            ...fetchOptions
+        } = options;
+        const resolvedTimeoutMs = timeoutMs !== undefined
+            ? timeoutMs
+            : (isSseRequestUrl(url) ? 0 : REQUEST_TIMEOUT_MS);
+        const timeout = createTimeoutSignal(resolvedTimeoutMs, externalSignal);
 
-        if (!response.ok) {
-            const error = await response.json().catch(() => ({}));
-            const requestError = new Error(this._formatError(error.detail) || `请求失败: ${response.status}`);
-            requestError.status = response.status;
-            requestError.detail = error.detail;
-            throw requestError;
+        try {
+            const reqInit = {
+                ...fetchOptions,
+                headers: {
+                    'Content-Type': 'application/json',
+                    ...optionHeaders,
+                },
+            };
+            if (timeout.signal !== undefined) reqInit.signal = timeout.signal;
+            const response = await fetch(this.baseUrl + url, reqInit);
+
+            if (!response.ok) {
+                const error = await response.json().catch(() => ({}));
+                const requestError = new Error(this._formatError(error.detail) || `请求失败: ${response.status}`);
+                requestError.status = response.status;
+                requestError.detail = error.detail;
+                throw requestError;
+            }
+
+            return await response.json();
+        } catch (error) {
+            if (timeout.didTimeout() || (error && error.name === 'TimeoutError')) {
+                const timeoutError = new Error(REQUEST_TIMEOUT_MESSAGE);
+                timeoutError.name = 'TimeoutError';
+                timeoutError.isTimeout = true;
+                throw timeoutError;
+            }
+            throw error;
+        } finally {
+            timeout.cleanup();
         }
-
-        return response.json();
     },
 
     // ─── 系统运行时设置 ───
@@ -75,9 +169,9 @@ const API = {
     },
 
     /** 获取当前 worker 的并发运行时只读快照。window ∈ 60s/5m/30m，决定 history 的时间窗。 */
-    async getRuntimeConcurrency(window) {
+    async getRuntimeConcurrency(window, options = {}) {
         const query = window ? `?window=${encodeURIComponent(window)}` : '';
-        const result = await this.request(`/runtime/concurrency${query}`);
+        const result = await this.request(`/runtime/concurrency${query}`, options);
         return result.data;
     },
 
@@ -207,6 +301,7 @@ const API = {
             const parserQuery = parser ? `&parser=${encodeURIComponent(parser)}` : '';
             const xhr = new XMLHttpRequest();
             xhr.open('POST', `${this.baseUrl}/file/parse?mode=async&type_id=${tid}${parserQuery}`);
+            xhr.timeout = UPLOAD_TIMEOUT_MS;
             xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
 
             xhr.upload.onprogress = event => {
@@ -235,7 +330,18 @@ const API = {
                 reject(new Error(this._formatError(payload.detail) || `上传失败: ${xhr.status}`));
             };
             xhr.onerror = () => reject(new Error('上传失败: 网络连接异常'));
-            xhr.onabort = () => reject(new Error('上传已取消'));
+            xhr.ontimeout = () => {
+                const err = new Error(UPLOAD_TIMEOUT_MESSAGE);
+                err.name = 'TimeoutError';
+                err.isTimeout = true;
+                reject(err);
+            };
+            xhr.onabort = () => {
+                const err = new Error('上传已取消');
+                err.name = 'AbortError';
+                err.isAbort = true;
+                reject(err);
+            };
             xhr.send(formData);
         });
     },
@@ -255,8 +361,8 @@ const API = {
     /**
      * 获取文件状态
      */
-    async getFileStatus(fileId) {
-        const result = await this.request(`/file/${fileId}/status`);
+    async getFileStatus(fileId, options = {}) {
+        const result = await this.request(`/file/${fileId}/status`, options);
         return result.data;
     },
 
@@ -264,11 +370,11 @@ const API = {
      * 查询处理中队列。typeId 省略/为空 = 全部类型；否则只查该类型。
      * 返回数组：[{file_id, file_name, progress, type_id, type_name, project_id, create_time}]
      */
-    async getProcessing(typeId) {
+    async getProcessing(typeId, options = {}) {
         const params = new URLSearchParams();
         if (typeId) params.append('type_id', typeId);
         const qs = params.toString();
-        const result = await this.request(`/file/processing${qs ? '?' + qs : ''}`);
+        const result = await this.request(`/file/processing${qs ? '?' + qs : ''}`, options);
         return result.data || [];
     },
 
@@ -478,9 +584,9 @@ const API = {
     /**
      * 配置版本探针：只回 count + MAX(updated_at)，供配置页轮询判断他人是否改过配置
      */
-    async getConfigVersion(typeId) {
+    async getConfigVersion(typeId, options = {}) {
         const tid = typeId !== undefined ? typeId : this.getCurrentTypeId();
-        const result = await this.request(`/doctype/${encodeURIComponent(tid)}/config_version`);
+        const result = await this.request(`/doctype/${encodeURIComponent(tid)}/config_version`, options);
         return result.data;
     },
 

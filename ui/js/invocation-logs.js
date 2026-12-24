@@ -1,7 +1,10 @@
 /** 正式业务调用日志：横条概要、展开详情与结果 JSON 下载。 */
 const InvocationLogs = {
     page: 1, pageSize: 20, total: 0, active: false, timer: null, kind: '',
-    expanded: new Set(), details: new Map(), generation: 0, loading: false,
+    expanded: new Set(), details: new Map(), generation: 0, loading: false, inFlight: false,
+    REQUEST_TIMEOUT_MS: 15000,
+    _abortController: null,
+    _lifecycleBound: false,
     kinds: { file_parse: '文件上传解析', file_retry: '文件阶段重试', independent_analysis: '独立逻辑分析' },
     statuses: { queued: '排队中', running: '处理中', complete: '已完成', partial_failed: '部分失败', failed: '失败' },
     stages: { parsing: '解析', tableing: '表格校验', chunking: '分块', embedding: '向量化', extracting: '字段抽取', analyzing: '逻辑分析' },
@@ -44,16 +47,106 @@ const InvocationLogs = {
             const button = event.target.closest('[data-result-part]');
             if (button) this.showResultPart(button.dataset.resultPart);
         });
+        this.bindLifecycleEvents();
+    },
+    _isAuthLocked() {
+        return typeof Auth !== 'undefined' && Boolean(Auth.locked);
+    },
+    _createTimeoutSignal(timeoutMs, externalSignal) {
+        if (typeof createTimeoutSignal === 'function') {
+            return createTimeoutSignal(timeoutMs, externalSignal);
+        }
+        if (typeof API !== 'undefined' && typeof API.createTimeoutSignal === 'function') {
+            return API.createTimeoutSignal(timeoutMs, externalSignal);
+        }
+        if (typeof AbortController !== 'function') {
+            return { signal: externalSignal, didTimeout: () => false, cleanup: () => {} };
+        }
+        const controller = new AbortController();
+        let timedOut = false;
+        let timer = null;
+        const onExternalAbort = () => controller.abort(externalSignal ? externalSignal.reason : undefined);
+        if (externalSignal) {
+            if (externalSignal.aborted) onExternalAbort();
+            else if (typeof externalSignal.addEventListener === 'function') {
+                externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+            }
+        }
+        if (!controller.signal.aborted && timeoutMs > 0) {
+            timer = setTimeout(() => {
+                timedOut = true;
+                controller.abort(
+                    typeof DOMException === 'function'
+                        ? new DOMException('请求超时，请检查网络后重试', 'TimeoutError')
+                        : Object.assign(new Error('请求超时，请检查网络后重试'), { name: 'TimeoutError' }),
+                );
+            }, timeoutMs);
+        }
+        return {
+            signal: controller.signal,
+            didTimeout: () => timedOut,
+            cleanup: () => {
+                if (timer !== null) {
+                    clearTimeout(timer);
+                    timer = null;
+                }
+                if (externalSignal && typeof externalSignal.removeEventListener === 'function') {
+                    externalSignal.removeEventListener('abort', onExternalAbort);
+                }
+            },
+        };
+    },
+    bindLifecycleEvents() {
+        if (this._lifecycleBound) return;
+        this._lifecycleBound = true;
+        if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+            window.addEventListener('auth:locked', () => this.stopPolling());
+            window.addEventListener('auth:unlocked', () => {
+                if (this.active && !(typeof document !== 'undefined' && document.hidden)) {
+                    this.load(true);
+                    this.startPolling();
+                }
+            });
+        }
+        if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+            document.addEventListener('visibilitychange', () => {
+                if (document.hidden) this.stopPolling();
+                else if (this.active && !this._isAuthLocked()) {
+                    this.load(true);
+                    this.startPolling();
+                }
+            });
+        }
+    },
+    startPolling() {
+        this.stopPolling();
+        if (!this.active || this._isAuthLocked() || (typeof document !== 'undefined' && document.hidden)) return;
+        this.timer = setInterval(() => {
+            if (!this.active || document.hidden || this.inFlight || this.loading || this._isAuthLocked()) return;
+            this.load(true);
+        }, 10000);
+    },
+    stopPolling() {
+        if (this.timer) {
+            clearInterval(this.timer);
+            this.timer = null;
+        }
+        if (this._abortController) {
+            try { this._abortController.abort(); } catch (_) {}
+            this._abortController = null;
+        }
     },
     activate() {
         if (!this.list) this.init();
+        this.bindLifecycleEvents();
         this.active = true;
+        if (this._isAuthLocked() || (typeof document !== 'undefined' && document.hidden)) return;
         this.load();
-        clearInterval(this.timer);
-        this.timer = setInterval(() => { if (!document.hidden && !this.loading) this.load(true); }, 10000);
+        this.startPolling();
     },
     deactivate() {
-        this.active = false; clearInterval(this.timer); this.timer = null;
+        this.active = false;
+        this.stopPolling();
         if (this.dialog?.open) this.dialog.close();
     },
     changePage(delta) {
@@ -61,23 +154,40 @@ const InvocationLogs = {
         this.page = Math.max(1, Math.min(pages, this.page + delta));
         this.expanded.clear(); this.load();
     },
-    async request(url) {
-        const response = await fetch(url);
-        const body = await response.json();
-        if (!response.ok || body.code !== 200) throw new Error(body.detail || body.message || '加载调用日志失败');
-        return body.data;
+    async request(url, options = {}) {
+        const timeout = this._createTimeoutSignal(this.REQUEST_TIMEOUT_MS, options.signal);
+        try {
+            const response = await fetch(url, timeout.signal ? { signal: timeout.signal } : undefined);
+            const body = await response.json();
+            if (!response.ok || body.code !== 200) throw new Error(body.detail || body.message || '加载调用日志失败');
+            return body.data;
+        } catch (error) {
+            if (timeout.didTimeout() || (error && error.name === 'TimeoutError')) {
+                const timeoutError = new Error('请求超时，请检查网络后重试');
+                timeoutError.name = 'TimeoutError';
+                timeoutError.isTimeout = true;
+                throw timeoutError;
+            }
+            throw error;
+        } finally {
+            timeout.cleanup();
+        }
     },
     async load(silent = false) {
+        if (this._isAuthLocked() || this.inFlight) return;
         if (silent && this.dialog?.open) return;
         const generation = ++this.generation;
-        this.loading = true; this.list.setAttribute('aria-busy', 'true');
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        this._abortController = controller;
+        this.inFlight = true;
+        this.loading = true; this.list?.setAttribute('aria-busy', 'true');
         const params = new URLSearchParams({ page: this.page, page_size: this.pageSize });
         [['kind', null], ['status', 'invocation-status'], ['q', 'invocation-query']].forEach(([key, id]) => {
             const value = id ? document.getElementById(id).value.trim() : (this.kind || ''); if (value) params.set(key, value);
         });
         try {
-            const data = await this.request(`/invocations?${params}`);
-            if (generation !== this.generation) return;
+            const data = await this.request(`/invocations?${params}`, controller ? { signal: controller.signal } : undefined);
+            if (generation !== this.generation || this._isAuthLocked() || (controller && controller.signal.aborted)) return;
             this.total = data.total;
             this.updateRows(data.items);
             document.getElementById('invocation-total').textContent = `共 ${data.total} 次调用`;
@@ -92,11 +202,16 @@ const InvocationLogs = {
                 return !cached || (item && (item.status !== cached.status || item.updated_at !== cached.updated_at));
             }).map(id => this.loadDetail(id, generation)));
         } catch (error) {
-            if (generation !== this.generation) return;
+            if (generation !== this.generation || this._isAuthLocked() || (controller && controller.signal.aborted)) return;
             if (!this.list.children.length) this.list.innerHTML = '<div class="invocation-empty">调用日志加载失败，请点击刷新重试。</div>';
             if (!silent) window.Toast?.error?.(error.message);
         } finally {
-            if (generation === this.generation) { this.loading = false; this.list.setAttribute('aria-busy', 'false'); }
+            if (this._abortController === controller) this._abortController = null;
+            if (generation === this.generation) {
+                this.inFlight = false;
+                this.loading = false;
+                this.list?.setAttribute('aria-busy', 'false');
+            }
         }
     },
     updateRows(items) {

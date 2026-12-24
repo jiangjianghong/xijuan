@@ -13,6 +13,14 @@ const App = {
     activeUploads: 0,
     _uploadTasks: new Map(),
 
+    // 全部处理中队列弹窗防竞态与防重入状态
+    allQueueModalOpen: false,
+    allQueueModalToken: 0,
+    allQueueInFlight: false,
+    allQueueTimer: null,
+    _allQueueAbortController: null,
+    _queuePollAbortController: null,
+
     // 状态
     state: {
         currentPage: 1,
@@ -312,6 +320,7 @@ const App = {
             });
         });
         this.renderQueue();
+        this._ensureQueuePollingActive();
         this._pumpUploadQueue();
     },
 
@@ -369,6 +378,11 @@ const App = {
             const xhr = new XMLHttpRequest();
             task.xhr = xhr;
             xhr.open('POST', `${baseUrl}/file/parse?mode=async&type_id=${tid}${parserQuery}`);
+            xhr.timeout = (typeof UPLOAD_TIMEOUT_MS === 'number' && UPLOAD_TIMEOUT_MS > 0)
+                ? UPLOAD_TIMEOUT_MS
+                : ((typeof API !== 'undefined' && typeof API.UPLOAD_TIMEOUT_MS === 'number' && API.UPLOAD_TIMEOUT_MS > 0)
+                    ? API.UPLOAD_TIMEOUT_MS
+                    : 120000);
             xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
 
             xhr.upload.onprogress = event => {
@@ -397,7 +411,18 @@ const App = {
                 reject(new Error(formatError(payload.detail) || `上传失败: ${xhr.status}`));
             };
             xhr.onerror = () => reject(new Error('上传失败: 网络连接异常'));
-            xhr.onabort = () => reject(new Error('上传已取消'));
+            xhr.ontimeout = () => {
+                const err = new Error('上传超时，请检查网络后重试');
+                err.name = 'TimeoutError';
+                err.isTimeout = true;
+                reject(err);
+            };
+            xhr.onabort = () => {
+                const err = new Error('上传已取消');
+                err.name = 'AbortError';
+                err.isAbort = true;
+                reject(err);
+            };
             xhr.send(formData);
         });
     },
@@ -484,6 +509,7 @@ const App = {
             uploadProgress: 0,
             error: null,
         });
+        this._ensureQueuePollingActive();
         this._pumpUploadQueue();
     },
 
@@ -878,6 +904,8 @@ const App = {
     // ─────────────────────────────────────────────────────────
 
     async openAllQueueModal() {
+        if (this._isAuthLocked()) return;
+        this.closeAllQueueModal();
         const overlay = document.getElementById('allqueue-modal-overlay');
         if (overlay) overlay.classList.add('active');
         const list = document.getElementById('allqueue-list');
@@ -885,31 +913,60 @@ const App = {
             list.addEventListener('click', (e) => this.onAllQueueClick(e));
             list._clickBound = true;
         }
-        await this.refreshAllQueue();
+        this.allQueueModalOpen = true;
+        const token = ++this.allQueueModalToken;
+        await this.refreshAllQueue(token);
+        if (!this.allQueueModalOpen || token !== this.allQueueModalToken || this._isAuthLocked()) return;
         // 打开期间独立轮询（数据量小，一次请求拿全部处理中）
-        if (this.state.allQueuePolling) clearInterval(this.state.allQueuePolling);
-        this.state.allQueuePolling = setInterval(() => this.refreshAllQueue(), 3000);
+        this.allQueueTimer = setInterval(() => {
+            if (!this.allQueueModalOpen || token !== this.allQueueModalToken || this._isAuthLocked()) {
+                this.closeAllQueueModal();
+                return;
+            }
+            this.refreshAllQueue(token);
+        }, 3000);
+        this.state.allQueuePolling = this.allQueueTimer;
     },
 
     closeAllQueueModal() {
+        this.allQueueModalOpen = false;
+        this.allQueueModalToken = (this.allQueueModalToken || 0) + 1;
+        if (this._allQueueAbortController) {
+            try { this._allQueueAbortController.abort(); } catch (_) {}
+            this._allQueueAbortController = null;
+        }
         const overlay = document.getElementById('allqueue-modal-overlay');
         if (overlay) overlay.classList.remove('active');
+        if (this.allQueueTimer) {
+            clearInterval(this.allQueueTimer);
+            this.allQueueTimer = null;
+        }
         if (this.state.allQueuePolling) {
             clearInterval(this.state.allQueuePolling);
             this.state.allQueuePolling = null;
         }
     },
 
-    async refreshAllQueue() {
+    async refreshAllQueue(token = this.allQueueModalToken) {
+        if (!this.allQueueModalOpen || token !== this.allQueueModalToken || this._isAuthLocked()) return;
+        if (this.allQueueInFlight) return;
         const list = document.getElementById('allqueue-list');
         if (!list) return;
+        this.allQueueInFlight = true;
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        this._allQueueAbortController = controller;
         let items;
         try {
-            items = await API.getProcessing(); // 不传 type_id = 全部类型
+            items = await API.getProcessing(undefined, controller ? { signal: controller.signal } : undefined); // 不传 type_id = 全部类型
         } catch (e) {
+            if (this._isAuthLocked() || (controller && controller.signal.aborted)) return;
             console.warn(e);
             return;
+        } finally {
+            if (this._allQueueAbortController === controller) this._allQueueAbortController = null;
+            this.allQueueInFlight = false;
         }
+        if (!this.allQueueModalOpen || token !== this.allQueueModalToken || this._isAuthLocked()) return;
         if (!items.length) {
             list.innerHTML = '<div class="allqueue-empty">暂无处理任务</div>';
             return;
@@ -974,8 +1031,10 @@ const App = {
     scheduleLoadFileList(delay = FILE_LIST_DEBOUNCE_MS) {
         const waitMs = Math.max(0, Number(delay) || 0);
         this.cancelScheduledLoadFileList();
+        if (this._isAuthLocked()) return;
         this._loadFileListTimer = setTimeout(() => {
             this._loadFileListTimer = null;
+            if (this._isAuthLocked()) return;
             this.loadFileList();
         }, waitMs);
     },
@@ -2016,9 +2075,13 @@ const App = {
         });
         if (target) target.classList.add('active');
         if (page === 'file-processing' && page !== previous) {
-            this.loadFileList();
-            if (this.state.pollingInFlight) this.state.pollingRequested = true;
-            else this.runQueuePoll();
+            if (!this._isAuthLocked() && !this._isPageHidden()) {
+                this.loadFileList();
+                if (this.state.pollingInFlight) this.state.pollingRequested = true;
+                else this.runQueuePoll();
+            }
+        } else if (page !== 'file-processing' && !this._shouldPollQueue()) {
+            this.stopPolling();
         }
         if (page === 'settings' && page !== previous) SettingsManager.activate();
 
@@ -2091,25 +2154,98 @@ const App = {
     // 轮询（统一驱动队列状态更新）
     // ─────────────────────────────────────────────────────────
 
+    _isAuthLocked() {
+        return typeof Auth !== 'undefined' && Boolean(Auth.locked);
+    },
+
+    _isPageHidden() {
+        return typeof document !== 'undefined' && Boolean(document.hidden);
+    },
+
+    _isFileProcessingView() {
+        return !this.state.currentView || this.state.currentView === 'file-processing';
+    },
+
+    _shouldPollQueue() {
+        if (this._isAuthLocked() || this._isPageHidden()) return false;
+        if (!this._isFileProcessingView() && (!this.state.queue || this.state.queue.size === 0)) {
+            return false;
+        }
+        return true;
+    },
+
+    _ensureQueuePollingActive() {
+        if (!this.state.pollingEventsBound) return;
+        if (!this._shouldPollQueue()) return;
+        if (!this.state.pollingInterval && !this.state.pollingInFlight) {
+            this.scheduleQueuePoll();
+        }
+    },
+
     startPolling() {
         if (!this.state.pollingEventsBound) {
-            window.addEventListener('focus', () => {
-                if (this.state.pollingInterval) {
-                    clearTimeout(this.state.pollingInterval);
-                    this.state.pollingInterval = null;
-                }
-                if (this.state.pollingInFlight) {
-                    this.state.pollingRequested = true;
-                    return;
-                }
-                this.runQueuePoll();
-            });
-            window.addEventListener('blur', () => {
-                if (!this.state.pollingInFlight) this.scheduleQueuePoll();
-            });
+            if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+                window.addEventListener('focus', () => {
+                    if (!this._shouldPollQueue()) return;
+                    if (this.state.pollingInterval) {
+                        clearTimeout(this.state.pollingInterval);
+                        this.state.pollingInterval = null;
+                    }
+                    if (this.state.pollingInFlight) {
+                        this.state.pollingRequested = true;
+                        return;
+                    }
+                    this.runQueuePoll();
+                });
+                window.addEventListener('blur', () => {
+                    if (!this.state.pollingInFlight && this._shouldPollQueue()) this.scheduleQueuePoll();
+                });
+                window.addEventListener('auth:locked', () => {
+                    this.stopPolling();
+                    this.cancelScheduledLoadFileList();
+                    this.closeAllQueueModal();
+                });
+                window.addEventListener('auth:unlocked', () => {
+                    if (!this._shouldPollQueue()) return;
+                    if (this.state.pollingInFlight) {
+                        this.state.pollingRequested = true;
+                        return;
+                    }
+                    this.runQueuePoll();
+                });
+            }
+            if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+                document.addEventListener('visibilitychange', () => {
+                    if (this._isPageHidden()) {
+                        this.stopPolling();
+                    } else if (this._shouldPollQueue()) {
+                        if (this.state.pollingInFlight) {
+                            this.state.pollingRequested = true;
+                            return;
+                        }
+                        this.runQueuePoll();
+                    }
+                });
+            }
             this.state.pollingEventsBound = true;
         }
-        this.scheduleQueuePoll();
+        if (this._shouldPollQueue()) {
+            this.scheduleQueuePoll();
+        } else {
+            this.stopPolling();
+        }
+    },
+
+    stopPolling() {
+        this.state.pollingRequested = false;
+        if (this.state.pollingInterval) {
+            clearTimeout(this.state.pollingInterval);
+            this.state.pollingInterval = null;
+        }
+        if (this._queuePollAbortController) {
+            try { this._queuePollAbortController.abort(); } catch (_) {}
+            this._queuePollAbortController = null;
+        }
     },
 
     getQueuePollingDelay() {
@@ -2117,7 +2253,11 @@ const App = {
     },
 
     scheduleQueuePoll(delay = this.getQueuePollingDelay()) {
-        if (this.state.pollingInterval) clearTimeout(this.state.pollingInterval);
+        if (this.state.pollingInterval) {
+            clearTimeout(this.state.pollingInterval);
+            this.state.pollingInterval = null;
+        }
+        if (!this._shouldPollQueue()) return;
         this.state.pollingInterval = setTimeout(() => {
             this.state.pollingInterval = null;
             this.runQueuePoll();
@@ -2125,6 +2265,10 @@ const App = {
     },
 
     async runQueuePoll() {
+        if (!this._shouldPollQueue()) {
+            this.stopPolling();
+            return;
+        }
         if (this.state.pollingInFlight) return;
         if (this.state.pollingInterval) {
             clearTimeout(this.state.pollingInterval);
@@ -2135,18 +2279,24 @@ const App = {
             await this.pollQueueStatus();
         } finally {
             this.state.pollingInFlight = false;
-            if (this.state.pollingRequested) {
+            if (this.state.pollingRequested && this._shouldPollQueue()) {
                 this.state.pollingRequested = false;
                 await this.runQueuePoll();
-            } else {
+            } else if (this._shouldPollQueue()) {
                 this.scheduleQueuePoll();
+            } else {
+                this.state.pollingRequested = false;
             }
         }
     },
 
     async pollQueueStatus() {
+        if (this._isAuthLocked()) return;
         const currentTypeId = API.getCurrentTypeId();
         const generation = ++this.state.queueRequestGeneration;
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        this._queuePollAbortController = controller;
+        const requestOptions = controller ? { signal: controller.signal } : undefined;
         // 跟踪队列里的真实文件（跳过等待上传/上传中的临时项）
         const tracked = Array.from(this.state.queue.entries()).filter(
             ([id, item]) => !this._isUploadStage(item.stage)
@@ -2164,99 +2314,111 @@ const App = {
         let queueDirty = false;
         const dequeuedItems = [];
 
-        for (const [typeId, group] of groups.entries()) {
-            let processing;
-            try {
-                processing = await API.getProcessing(typeId);
-            } catch (e) {
-                continue; // 本类型本轮失败，下轮再试
-            }
-            if (generation !== this.state.queueRequestGeneration) return;
-            const stillIds = new Set(processing.map(p => p.file_id));
-            const canDiscover = typeId === currentTypeId && API.getCurrentTypeId() === currentTypeId;
+        try {
+            for (const [typeId, group] of groups.entries()) {
+                if (this._isAuthLocked() || (controller && controller.signal.aborted)) return;
+                let processing;
+                try {
+                    processing = await API.getProcessing(typeId, requestOptions);
+                } catch (e) {
+                    if (this._isAuthLocked() || (controller && controller.signal.aborted)) return;
+                    continue; // 本类型本轮失败，下轮再试
+                }
+                if (generation !== this.state.queueRequestGeneration || this._isAuthLocked() || (controller && controller.signal.aborted)) return;
+                const stillIds = new Set(processing.map(p => p.file_id));
+                const canDiscover = typeId === currentTypeId && API.getCurrentTypeId() === currentTypeId;
 
-            // 1) 当前类型可发现新任务；循环内仅标记脏位，避免无变化或逐项全量重绘
-            processing.forEach(p => {
-                if (this.state.queue.has(p.file_id)) {
-                    const changed = this.updateQueueItem(
-                        p.file_id,
-                        { stage: p.progress, progress: Utils.getStageProgress(p.progress) },
-                        { skipRender: true },
+                // 1) 当前类型可发现新任务；循环内仅标记脏位，避免无变化或逐项全量重绘
+                processing.forEach(p => {
+                    if (this.state.queue.has(p.file_id)) {
+                        const changed = this.updateQueueItem(
+                            p.file_id,
+                            { stage: p.progress, progress: Utils.getStageProgress(p.progress) },
+                            { skipRender: true },
+                        );
+                        if (changed) queueDirty = true;
+                    } else if (canDiscover) {
+                        this.state.queue.set(p.file_id, {
+                            fileName: p.file_name,
+                            stage: p.progress,
+                            progress: Utils.getStageProgress(p.progress),
+                            typeId: p.type_id || typeId,
+                        });
+                        queueDirty = true;
+                    }
+
+                    if (canDiscover) {
+                        const rowExists = Boolean(this._fileItems && this._fileItems[p.file_id]);
+                        if (rowExists) {
+                            const changed = this.syncFileListRow(p.file_id, p.progress, p.parser || null);
+                            if (changed && this.state.statusFilter) listNeedsRefresh = true;
+                        } else if (
+                            this.state.currentPage === 1
+                            && (!this.state.statusFilter || this.state.statusFilter === p.progress)
+                        ) {
+                            listNeedsRefresh = true;
+                        }
+                    }
+                });
+
+                // 表格里仍呈「处理中」却已不在 /file/processing 的漏网记录（例如快解析秒完成或跨页恢复），触发刷新对齐终态
+                if (canDiscover && this._fileItems) {
+                    const hasStaleProcessingRow = Object.values(this._fileItems).some(
+                        row => Utils.isProcessing(row.progress) && !stillIds.has(row.file_id)
                     );
-                    if (changed) queueDirty = true;
-                } else if (canDiscover) {
-                    this.state.queue.set(p.file_id, {
-                        fileName: p.file_name,
-                        stage: p.progress,
-                        progress: Utils.getStageProgress(p.progress),
-                        typeId: p.type_id || typeId,
-                    });
+                    if (hasStaleProcessingRow) listNeedsRefresh = true;
+                }
+
+                // 2) 先统一移出已出队卡片，合并为本轮至多 1 次渲染
+                for (const [fileId, item] of group) {
+                    if (stillIds.has(fileId)) continue;
+                    const liveItem = this.state.queue.get(fileId);
+                    if (!liveItem || this._isUploadStage(liveItem.stage)) continue;
+                    this.removeFromQueue(fileId, { skipRender: true });
                     queueDirty = true;
+                    listNeedsRefresh = true;
+                    dequeuedItems.push({ fileId, item });
                 }
-
-                if (canDiscover) {
-                    const rowExists = Boolean(this._fileItems && this._fileItems[p.file_id]);
-                    if (rowExists) {
-                        const changed = this.syncFileListRow(p.file_id, p.progress, p.parser || null);
-                        if (changed && this.state.statusFilter) listNeedsRefresh = true;
-                    } else if (
-                        this.state.currentPage === 1
-                        && (!this.state.statusFilter || this.state.statusFilter === p.progress)
-                    ) {
-                        listNeedsRefresh = true;
-                    }
-                }
-            });
-
-            // 表格里仍呈「处理中」却已不在 /file/processing 的漏网记录（例如快解析秒完成或跨页恢复），触发刷新对齐终态
-            if (canDiscover && this._fileItems) {
-                const hasStaleProcessingRow = Object.values(this._fileItems).some(
-                    row => Utils.isProcessing(row.progress) && !stillIds.has(row.file_id)
-                );
-                if (hasStaleProcessingRow) listNeedsRefresh = true;
             }
 
-            // 2) 先统一移出已出队卡片，合并为本轮至多 1 次渲染
-            for (const [fileId, item] of group) {
-                if (stillIds.has(fileId)) continue;
-                const liveItem = this.state.queue.get(fileId);
-                if (!liveItem || this._isUploadStage(liveItem.stage)) continue;
-                this.removeFromQueue(fileId, { skipRender: true });
-                queueDirty = true;
-                listNeedsRefresh = true;
-                dequeuedItems.push({ fileId, item });
+            if (queueDirty) this.renderQueue();
+
+            // 3) 出队终态查询采用有界并发池，避免同批完成时串行等待
+            if (dequeuedItems.length > 0 && !this._isAuthLocked() && !(controller && controller.signal.aborted)) {
+                let cursor = 0;
+                const workerCount = Math.min(MAX_DEQUEUE_STATUS_CONCURRENCY, dequeuedItems.length);
+                const workers = Array.from({ length: workerCount }, async () => {
+                    while (cursor < dequeuedItems.length) {
+                        if (this._isAuthLocked() || (controller && controller.signal.aborted)) return;
+                        const current = dequeuedItems[cursor++];
+                        try {
+                            const status = await API.getFileStatus(current.fileId, requestOptions);
+                            if (this._isAuthLocked() || (controller && controller.signal.aborted)) return;
+                            this.syncFileListRow(current.fileId, status.progress);
+                            if (status.progress === 'complete') {
+                                Toast.success(`${current.item.fileName} 处理完成`);
+                            } else if (Utils.isFailed(status.progress)) {
+                                Toast.error(`${current.item.fileName} 处理失败`);
+                            }
+                            if (this.state.currentFileId === current.fileId) {
+                                this.loadDrawerContent(current.fileId);
+                            }
+                        } catch (error) {
+                            // 文件可能已被删除，静默
+                        }
+                    }
+                });
+                await Promise.allSettled(workers);
+            }
+
+            if (listNeedsRefresh && !this._isAuthLocked() && !(controller && controller.signal.aborted)) {
+                this.scheduleLoadFileList();
+            }
+        } finally {
+            if (this._queuePollAbortController === controller) {
+                this._queuePollAbortController = null;
             }
         }
-
-        if (queueDirty) this.renderQueue();
-
-        // 3) 出队终态查询采用有界并发池，避免同批完成时串行等待
-        if (dequeuedItems.length > 0) {
-            let cursor = 0;
-            const workerCount = Math.min(MAX_DEQUEUE_STATUS_CONCURRENCY, dequeuedItems.length);
-            const workers = Array.from({ length: workerCount }, async () => {
-                while (cursor < dequeuedItems.length) {
-                    const current = dequeuedItems[cursor++];
-                    try {
-                        const status = await API.getFileStatus(current.fileId);
-                        this.syncFileListRow(current.fileId, status.progress);
-                        if (status.progress === 'complete') {
-                            Toast.success(`${current.item.fileName} 处理完成`);
-                        } else if (Utils.isFailed(status.progress)) {
-                            Toast.error(`${current.item.fileName} 处理失败`);
-                        }
-                        if (this.state.currentFileId === current.fileId) {
-                            this.loadDrawerContent(current.fileId);
-                        }
-                    } catch (error) {
-                        // 文件可能已被删除，静默
-                    }
-                }
-            });
-            await Promise.allSettled(workers);
-        }
-
-        if (listNeedsRefresh) this.scheduleLoadFileList();
     },
 };
 

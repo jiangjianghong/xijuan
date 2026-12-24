@@ -139,50 +139,91 @@
 
     const RuntimeMonitor = {
         state: {
-            active: false, loading: false, timer: null, last: null, selectedPoolId: null,
+            active: false, loading: false, inFlight: false, timer: null, last: null, selectedPoolId: null,
             window: DEFAULT_WINDOW,
             history: [], poolHistory: {}, charts: { pool: null, pressure: null, mini: new Map() },
             listenersBound: false, triggerElement: null, drawerFocusTimer: null,
             helpOpen: false, helpTriggerElement: null, helpFocusTimer: null,
+            abortController: null,
         },
         normalizeSnapshot,
         orderedPools,
+
+        _isAuthLocked() {
+            return typeof Auth !== 'undefined' && Boolean(Auth.locked);
+        },
 
         activate() {
             if (this.state.active) return;
             this.state.active = true;
             this.bindInteractions();
             this.state.resizeHandler = () => this.resizeCharts();
-            window.addEventListener('resize', this.state.resizeHandler);
+            if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+                window.addEventListener('resize', this.state.resizeHandler);
+                this.state.authLockedHandler = () => this.stopPolling();
+                this.state.authUnlockedHandler = () => {
+                    if (this.state.active && !document.hidden) {
+                        this.refresh();
+                        this.startPolling();
+                    }
+                };
+                window.addEventListener('auth:locked', this.state.authLockedHandler);
+                window.addEventListener('auth:unlocked', this.state.authUnlockedHandler);
+            }
             this.state.visibilityHandler = () => {
-                if (document.hidden) this.stopTimer();
-                else if (this.state.active) { this.refresh(); this.startTimer(); }
+                if (document.hidden) this.stopPolling();
+                else if (this.state.active && !this._isAuthLocked()) { this.refresh(); this.startPolling(); }
             };
-            document.addEventListener('visibilitychange', this.state.visibilityHandler);
-            this.refresh();
-            if (!document.hidden) this.startTimer();
+            if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+                document.addEventListener('visibilitychange', this.state.visibilityHandler);
+            }
+            if (!this._isAuthLocked() && !document.hidden) {
+                this.refresh();
+                this.startPolling();
+            }
         },
 
         deactivate() {
             this.state.active = false;
-            this.stopTimer();
-            if (this.state.resizeHandler) window.removeEventListener('resize', this.state.resizeHandler);
-            if (this.state.visibilityHandler) document.removeEventListener('visibilitychange', this.state.visibilityHandler);
+            this.stopPolling();
+            if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+                if (this.state.resizeHandler) window.removeEventListener('resize', this.state.resizeHandler);
+                if (this.state.authLockedHandler) window.removeEventListener('auth:locked', this.state.authLockedHandler);
+                if (this.state.authUnlockedHandler) window.removeEventListener('auth:unlocked', this.state.authUnlockedHandler);
+            }
+            if (this.state.visibilityHandler && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+                document.removeEventListener('visibilitychange', this.state.visibilityHandler);
+            }
             this.state.resizeHandler = null;
             this.state.visibilityHandler = null;
+            this.state.authLockedHandler = null;
+            this.state.authUnlockedHandler = null;
             this.disposeCharts();
             this.closeHelp(false);
             this.closePool(false);
         },
 
-        startTimer() {
+        startPolling() {
+            if (!this.state.active || this._isAuthLocked() || (typeof document !== 'undefined' && document.hidden)) return;
             if (this.state.timer) return;
             this.state.timer = setInterval(() => this.refresh(), POLL_MS);
         },
 
-        stopTimer() {
+        stopPolling() {
             if (this.state.timer) clearInterval(this.state.timer);
             this.state.timer = null;
+            if (this.state.abortController) {
+                try { this.state.abortController.abort(); } catch (_) {}
+                this.state.abortController = null;
+            }
+        },
+
+        startTimer() {
+            this.startPolling();
+        },
+
+        stopTimer() {
+            this.stopPolling();
         },
 
         bindInteractions() {
@@ -213,17 +254,26 @@
         },
 
         async refresh() {
-            if (!this.state.active || this.state.loading || typeof API === 'undefined') return;
+            if (!this.state.active || this.state.inFlight || this.state.loading || this._isAuthLocked() || typeof API === 'undefined') return;
+            this.state.inFlight = true;
             this.state.loading = true;
+            const controller = typeof AbortController === 'function' ? new AbortController() : null;
+            this.state.abortController = controller;
             try {
-                const snapshot = normalizeSnapshot(await API.getRuntimeConcurrency(this.state.window));
+                const snapshot = normalizeSnapshot(
+                    await API.getRuntimeConcurrency(this.state.window, controller ? { signal: controller.signal } : undefined),
+                );
+                if (!this.state.active || this._isAuthLocked() || (controller && controller.signal.aborted)) return;
                 this.state.last = snapshot;
                 this.applyHistory(snapshot.history);
                 this.render(snapshot);
             } catch (error) {
+                if (this._isAuthLocked() || (controller && controller.signal.aborted)) return;
                 const snapshot = this.state.last || normalizeSnapshot(null);
                 this.render({ ...snapshot, error: true, error_message: error && error.message ? error.message : '请求失败' });
             } finally {
+                if (this.state.abortController === controller) this.state.abortController = null;
+                this.state.inFlight = false;
                 this.state.loading = false;
             }
         },
