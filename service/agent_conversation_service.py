@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
-from datetime import datetime
-from typing import Any
+import socket
+from datetime import datetime, timedelta
+from typing import Any, Callable
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
 import httpx
 from loguru import logger
-from sqlalchemy import func, or_, select
+from sqlalchemy import bindparam, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from model.database import get_session_factory
@@ -34,18 +36,34 @@ from utils.tokenizer import count_tokens, encoding_name_for
 TITLE_GENERATION_COUNTS = {1, 3, 5}
 FALLBACK_TITLE_LENGTH = 32
 MAX_FOLLOW_UP_QUESTIONS = 3
+DEFAULT_TURN_LOCK_TTL_SECONDS = 60
+INSTANCE_ID = f"{socket.gethostname()}:{os.getpid()}:{uuid4().hex[:8]}"
 _THINK_BLOCK_RE = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
 _CONVERSATION_TURN_LOCKS: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 _CONVERSATION_TURN_LOCKS_GUARD = asyncio.Lock()
 
 
+def normalize_conversation_id(conversation_id: str) -> str:
+    """将 conversation_id 归一化为去首尾空白的小写形式（防 MySQL *_ci 大小写绕过）。"""
+    return str(conversation_id).strip().lower()
+
+
+def resolve_turn_lock_ttl(ttl_seconds: int | None = None) -> int:
+    """解析有效智能体会话租约 TTL（秒）。"""
+    if ttl_seconds is not None:
+        return max(1, int(ttl_seconds))
+    agent_cfg = getattr(get_config(), "agent", None)
+    return max(20, int(getattr(agent_cfg, "turn_lock_ttl_seconds", DEFAULT_TURN_LOCK_TTL_SECONDS)))
+
+
 async def try_acquire_conversation_turn_lock(conversation_id: str) -> asyncio.Lock | None:
-    """在单 worker 内拒绝同一会话的重叠轮次。"""
+    """在单 worker 内拒绝同一会话的重叠轮次（保留作兼容/本机快速拦截）。"""
+    cid = normalize_conversation_id(conversation_id)
     async with _CONVERSATION_TURN_LOCKS_GUARD:
-        lock = _CONVERSATION_TURN_LOCKS.get(conversation_id)
+        lock = _CONVERSATION_TURN_LOCKS.get(cid)
         if lock is None:
             lock = asyncio.Lock()
-            _CONVERSATION_TURN_LOCKS[conversation_id] = lock
+            _CONVERSATION_TURN_LOCKS[cid] = lock
         if lock.locked():
             return None
         await lock.acquire()
@@ -59,7 +77,178 @@ def _session_dialect_name(session: AsyncSession) -> str:
             bind = session.get_bind()
         except Exception:
             bind = None
-    return getattr(getattr(bind, "dialect", None), "name", "")
+    if bind is None:
+        # 兼容单元测试中包装底层同步 Session 的适配器
+        inner = getattr(session, "session", None)
+        if inner is not None:
+            bind = getattr(inner, "bind", None)
+            if bind is None and hasattr(inner, "get_bind"):
+                try:
+                    bind = inner.get_bind()
+                except Exception:
+                    bind = None
+    return (getattr(getattr(bind, "dialect", None), "name", "") or "").lower()
+
+
+def _build_now_expr(session: AsyncSession) -> Any:
+    """构造数据库当前时间表达式：MySQL 严格使用 NOW()，SQLite 仅作单测兼容。"""
+    if _session_dialect_name(session) == "sqlite":
+        return datetime.now()
+    return text("NOW()")
+
+
+def _build_turn_lock_expiry_expr(session: AsyncSession, ttl_seconds: int) -> Any:
+    """构造会话租约过期时间表达式：MySQL 严格使用 DATE_ADD(NOW(), INTERVAL :ttl SECOND)。"""
+    ttl = max(1, int(ttl_seconds))
+    if _session_dialect_name(session) == "sqlite":
+        return datetime.now() + timedelta(seconds=ttl)
+    return text("DATE_ADD(NOW(), INTERVAL :ttl SECOND)").bindparams(
+        bindparam("ttl", value=ttl)
+    )
+
+
+async def conversation_exists(conversation_id: str) -> bool:
+    """检查会话是否存在（仅用于租约竞争失败后精准区分 404 与 409）。"""
+    cid = normalize_conversation_id(conversation_id)
+    async with get_session_factory()() as session:
+        found = await session.scalar(
+            select(AgentConversation.conversation_id)
+            .where(AgentConversation.conversation_id == cid)
+            .limit(1)
+        )
+        return found is not None
+
+
+async def count_active_sessions() -> int:
+    """统计全库当前持有未过期租约的活跃智能体会话数（跨实例共享）。"""
+    async with get_session_factory()() as session:
+        now_expr = _build_now_expr(session)
+        count = await session.scalar(
+            select(func.count(AgentConversation.conversation_id)).where(
+                AgentConversation.turn_lock_expires_at.is_not(None),
+                AgentConversation.turn_lock_expires_at > now_expr,
+            )
+        )
+        return int(count or 0)
+
+
+async def try_acquire_turn_lease(
+    conversation_id: str,
+    turn_id: str,
+    owner: str = INSTANCE_ID,
+    ttl_seconds: int | None = None,
+) -> bool:
+    """跨实例原子抢占会话轮次租约（基于数据库 NOW() 与 active_turn_id fencing 令牌）。"""
+    cid = normalize_conversation_id(conversation_id)
+    tid = str(turn_id).strip()
+    ttl = resolve_turn_lock_ttl(ttl_seconds)
+    async with get_session_factory()() as session:
+        now_expr = _build_now_expr(session)
+        expiry_expr = _build_turn_lock_expiry_expr(session, ttl)
+        stmt = (
+            update(AgentConversation)
+            .where(
+                AgentConversation.conversation_id == cid,
+                or_(
+                    AgentConversation.turn_lock_expires_at.is_(None),
+                    AgentConversation.turn_lock_expires_at < now_expr,
+                ),
+            )
+            .values(
+                active_turn_id=tid,
+                turn_lock_owner=owner,
+                turn_lock_expires_at=expiry_expr,
+            )
+        )
+        result = await session.execute(stmt)
+        await session.commit()
+        return bool((result.rowcount or 0) > 0)
+
+
+async def renew_turn_lease(
+    conversation_id: str,
+    turn_id: str,
+    owner: str = INSTANCE_ID,
+    ttl_seconds: int | None = None,
+) -> bool:
+    """仅当 active_turn_id 与 turn_lock_owner 同时匹配时续约；False 表示锁已丢失。"""
+    cid = normalize_conversation_id(conversation_id)
+    tid = str(turn_id).strip()
+    ttl = resolve_turn_lock_ttl(ttl_seconds)
+    async with get_session_factory()() as session:
+        expiry_expr = _build_turn_lock_expiry_expr(session, ttl)
+        stmt = (
+            update(AgentConversation)
+            .where(
+                AgentConversation.conversation_id == cid,
+                AgentConversation.active_turn_id == tid,
+                AgentConversation.turn_lock_owner == owner,
+            )
+            .values(turn_lock_expires_at=expiry_expr)
+        )
+        result = await session.execute(stmt)
+        await session.commit()
+        return bool((result.rowcount or 0) > 0)
+
+
+async def release_turn_lease(conversation_id: str, turn_id: str) -> bool:
+    """按 active_turn_id fencing 令牌精准释放租约，绝不误释放下一轮的新锁。"""
+    cid = normalize_conversation_id(conversation_id)
+    tid = str(turn_id).strip()
+    async with get_session_factory()() as session:
+        stmt = (
+            update(AgentConversation)
+            .where(
+                AgentConversation.conversation_id == cid,
+                AgentConversation.active_turn_id == tid,
+            )
+            .values(
+                active_turn_id=None,
+                turn_lock_owner=None,
+                turn_lock_expires_at=None,
+            )
+        )
+        result = await session.execute(stmt)
+        await session.commit()
+        return bool((result.rowcount or 0) > 0)
+
+
+async def turn_lease_heartbeat(
+    conversation_id: str,
+    turn_id: str,
+    owner: str,
+    ttl_seconds: int,
+    on_lost: Callable[[], None],
+    *,
+    interval_seconds: float | None = None,
+) -> None:
+    """后台租约心跳协程：每 ttl // 3 秒续约一次，发现 rowcount==0 主动触发取消回调。"""
+    interval = (
+        max(0.05, float(interval_seconds))
+        if interval_seconds is not None
+        else max(1.0, float(ttl_seconds // 3))
+    )
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            renewed = await renew_turn_lease(
+                conversation_id, turn_id, owner, ttl_seconds,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "智能体会话租约续约异常（本轮忽略并继续重试） conversation_id={} turn_id={} error={}",
+                conversation_id, turn_id, exc,
+            )
+            continue
+        if not renewed:
+            logger.warning(
+                "检测到智能体会话租约已丢失或被接管，主动取消当前轮 conversation_id={} turn_id={} owner={}",
+                conversation_id, turn_id, owner,
+            )
+            on_lost()
+            return
 
 
 async def _has_legacy_migration_events(
@@ -205,25 +394,46 @@ def _attachment_payload(
 async def begin_turn(
     conversation_id: str | None,
     question: str,
+    *,
+    new_conversation_id: str | None = None,
+    turn_id: str | None = None,
+    lease_owner: str | None = None,
+    lease_ttl_seconds: int | None = None,
 ) -> dict[str, Any]:
-    """创建会话并更新标题生成元数据，不写入会话历史。"""
+    """创建会话并更新标题生成元数据，不写入会话历史。
+
+    首轮传入 `lease_owner` 时，租约三列随首条 INSERT 原子落库，根治首轮无锁竞态。
+    """
     now = datetime.now()
-    turn_id = str(uuid4())
+    resolved_turn_id = str(turn_id).strip() if turn_id else str(uuid4())
     async with get_session_factory()() as session:
         if conversation_id:
+            cid = normalize_conversation_id(conversation_id)
             row = (
                 await session.execute(
                     select(AgentConversation)
-                    .where(AgentConversation.conversation_id == conversation_id)
+                    .where(AgentConversation.conversation_id == cid)
                     .with_for_update()
                 )
             ).scalar_one_or_none()
             if row is None:
-                raise LookupError(f"智能体会话不存在: {conversation_id}")
+                raise LookupError(f"智能体会话不存在: {cid}")
         else:
-            conversation_id = str(uuid4())
+            cid = (
+                normalize_conversation_id(new_conversation_id)
+                if new_conversation_id
+                else str(uuid4())
+            )
+            lease_kwargs: dict[str, Any] = {}
+            if lease_owner is not None:
+                ttl = resolve_turn_lock_ttl(lease_ttl_seconds)
+                lease_kwargs = {
+                    "active_turn_id": resolved_turn_id,
+                    "turn_lock_owner": lease_owner,
+                    "turn_lock_expires_at": _build_turn_lock_expiry_expr(session, ttl),
+                }
             row = AgentConversation(
-                conversation_id=conversation_id,
+                conversation_id=cid,
                 title=fallback_title(question),
                 title_edited=False,
                 title_generation_count=0,
@@ -231,6 +441,7 @@ async def begin_turn(
                 questions=[],
                 created_at=now,
                 updated_at=now,
+                **lease_kwargs,
             )
             session.add(row)
 
@@ -251,7 +462,7 @@ async def begin_turn(
         await session.commit()
         return {
             **_conversation_payload(row),
-            "turn_id": turn_id,
+            "turn_id": resolved_turn_id,
             "question_count": question_count,
             "generate_title": generate_title,
             "title_questions": questions if generate_title else [],
@@ -265,19 +476,20 @@ async def append_event(
     payload: dict[str, Any],
 ) -> dict[str, Any]:
     """追加一个会话事件，并在同一事务中更新会话活动时间。"""
+    cid = normalize_conversation_id(conversation_id)
     async with get_session_factory()() as session:
         row = (
             await session.execute(
                 select(AgentConversation)
-                .where(AgentConversation.conversation_id == conversation_id)
+                .where(AgentConversation.conversation_id == cid)
                 .with_for_update()
             )
         ).scalar_one_or_none()
         if row is None:
-            raise LookupError(f"智能体会话不存在: {conversation_id}")
+            raise LookupError(f"智能体会话不存在: {cid}")
         now = datetime.now()
         event = AgentConversationEvent(
-            conversation_id=conversation_id,
+            conversation_id=cid,
             turn_id=turn_id,
             event_type=event_type,
             payload=payload,
@@ -299,19 +511,20 @@ async def append_attachment(
     image_bytes: bytes,
 ) -> dict[str, Any]:
     """保存属于指定会话的工具页图附件。"""
+    cid = normalize_conversation_id(conversation_id)
     async with get_session_factory()() as session:
         row = (
             await session.execute(
                 select(AgentConversation)
-                .where(AgentConversation.conversation_id == conversation_id)
+                .where(AgentConversation.conversation_id == cid)
                 .with_for_update()
             )
         ).scalar_one_or_none()
         if row is None:
-            raise LookupError(f"智能体会话不存在: {conversation_id}")
+            raise LookupError(f"智能体会话不存在: {cid}")
         now = datetime.now()
         attachment = AgentConversationAttachment(
-            conversation_id=conversation_id,
+            conversation_id=cid,
             turn_id=turn_id,
             tool_call_id=tool_call_id,
             file_id=file_id,
@@ -333,11 +546,12 @@ async def get_attachment(
         attachment_id = int(attachment_id)
     except (TypeError, ValueError):
         return None
+    cid = normalize_conversation_id(conversation_id)
     async with get_session_factory()() as session:
         row = (
             await session.execute(
                 select(AgentConversationAttachment).where(
-                    AgentConversationAttachment.conversation_id == conversation_id,
+                    AgentConversationAttachment.conversation_id == cid,
                     AgentConversationAttachment.attachment_id == attachment_id,
                 )
             )
@@ -346,12 +560,13 @@ async def get_attachment(
 
 
 async def get_model_state(conversation_id: str) -> dict[str, Any] | None:
+    cid = normalize_conversation_id(conversation_id)
     async with get_session_factory()() as session:
         row = (
             await session.execute(
                 select(AgentConversationEvent)
                 .where(
-                    AgentConversationEvent.conversation_id == conversation_id,
+                    AgentConversationEvent.conversation_id == cid,
                     AgentConversationEvent.event_type == "model_state",
                 )
                 .order_by(AgentConversationEvent.event_id.desc())
@@ -376,8 +591,9 @@ async def update_conversation(
     title_was_provided: bool = False,
 ) -> dict[str, Any] | None:
     """仅更新会话标题。"""
+    cid = normalize_conversation_id(conversation_id)
     async with get_session_factory()() as session:
-        row = await session.get(AgentConversation, conversation_id)
+        row = await session.get(AgentConversation, cid)
         if row is None:
             return None
         if title_was_provided:
@@ -425,14 +641,15 @@ async def list_conversations(page: int, page_size: int) -> dict[str, Any]:
 
 
 async def get_conversation(conversation_id: str) -> dict[str, Any] | None:
+    cid = normalize_conversation_id(conversation_id)
     async with get_session_factory()() as session:
-        row = await session.get(AgentConversation, conversation_id)
+        row = await session.get(AgentConversation, cid)
         if row is None:
             return None
         events = (
             await session.execute(
                 select(AgentConversationEvent)
-                .where(AgentConversationEvent.conversation_id == conversation_id)
+                .where(AgentConversationEvent.conversation_id == cid)
                 .order_by(AgentConversationEvent.event_id)
             )
         ).scalars().all()
@@ -563,9 +780,10 @@ async def _request_title(questions: list[str]) -> str | None:
 
 async def generate_title(conversation_id: str, question_count: int, questions: list[str]) -> str | None:
     """标题生成失败时保留原标题；旧轮次完成不得覆盖新标题。"""
+    cid = normalize_conversation_id(conversation_id)
     try:
         async with get_session_factory()() as session:
-            row = await session.get(AgentConversation, conversation_id)
+            row = await session.get(AgentConversation, cid)
             if (
                 row is None
                 or row.title_edited
@@ -576,7 +794,7 @@ async def generate_title(conversation_id: str, question_count: int, questions: l
         if not title:
             return None
         async with get_session_factory()() as session:
-            row = await session.get(AgentConversation, conversation_id)
+            row = await session.get(AgentConversation, cid)
             if (
                 row is None
                 or row.title_edited
@@ -592,7 +810,7 @@ async def generate_title(conversation_id: str, question_count: int, questions: l
     except Exception as exc:
         logger.warning(
             "智能体会话标题生成失败 conversation_id={} error={!r}",
-            conversation_id, exc,
+            cid, exc,
         )
         return None
 
@@ -819,14 +1037,15 @@ async def generate_follow_up_questions(
     turn_id: str | None = None,
 ) -> dict[str, Any] | None:
     """为已完成的研究轮次生成并持久化推荐追问；同一轮次幂等复用已保存结果。"""
+    cid = normalize_conversation_id(conversation_id)
     async with get_session_factory()() as session:
-        row = await session.get(AgentConversation, conversation_id)
+        row = await session.get(AgentConversation, cid)
         if row is None:
             return None
         events = (
             await session.execute(
                 select(AgentConversationEvent)
-                .where(AgentConversationEvent.conversation_id == conversation_id)
+                .where(AgentConversationEvent.conversation_id == cid)
                 .order_by(AgentConversationEvent.event_id)
             )
         ).scalars().all()
@@ -874,7 +1093,7 @@ async def generate_follow_up_questions(
         row = (
             await session.execute(
                 select(AgentConversation)
-                .where(AgentConversation.conversation_id == conversation_id)
+                .where(AgentConversation.conversation_id == cid)
                 .with_for_update()
             )
         ).scalar_one_or_none()
@@ -884,7 +1103,7 @@ async def generate_follow_up_questions(
             await session.execute(
                 select(AgentConversationEvent)
                 .where(
-                    AgentConversationEvent.conversation_id == conversation_id,
+                    AgentConversationEvent.conversation_id == cid,
                     AgentConversationEvent.turn_id == target_turn_id,
                     AgentConversationEvent.event_type == "suggested_questions",
                 )
@@ -901,7 +1120,7 @@ async def generate_follow_up_questions(
 
         now = datetime.now()
         session.add(AgentConversationEvent(
-            conversation_id=conversation_id,
+            conversation_id=cid,
             turn_id=target_turn_id,
             event_type="suggested_questions",
             payload={"questions": questions},

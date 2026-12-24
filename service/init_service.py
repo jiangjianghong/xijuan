@@ -24,7 +24,7 @@ from utils.milvus_client import MilvusClient, get_milvus_client, run_in_milvus_e
 
 
 # 数据库 schema 版本与初始化锁配置
-CURRENT_SCHEMA_VERSION = 6
+CURRENT_SCHEMA_VERSION = 7
 SCHEMA_VERSION_META_KEY = "schema_version"
 SCHEMA_INIT_LOCK_NAME = "xijuan_schema_init"
 SCHEMA_INIT_LOCK_TIMEOUT = 30
@@ -120,6 +120,10 @@ _COLUMN_MIGRATIONS: list[tuple[str, str, str]] = [
     # Bug 14：结果表执行版本隔离列
     ("extraction_result", "run_version", "BIGINT NOT NULL DEFAULT 0"),
     ("analysis_result", "run_version", "BIGINT NOT NULL DEFAULT 0"),
+    # Bug 48：Agent 会话跨实例原子租约锁列
+    ("agent_conversation", "active_turn_id", "VARCHAR(64) NULL"),
+    ("agent_conversation", "turn_lock_owner", "VARCHAR(128) NULL"),
+    ("agent_conversation", "turn_lock_expires_at", "DATETIME NULL"),
 ]
 
 # ENUM 扩展迁移清单：(表名, 列名, 必须包含的枚举字面量, 目标列定义, 日志说明)
@@ -171,6 +175,8 @@ _INDEX_MIGRATIONS: list[tuple[str, str, str]] = [
     ("invocation_log", "ix_inv_status_created", "`status`, `created_at`, `log_id`"),
     ("invocation_log", "ix_inv_type_created", "`type_id`, `created_at`, `log_id`"),
     ("analysis_task", "ix_analysis_task_status_created", "`status`, `created_at`"),
+    # Bug 48：Agent 活跃会话租约统计索引
+    ("agent_conversation", "ix_agent_conv_lock_exp", "`turn_lock_expires_at`"),
 ]
 
 # 待移除冗余单列索引清单（主键均已以 file_id 打头，Bug 11）

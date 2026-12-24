@@ -379,6 +379,9 @@ class AgentConfig(BaseModel):
     context_recent_tool_rounds: int = Field(4, ge=1, le=50)
     tool_result_max_chars: int = Field(20_000, ge=1_000, le=200_000)
     tool_result_max_tokens: int = Field(10_000, ge=500, le=200_000)
+    # Bug 48：Agent 会话跨实例租约 TTL 与全库最大活跃会话上限（支持热配置）
+    turn_lock_ttl_seconds: int = Field(60, ge=20, le=300)
+    max_active_sessions: int = Field(20, ge=1, le=500)
     extra_params: Dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("extra_params", mode="before")

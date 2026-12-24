@@ -8,6 +8,7 @@ import json
 import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Literal
+from uuid import UUID, uuid4
 
 import anyio
 from fastapi import APIRouter, HTTPException, Query, Response
@@ -30,6 +31,8 @@ from service import agent_conversation_service as conversation_service
 
 router = APIRouter(prefix="/agent", tags=["智能体工作台"])
 _PAGE = Path(__file__).resolve().parent / "ui" / "agent.html"
+_FINALIZE_TIMEOUT_SECONDS = 10.0
+_LEASE_RELEASE_TIMEOUT_SECONDS = 5.0
 
 
 class AgentStreamingResponse(StreamingResponse):
@@ -40,14 +43,16 @@ class AgentStreamingResponse(StreamingResponse):
     async def stream_response(self, send: Send) -> None:
         try:
             await super().stream_response(send)
-        except (OSError, asyncio.CancelledError):
-            with anyio.CancelScope(shield=True):
+        except BaseException:
+            # 首帧或任意发送异常（含非 OSError/CancelledError）均须使用 shielded 超时收尾并释放租约
+            with anyio.move_on_after(_FINALIZE_TIMEOUT_SECONDS, shield=True):
                 close = getattr(self.body_iterator, "aclose", None)
                 if close is not None:
                     try:
                         await close()
                     except BaseException:
                         pass
+            with anyio.move_on_after(_FINALIZE_TIMEOUT_SECONDS + _LEASE_RELEASE_TIMEOUT_SECONDS, shield=True):
                 await self._finalize()
             raise
 
@@ -59,6 +64,22 @@ class AgentRunRequest(BaseModel):
     question: str = Field(min_length=1, max_length=12000)
     conversation_id: str | None = Field(default=None, min_length=1, max_length=36)
     reasoning_effort: Literal["none", "low", "medium", "high"] | None = None
+
+    @field_validator("conversation_id", mode="before")
+    @classmethod
+    def validate_conversation_id(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("conversation_id 必须是合法的 UUID 字符串")
+        normalized = value.strip().lower()
+        if not normalized:
+            raise ValueError("conversation_id 不能为空")
+        try:
+            parsed = UUID(normalized)
+        except ValueError as exc:
+            raise ValueError("conversation_id 必须是合法的 UUID 格式") from exc
+        return str(parsed).lower()
 
     @model_validator(mode="after")
     def normalize_references(self) -> "AgentRunRequest":
@@ -334,6 +355,7 @@ async def generate_agent_conversation_suggestions(
     responses={
         200: {"content": {"text/event-stream": {"schema": {"type": "string"}}}},
         409: {"description": "引用文件尚未处理完成，或该对话已有研究轮次正在运行"},
+        429: {"description": "当前活跃智能体会话数已达上限，请稍后重试"},
     },
 )
 async def run_agent_stream(payload: AgentRunRequest):
@@ -343,6 +365,9 @@ async def run_agent_stream(payload: AgentRunRequest):
     config = get_config().agent
     if not config.base_url.strip() or not config.model.strip():
         raise HTTPException(status_code=503, detail="请先在系统设置的 Agent 分组配置模型服务地址和模型名称")
+
+    turn_lock_ttl = max(20, int(getattr(config, "turn_lock_ttl_seconds", 60)))
+    max_active_sessions = max(1, int(getattr(config, "max_active_sessions", 20)))
 
     async with get_session_factory()() as session:
         rows = (
@@ -360,23 +385,59 @@ async def run_agent_stream(payload: AgentRunRequest):
             for file_id in file_ids
         ]
 
-    turn_lock = None
-    if payload.conversation_id:
-        turn_lock = await conversation_service.try_acquire_conversation_turn_lock(payload.conversation_id)
-        if turn_lock is None:
+    # 入口全局活跃会话数限流（跨实例按未过期 MySQL 租约数统计）
+    active_sessions = await conversation_service.count_active_sessions()
+    if active_sessions >= max_active_sessions:
+        raise HTTPException(status_code=429, detail="当前活跃对话数已达上限，请稍后再试")
+
+    lease_owner = conversation_service.INSTANCE_ID
+    turn_id = str(uuid4())
+    conversation_id = payload.conversation_id
+    turn_lease_acquired = False
+    turn_lease_released = False
+
+    async def release_turn_lease_safe() -> None:
+        nonlocal turn_lease_released
+        if not turn_lease_acquired or turn_lease_released or not conversation_id:
+            return
+        try:
+            await conversation_service.release_turn_lease(conversation_id, turn_id)
+            turn_lease_released = True
+        except Exception as exc:
+            logger.warning(
+                "释放智能体会话租约失败（将等待 TTL 过期自动释放） conversation_id={} turn_id={} error={}",
+                conversation_id, turn_id, exc,
+            )
+
+    if conversation_id:
+        acquired = await conversation_service.try_acquire_turn_lease(
+            conversation_id, turn_id, lease_owner, turn_lock_ttl,
+        )
+        if not acquired:
+            if not await conversation_service.conversation_exists(conversation_id):
+                raise HTTPException(status_code=404, detail="对话不存在")
             raise HTTPException(status_code=409, detail="该对话已有研究轮次正在运行")
-
-    turn_lock_released = False
-
-    def release_turn_lock():
-        nonlocal turn_lock_released
-        if turn_lock is not None and not turn_lock_released:
-            turn_lock.release()
-            turn_lock_released = True
+        turn_lease_acquired = True
 
     try:
         try:
-            conversation = await conversation_service.begin_turn(payload.conversation_id, question)
+            if conversation_id:
+                conversation = await conversation_service.begin_turn(
+                    conversation_id, question, turn_id=turn_id,
+                )
+            else:
+                # 首轮预生成小写 UUID 与 turn_id，随首条 INSERT 带租约原子落库后再下发 SSE
+                new_cid = str(uuid4())
+                conversation = await conversation_service.begin_turn(
+                    None,
+                    question,
+                    new_conversation_id=new_cid,
+                    turn_id=turn_id,
+                    lease_owner=lease_owner,
+                    lease_ttl_seconds=turn_lock_ttl,
+                )
+                conversation_id = conversation["conversation_id"]
+                turn_lease_acquired = True
         except LookupError as exc:
             raise HTTPException(status_code=404, detail="对话不存在") from exc
         model_state = await conversation_service.get_model_state(conversation["conversation_id"])
@@ -385,8 +446,34 @@ async def run_agent_stream(payload: AgentRunRequest):
         prior_enabled_skill_snapshots = list(enabled_skill_snapshots)
         enabled_skills = _restore_enabled_skills(enabled_skill_snapshots)
     except BaseException:
-        release_turn_lock()
+        with anyio.move_on_after(_LEASE_RELEASE_TIMEOUT_SECONDS, shield=True):
+            await release_turn_lease_safe()
         raise
+
+    stream_task: asyncio.Task[Any] | None = None
+    lease_lost = False
+
+    def on_lease_lost() -> None:
+        nonlocal lease_lost
+        lease_lost = True
+        if stream_task is not None and not stream_task.done():
+            stream_task.cancel()
+
+    heartbeat_task: asyncio.Task[None] | None = asyncio.create_task(
+        conversation_service.turn_lease_heartbeat(
+            conversation["conversation_id"],
+            turn_id,
+            lease_owner,
+            turn_lock_ttl,
+            on_lease_lost,
+        )
+    )
+
+    async def stop_heartbeat() -> None:
+        if heartbeat_task is not None and not heartbeat_task.done():
+            heartbeat_task.cancel()
+        if heartbeat_task is not None:
+            await asyncio.gather(heartbeat_task, return_exceptions=True)
 
     safe_model_state = {
         "messages": list(messages),
@@ -639,25 +726,43 @@ async def run_agent_stream(payload: AgentRunRequest):
             raise
 
     async def event_stream():
+        nonlocal stream_task
+        stream_task = asyncio.current_task()
+        if lease_lost:
+            return
         source = _event_stream()
+        stream_finished = False
         try:
             async for chunk in source:
                 yield chunk
+            stream_finished = True
         except asyncio.CancelledError:
-            with anyio.CancelScope(shield=True):
-                await persist_cancelled_turn()
+            if lease_lost:
+                logger.warning(
+                    "智能体轮次因租约丢失而中止 conversation_id={} turn_id={}",
+                    conversation["conversation_id"], turn_id,
+                )
             raise
         finally:
-            try:
-                await source.aclose()
-            finally:
-                release_turn_lock()
+            # 先关闭内层生成器（取消标题任务并收尾 stream_agent），再落库取消事件，最后按 fencing 释放租约
+            with anyio.move_on_after(5.0, shield=True):
+                try:
+                    await source.aclose()
+                except BaseException:
+                    pass
+            await finalize_response(persist_cancel=not stream_finished)
 
-    async def finalize_response() -> None:
+    async def finalize_response(*, persist_cancel: bool = True) -> None:
+        if heartbeat_task is not None and not heartbeat_task.done():
+            with anyio.move_on_after(2.0, shield=True):
+                await stop_heartbeat()
         try:
-            await persist_cancelled_turn()
+            if persist_cancel and not lease_lost:
+                with anyio.move_on_after(_FINALIZE_TIMEOUT_SECONDS, shield=True):
+                    await persist_cancelled_turn()
         finally:
-            release_turn_lock()
+            with anyio.move_on_after(_LEASE_RELEASE_TIMEOUT_SECONDS, shield=True):
+                await release_turn_lease_safe()
 
     return AgentStreamingResponse(
         event_stream(),

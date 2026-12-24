@@ -71,9 +71,17 @@ class AgentConversation(Base):
     messages: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
     file_ids: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
     context_usage: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # Bug 48：多实例原子租约锁列（active_turn_id 作为 fencing 令牌）
+    active_turn_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    turn_lock_owner: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    turn_lock_expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, default=func.now(), onupdate=func.now(), index=True
+    )
+
+    __table_args__ = (
+        Index("ix_agent_conv_lock_exp", "turn_lock_expires_at"),
     )
 
 

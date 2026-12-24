@@ -172,8 +172,9 @@ def test_agent_request_accepts_only_server_owned_continuation_fields():
 
     assert AgentRunRequest(file_ids=["a", "b", "a"], question="问题").file_ids == ["a", "b"]
     request = AgentRunRequest(
-        file_ids=["a"], question="问题", conversation_id="conversation-1",
+        file_ids=["a"], question="问题", conversation_id="  123E4567-E89B-12D3-A456-426614174000  ",
     )
+    assert request.conversation_id == "123e4567-e89b-12d3-a456-426614174000"
     assert set(request.model_dump()) == {"file_ids", "question", "conversation_id", "reasoning_effort"}
     assert request.reasoning_effort is None
     for effort in ("none", "low", "medium", "high"):
