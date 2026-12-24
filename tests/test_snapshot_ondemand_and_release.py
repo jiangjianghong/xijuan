@@ -486,7 +486,25 @@ async def test_run_analysis_releases_connection_before_compute(pooled_db, monkey
         await asyncio.sleep(0.05)
         return json.dumps({"result": "合规", "reason": "ok"}, ensure_ascii=False)
 
+    async def fake_upsert_analysis(session, **values):
+        from model.tables import AnalysisResult
+
+        session.add(
+            AnalysisResult(
+                file_id=values["file_id"],
+                rule_id=values["rule_id"],
+                rule_version=values.get("rule_version"),
+                result_value=values.get("result_value"),
+                input_values=values.get("input_values"),
+                reason=values.get("reason"),
+                source_refs=values.get("source_refs"),
+                token_usage=values.get("token_usage"),
+                run_version=values.get("run_version", 0),
+            )
+        )
+
     monkeypatch.setattr(analysis_service, "chat_completion", fake_chat)
+    monkeypatch.setattr(analysis_service, "upsert_analysis_result", fake_upsert_analysis)
 
     with Session(pooled_db.engine, expire_on_commit=False) as raw:
         session = _PooledAsyncSessionAdapter(raw)
@@ -511,7 +529,31 @@ async def test_run_extraction_releases_connection_before_compute(stream, pooled_
         await asyncio.sleep(0.05)
         return json.dumps({"value": "100万元", "reason": "ok", "pages": [1]}, ensure_ascii=False)
 
+    async def fake_upsert_extraction(session, **values):
+        from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+        from model.tables import ExtractionResult
+
+        row_values = {
+            "file_id": values["file_id"],
+            "field_id": values["field_id"],
+            "field_version": values.get("field_version"),
+            "extracted_value": values.get("extracted_value"),
+            "reason": values.get("reason"),
+            "source_refs": values.get("source_refs"),
+            "model_pages": values.get("model_pages"),
+            "token_usage": values.get("token_usage"),
+            "run_version": values.get("run_version", 0),
+        }
+        stmt = sqlite_insert(ExtractionResult).values(**row_values)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=["file_id", "field_id"],
+            set_={k: stmt.excluded[k] for k in row_values if k not in {"file_id", "field_id"}},
+        )
+        await session.execute(stmt)
+
     monkeypatch.setattr(extraction_service, "chat_completion", fake_chat)
+    monkeypatch.setattr(extraction_service, "upsert_extraction_result", fake_upsert_extraction)
 
     with Session(pooled_db.engine, expire_on_commit=False) as raw:
         session = _PooledAsyncSessionAdapter(raw)
