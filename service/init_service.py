@@ -24,7 +24,7 @@ from utils.milvus_client import MilvusClient, get_milvus_client, run_in_milvus_e
 
 
 # 数据库 schema 版本与初始化锁配置
-CURRENT_SCHEMA_VERSION = 7
+CURRENT_SCHEMA_VERSION = 8
 SCHEMA_VERSION_META_KEY = "schema_version"
 SCHEMA_INIT_LOCK_NAME = "xijuan_schema_init"
 SCHEMA_INIT_LOCK_TIMEOUT = 30
@@ -177,6 +177,10 @@ _INDEX_MIGRATIONS: list[tuple[str, str, str]] = [
     ("analysis_task", "ix_analysis_task_status_created", "`status`, `created_at`"),
     # Bug 48：Agent 活跃会话租约统计索引
     ("agent_conversation", "ix_agent_conv_lock_exp", "`turn_lock_expires_at`"),
+    # Bug 52：Agent 会话列表/过期扫描与事件类型/轮次复合索引
+    ("agent_conversation", "idx_ac_updated_created_id", "`updated_at`, `created_at`, `conversation_id`"),
+    ("agent_conversation_event", "idx_ace_conv_type_event", "`conversation_id`, `event_type`, `event_id`"),
+    ("agent_conversation_event", "idx_ace_conv_turn_type", "`conversation_id`, `turn_id`, `event_type`"),
 ]
 
 # 待移除冗余单列索引清单（主键均已以 file_id 打头，Bug 11）
@@ -235,6 +239,13 @@ def _is_mysql_missing_index_error(exc: DBAPIError) -> bool:
     orig = getattr(exc, "orig", None)
     args = getattr(orig, "args", ())
     return bool(args and args[0] == 1091)
+
+
+def _is_mysql_inplace_unsupported_error(exc: DBAPIError) -> bool:
+    """识别 MySQL 不支持 ALGORITHM=INPLACE / LOCK=NONE 的错误（1845/1846）。"""
+    orig = getattr(exc, "orig", None)
+    args = getattr(orig, "args", ())
+    return bool(args and args[0] in (1845, 1846))
 
 
 @asynccontextmanager
@@ -406,6 +417,49 @@ async def _ensure_agent_attachment_mediumblob(conn) -> None:
         logger.info("已扩展智能体页图附件容量为 MEDIUMBLOB")
 
 
+async def _ensure_agent_conversation_cascade_fks(conn) -> None:
+    """确保智能体事件与附件表外键指向 agent_conversation 且启用 ON DELETE CASCADE。"""
+    targets = (
+        ("agent_conversation_event", "fk_agent_event_conversation"),
+        ("agent_conversation_attachment", "fk_agent_attachment_conversation"),
+    )
+    for table_name, default_fk_name in targets:
+        rows = (
+            await conn.execute(
+                text(
+                    "SELECT rc.CONSTRAINT_NAME, rc.DELETE_RULE "
+                    "FROM information_schema.REFERENTIAL_CONSTRAINTS rc "
+                    "JOIN information_schema.KEY_COLUMN_USAGE kcu "
+                    "  ON rc.CONSTRAINT_SCHEMA = kcu.CONSTRAINT_SCHEMA "
+                    " AND rc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME "
+                    " AND rc.TABLE_NAME = kcu.TABLE_NAME "
+                    "WHERE rc.CONSTRAINT_SCHEMA = DATABASE() "
+                    "  AND rc.TABLE_NAME = :table_name "
+                    "  AND rc.REFERENCED_TABLE_NAME = 'agent_conversation' "
+                    "  AND kcu.COLUMN_NAME = 'conversation_id' "
+                    "  AND kcu.REFERENCED_COLUMN_NAME = 'conversation_id'"
+                ),
+                {"table_name": table_name},
+            )
+        ).fetchall()
+        if any((rule or "").upper() == "CASCADE" for _name, rule in rows):
+            continue
+        for constraint_name, _rule in rows:
+            await conn.execute(
+                text(f"ALTER TABLE `{table_name}` DROP FOREIGN KEY `{constraint_name}`")
+            )
+        await conn.execute(
+            text(
+                f"ALTER TABLE `{table_name}` "
+                f"ADD CONSTRAINT `{default_fk_name}` "
+                "FOREIGN KEY (`conversation_id`) "
+                "REFERENCES `agent_conversation` (`conversation_id`) "
+                "ON DELETE CASCADE"
+            )
+        )
+        logger.info("已为 {} 表补齐 ON DELETE CASCADE 外键 {}", table_name, default_fk_name)
+
+
 async def _run_schema_ddl_and_backfills(conn) -> None:
     """执行幂等 DDL、索引补齐与基础历史数据回填（需在 _schema_init_lock 内调用）。"""
     # 旧库的配置表曾使用 (project_id, config_id) 复合主键；版本表按稳定
@@ -424,6 +478,7 @@ async def _run_schema_ddl_and_backfills(conn) -> None:
     await conn.run_sync(Base.metadata.create_all)
     await conn.execute(text(_PENDING_CLEANUP_DDL))
     await _ensure_agent_attachment_mediumblob(conn)
+    await _ensure_agent_conversation_cascade_fks(conn)
 
     # 自动补充新列（仅当列不存在时添加）
     for table_name, column_name, column_type in _COLUMN_MIGRATIONS:
@@ -503,12 +558,32 @@ async def _run_schema_ddl_and_backfills(conn) -> None:
         if result.scalar() == 0:
             try:
                 await conn.execute(
-                    text(f"CREATE INDEX `{index_name}` ON `{table_name}` ({columns})")
+                    text(
+                        f"ALTER TABLE `{table_name}` "
+                        f"ADD INDEX `{index_name}` ({columns}), "
+                        "ALGORITHM=INPLACE, LOCK=NONE"
+                    )
                 )
                 logger.info("已为 {} 表添加索引 {}", table_name, index_name)
             except DBAPIError as exc:
                 if _is_mysql_duplicate_ddl_error(exc):
                     logger.debug("索引 {}.{} 已存在，跳过", table_name, index_name)
+                elif _is_mysql_inplace_unsupported_error(exc):
+                    logger.debug(
+                        "索引 {}.{} 不支持 INPLACE/LOCK=NONE，回退默认 CREATE INDEX",
+                        table_name,
+                        index_name,
+                    )
+                    try:
+                        await conn.execute(
+                            text(f"CREATE INDEX `{index_name}` ON `{table_name}` ({columns})")
+                        )
+                        logger.info("已为 {} 表添加索引 {}", table_name, index_name)
+                    except DBAPIError as retry_exc:
+                        if _is_mysql_duplicate_ddl_error(retry_exc):
+                            logger.debug("索引 {}.{} 已存在，跳过", table_name, index_name)
+                        else:
+                            raise
                 else:
                     raise
 
@@ -743,10 +818,6 @@ async def run_init() -> None:
         await cleanup_orphan_pdfs(session)
         from service.retention_service import enforce_pdf_retention
         await enforce_pdf_retention(session)
-        from service.agent_conversation_retention_service import cleanup_expired_agent_conversations
-        try:
-            await cleanup_expired_agent_conversations(session)
-        except Exception as e:
-            logger.error("启动时智能体会话保留清理失败，将由后台周期任务重试: {}", e)
+        # Bug 52：过期智能体会话清理已移出启动同步阻塞，统一由后台定时任务分批执行
 
     logger.info("服务初始化完成")

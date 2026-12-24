@@ -13,6 +13,7 @@ from uuid import UUID, uuid4
 
 import anyio
 from fastapi import APIRouter, HTTPException, Query, Response
+from fastapi.params import Query as QueryParam
 from fastapi.responses import FileResponse, StreamingResponse
 from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -498,12 +499,43 @@ async def list_agent_conversations(
 
 
 @router.get("/conversations/{conversation_id}")
-async def get_agent_conversation(conversation_id: str):
-    """读取会话元数据及按序排列的完整事件历史。"""
-    detail = await conversation_service.get_conversation(conversation_id)
+async def get_agent_conversation(
+    conversation_id: str,
+    before_event_id: int | None = Query(default=None, ge=1),
+    limit: int | None = Query(default=None, ge=1, le=500),
+):
+    """读取会话元数据及按序排列的完整事件历史（默认过滤 model_state，支持游标分页）。"""
+    resolved_before = None if isinstance(before_event_id, QueryParam) else before_event_id
+    resolved_limit = None if isinstance(limit, QueryParam) else limit
+    detail = await conversation_service.get_conversation(
+        conversation_id,
+        before_event_id=resolved_before,
+        limit=resolved_limit,
+    )
     if detail is None:
         raise HTTPException(status_code=404, detail="对话不存在")
     return detail
+
+
+@router.delete(
+    "/conversations/{conversation_id}",
+    responses={
+        404: {"description": "对话不存在"},
+        409: {"description": "会话正在生成中，请先停止或稍后删除"},
+    },
+)
+async def delete_agent_conversation(conversation_id: str):
+    """锁父行检查租约后级联删除智能体会话及其事件与附件。"""
+    cid = conversation_service.normalize_conversation_id(conversation_id)
+    status = await conversation_service.delete_conversation(cid)
+    if status == "not_found":
+        raise HTTPException(status_code=404, detail="对话不存在")
+    if status == "busy":
+        raise HTTPException(
+            status_code=409,
+            detail="会话正在生成中，请先停止或稍后删除",
+        )
+    return {"deleted": True, "conversation_id": cid}
 
 
 @router.patch("/conversations/{conversation_id}")

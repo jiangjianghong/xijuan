@@ -495,7 +495,7 @@ def test_agent_conversation_api_is_in_openapi():
     paths = build_app().openapi()["paths"]
     assert "/agent/conversations" in paths
     assert set(paths["/agent/conversations"]) == {"get"}
-    assert set(paths["/agent/conversations/{conversation_id}"]) == {"get", "patch"}
+    assert set(paths["/agent/conversations/{conversation_id}"]) == {"get", "patch", "delete"}
 
 
 def test_agent_skill_and_attachment_routes_are_in_openapi():
@@ -846,13 +846,22 @@ async def test_agent_stream_persists_cancelled_terminal_and_safe_model_state(
         await consumer
 
     detail = await store.get_conversation(turn["conversation_id"])
+    assert all(event["type"] != "model_state" for event in detail["history"])
     cancelled = [event for event in detail["history"] if event["type"] == "cancelled"]
     assert len(cancelled) == 1
     assert cancelled[0]["turn_id"] != turn["turn_id"]
-    safe_snapshots = [
-        event for event in detail["history"]
-        if event["turn_id"] == cancelled[0]["turn_id"] and event["type"] == "model_state"
-    ]
+    from sqlalchemy import select
+
+    async with conversation_db() as session:
+        safe_snapshots = (
+            await session.execute(
+                select(AgentConversationEvent).where(
+                    AgentConversationEvent.conversation_id == turn["conversation_id"],
+                    AgentConversationEvent.turn_id == cancelled[0]["turn_id"],
+                    AgentConversationEvent.event_type == "model_state",
+                )
+            )
+        ).scalars().all()
     assert len(safe_snapshots) == 1
     model_state = await store.get_model_state(turn["conversation_id"])
     assert len(model_state["messages"]) == 1

@@ -17,7 +17,7 @@ from weakref import WeakValueDictionary
 
 import httpx
 from loguru import logger
-from sqlalchemy import bindparam, func, or_, select, text, update
+from sqlalchemy import and_, bindparam, case, delete, func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -45,10 +45,15 @@ SUGGESTION_NEG_CACHE_MAX_SIZE = 1024
 SUGGESTION_EMPTY_CACHE_TTL_SEC = 60.0
 SUGGESTION_ERROR_CACHE_TTL_SEC = 15.0
 DEFAULT_TURN_LOCK_TTL_SECONDS = 60
+LEGACY_MIGRATION_BATCH_SIZE = 200
+DEFAULT_CONVERSATION_DETAIL_LIMIT = 200
+MAX_CONVERSATION_DETAIL_LIMIT = 500
 INSTANCE_ID = f"{socket.gethostname()}:{os.getpid()}:{uuid4().hex[:8]}"
 _THINK_BLOCK_RE = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
 _CONVERSATION_TURN_LOCKS: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 _CONVERSATION_TURN_LOCKS_GUARD = asyncio.Lock()
+# Bug 52：本进程活跃租约登记表（cid -> (turn_id, monotonic_expires_at)），供清理任务双保险复核
+_LOCAL_ACTIVE_LEASES: dict[str, tuple[str, float]] = {}
 # Bug 51：追问生成进程内 single-flight 合并表（key=(conversation_id, turn_id)）
 _SUGGESTION_INFLIGHT: WeakValueDictionary[tuple[str, str], asyncio.Task[dict[str, Any] | None]] = (
     WeakValueDictionary()
@@ -147,6 +152,46 @@ async def count_active_sessions() -> int:
         return int(count or 0)
 
 
+def register_local_active_lease(
+    conversation_id: str,
+    turn_id: str,
+    ttl_seconds: int,
+) -> None:
+    """登记本进程持有的活跃租约（带单调时钟过期兜底，防泄漏）。"""
+    cid = normalize_conversation_id(conversation_id)
+    tid = str(turn_id).strip()
+    _LOCAL_ACTIVE_LEASES[cid] = (tid, time.monotonic() + max(1, int(ttl_seconds)))
+
+
+def unregister_local_active_lease(
+    conversation_id: str,
+    turn_id: str | None = None,
+) -> None:
+    """注销本进程活跃租约（若指定 turn_id 则按 fencing 匹配）。"""
+    cid = normalize_conversation_id(conversation_id)
+    entry = _LOCAL_ACTIVE_LEASES.get(cid)
+    if entry is None:
+        return
+    if turn_id is None or entry[0] == str(turn_id).strip():
+        _LOCAL_ACTIVE_LEASES.pop(cid, None)
+
+
+def get_active_local_conversation_ids() -> set[str]:
+    """返回本进程当前持有的活跃会话 ID 集合（内存锁 + 未过期租约双保险）。"""
+    now_mono = time.monotonic()
+    active_ids = {
+        cid
+        for cid, lock in list(_CONVERSATION_TURN_LOCKS.items())
+        if lock.locked()
+    }
+    for cid, (_tid, expires_at) in list(_LOCAL_ACTIVE_LEASES.items()):
+        if expires_at > now_mono:
+            active_ids.add(cid)
+        else:
+            _LOCAL_ACTIVE_LEASES.pop(cid, None)
+    return active_ids
+
+
 async def try_acquire_turn_lease(
     conversation_id: str,
     turn_id: str,
@@ -177,7 +222,10 @@ async def try_acquire_turn_lease(
         )
         result = await session.execute(stmt)
         await session.commit()
-        return bool((result.rowcount or 0) > 0)
+        acquired = bool((result.rowcount or 0) > 0)
+        if acquired:
+            register_local_active_lease(cid, tid, ttl)
+        return acquired
 
 
 async def renew_turn_lease(
@@ -203,7 +251,12 @@ async def renew_turn_lease(
         )
         result = await session.execute(stmt)
         await session.commit()
-        return bool((result.rowcount or 0) > 0)
+        renewed = bool((result.rowcount or 0) > 0)
+        if renewed:
+            register_local_active_lease(cid, tid, ttl)
+        else:
+            unregister_local_active_lease(cid, tid)
+        return renewed
 
 
 async def release_turn_lease(conversation_id: str, turn_id: str) -> bool:
@@ -225,6 +278,7 @@ async def release_turn_lease(conversation_id: str, turn_id: str) -> bool:
         )
         result = await session.execute(stmt)
         await session.commit()
+        unregister_local_active_lease(cid, tid)
         return bool((result.rowcount or 0) > 0)
 
 
@@ -287,76 +341,92 @@ async def _has_legacy_migration_events(
 
 
 async def migrate_legacy_agent_conversations(session: AsyncSession) -> int:
-    """将旧会话消息及其引用、用量快照幂等迁移为事件。"""
+    """按主键游标 LIMIT 200 分批幂等迁移旧会话消息及其引用、用量快照。"""
     dialect = _session_dialect_name(session)
-    stmt = select(AgentConversation)
-    if dialect == "mysql":
-        stmt = (
-            stmt.where(
-                or_(
-                    func.json_length(AgentConversation.messages) > 0,
-                    func.json_length(AgentConversation.file_ids) > 0,
-                    AgentConversation.context_usage.is_not(None),
-                )
-            )
-            .execution_options(populate_existing=True)
-            .with_for_update()
-        )
-    rows = (await session.execute(stmt)).scalars().all()
     migrated = 0
-    dirty = False
-    for row in rows:
-        messages = row.messages or []
-        file_ids = row.file_ids or []
-        context_usage = row.context_usage
-        if not messages and not file_ids and not context_usage:
-            continue
+    last_id: str | None = None
 
-        if await _has_legacy_migration_events(session, row.conversation_id):
-            # 已写入过迁移事件（例如前次清理旧列前中断），仅清理旧字段不重复追加事件
+    while True:
+        stmt = (
+            select(AgentConversation)
+            .order_by(AgentConversation.conversation_id)
+            .limit(LEGACY_MIGRATION_BATCH_SIZE)
+        )
+        if last_id is not None:
+            stmt = stmt.where(AgentConversation.conversation_id > last_id)
+        if dialect == "mysql":
+            stmt = (
+                stmt.where(
+                    or_(
+                        func.json_length(AgentConversation.messages) > 0,
+                        func.json_length(AgentConversation.file_ids) > 0,
+                        AgentConversation.context_usage.is_not(None),
+                    )
+                )
+                .execution_options(populate_existing=True)
+                .with_for_update()
+            )
+        rows = (await session.execute(stmt)).scalars().all()
+        if not rows:
+            break
+        last_id = rows[-1].conversation_id
+
+        dirty = False
+        for row in rows:
+            messages = row.messages or []
+            file_ids = row.file_ids or []
+            context_usage = row.context_usage
+            if not messages and not file_ids and not context_usage:
+                continue
+
+            if await _has_legacy_migration_events(session, row.conversation_id):
+                # 已写入过迁移事件（例如前次清理旧列前中断），仅清理旧字段不重复追加事件
+                row.messages = []
+                row.file_ids = []
+                row.context_usage = None
+                dirty = True
+                continue
+
+            legacy_turn = 0
+            turn_id = f"legacy-{legacy_turn}"
+            for message in messages:
+                if message.get("role") == "user":
+                    legacy_turn += 1
+                    turn_id = f"legacy-{legacy_turn}"
+                session.add(AgentConversationEvent(
+                    conversation_id=row.conversation_id,
+                    turn_id=turn_id,
+                    event_type="message",
+                    payload={**message, "source": "legacy_migration"},
+                    created_at=row.created_at,
+                ))
+            if file_ids:
+                session.add(AgentConversationEvent(
+                    conversation_id=row.conversation_id,
+                    turn_id="legacy-references",
+                    event_type="file_references",
+                    payload={"file_ids": file_ids, "source": "legacy_migration"},
+                    created_at=row.created_at,
+                ))
+            if context_usage:
+                session.add(AgentConversationEvent(
+                    conversation_id=row.conversation_id,
+                    turn_id="legacy-context",
+                    event_type="context_usage",
+                    payload={"usage": context_usage, "source": "legacy_migration"},
+                    created_at=row.created_at,
+                ))
             row.messages = []
             row.file_ids = []
             row.context_usage = None
+            migrated += 1
             dirty = True
-            continue
 
-        legacy_turn = 0
-        turn_id = f"legacy-{legacy_turn}"
-        for message in messages:
-            if message.get("role") == "user":
-                legacy_turn += 1
-                turn_id = f"legacy-{legacy_turn}"
-            session.add(AgentConversationEvent(
-                conversation_id=row.conversation_id,
-                turn_id=turn_id,
-                event_type="message",
-                payload={**message, "source": "legacy_migration"},
-                created_at=row.created_at,
-            ))
-        if file_ids:
-            session.add(AgentConversationEvent(
-                conversation_id=row.conversation_id,
-                turn_id="legacy-references",
-                event_type="file_references",
-                payload={"file_ids": file_ids, "source": "legacy_migration"},
-                created_at=row.created_at,
-            ))
-        if context_usage:
-            session.add(AgentConversationEvent(
-                conversation_id=row.conversation_id,
-                turn_id="legacy-context",
-                event_type="context_usage",
-                payload={"usage": context_usage, "source": "legacy_migration"},
-                created_at=row.created_at,
-            ))
-        row.messages = []
-        row.file_ids = []
-        row.context_usage = None
-        migrated += 1
-        dirty = True
+        if dirty:
+            await session.commit()
+        if len(rows) < LEGACY_MIGRATION_BATCH_SIZE:
+            break
 
-    if dirty:
-        await session.commit()
     return migrated
 
 
@@ -475,6 +545,10 @@ async def begin_turn(
         if generate_title:
             row.title_generation_count = question_count
         await session.commit()
+        if not conversation_id and lease_owner is not None:
+            register_local_active_lease(
+                cid, resolved_turn_id, resolve_turn_lock_ttl(lease_ttl_seconds)
+            )
         return {
             **_conversation_payload(row),
             "turn_id": resolved_turn_id,
@@ -531,10 +605,28 @@ async def append_event(
         try:
             if hasattr(session, "flush"):
                 await session.flush()
+                if event_type == "model_state" and event.event_id is not None:
+                    # Bug 52：同事务清理同会话更早的 model_state，仅保留最新 1 份快照
+                    await session.execute(
+                        delete(AgentConversationEvent).where(
+                            AgentConversationEvent.conversation_id == cid,
+                            AgentConversationEvent.event_type == "model_state",
+                            AgentConversationEvent.event_id < event.event_id,
+                        )
+                    )
                 result = _event_payload(event)
                 await session.commit()
             else:
                 await session.commit()
+                if event_type == "model_state" and event.event_id is not None:
+                    await session.execute(
+                        delete(AgentConversationEvent).where(
+                            AgentConversationEvent.conversation_id == cid,
+                            AgentConversationEvent.event_type == "model_state",
+                            AgentConversationEvent.event_id < event.event_id,
+                        )
+                    )
+                    await session.commit()
                 result = _event_payload(event)
         except IntegrityError as exc:
             if hasattr(session, "rollback"):
@@ -571,10 +663,37 @@ async def append_events_batch(
         try:
             if hasattr(session, "flush"):
                 await session.flush()
+                state_ids = [
+                    row.event_id
+                    for row in rows
+                    if row.event_type == "model_state" and row.event_id is not None
+                ]
+                if state_ids:
+                    await session.execute(
+                        delete(AgentConversationEvent).where(
+                            AgentConversationEvent.conversation_id == cid,
+                            AgentConversationEvent.event_type == "model_state",
+                            AgentConversationEvent.event_id < max(state_ids),
+                        )
+                    )
                 results = [_event_payload(row) for row in rows]
                 await session.commit()
             else:
                 await session.commit()
+                state_ids = [
+                    row.event_id
+                    for row in rows
+                    if row.event_type == "model_state" and row.event_id is not None
+                ]
+                if state_ids:
+                    await session.execute(
+                        delete(AgentConversationEvent).where(
+                            AgentConversationEvent.conversation_id == cid,
+                            AgentConversationEvent.event_type == "model_state",
+                            AgentConversationEvent.event_id < max(state_ids),
+                        )
+                    )
+                    await session.commit()
                 results = [_event_payload(row) for row in rows]
         except IntegrityError as exc:
             if hasattr(session, "rollback"):
@@ -747,19 +866,38 @@ async def list_conversations(page: int, page_size: int) -> dict[str, Any]:
     }
 
 
-async def get_conversation(conversation_id: str) -> dict[str, Any] | None:
+async def get_conversation(
+    conversation_id: str,
+    *,
+    before_event_id: int | None = None,
+    limit: int | None = None,
+) -> dict[str, Any] | None:
+    """读取会话详情（默认过滤 model_state，支持 before_event_id/limit 游标分页）。"""
     cid = normalize_conversation_id(conversation_id)
+    effective_limit = (
+        DEFAULT_CONVERSATION_DETAIL_LIMIT
+        if limit is None
+        else max(1, min(int(limit), MAX_CONVERSATION_DETAIL_LIMIT))
+    )
     async with get_session_factory()() as session:
         row = await session.get(AgentConversation, cid)
         if row is None:
             return None
-        events = (
-            await session.execute(
-                select(AgentConversationEvent)
-                .where(AgentConversationEvent.conversation_id == cid)
-                .order_by(AgentConversationEvent.event_id)
-            )
-        ).scalars().all()
+        stmt = select(AgentConversationEvent).where(
+            AgentConversationEvent.conversation_id == cid,
+            AgentConversationEvent.event_type != "model_state",
+        )
+        if before_event_id is not None:
+            stmt = stmt.where(AgentConversationEvent.event_id < int(before_event_id))
+        stmt = stmt.order_by(AgentConversationEvent.event_id.desc()).limit(
+            effective_limit + 1
+        )
+        fetched = (await session.execute(stmt)).scalars().all()
+
+    has_more = len(fetched) > effective_limit
+    # 倒序取一页后反转为正序，保持时间线渲染顺序不变
+    events = list(reversed(fetched[:effective_limit]))
+    next_cursor = events[0].event_id if has_more and events else None
 
     file_refs: dict[str, dict[str, str]] = {}
     for event in events:
@@ -789,7 +927,46 @@ async def get_conversation(conversation_id: str) -> dict[str, Any] | None:
         **_conversation_payload(row),
         "history": [_event_payload(event) for event in events],
         "files": list(file_refs.values()),
+        "next_cursor": next_cursor,
+        "has_more": has_more,
     }
+
+
+async def delete_conversation(conversation_id: str) -> str:
+    """锁父行检查租约后级联删除会话（返回 deleted / not_found / busy）。"""
+    cid = normalize_conversation_id(conversation_id)
+    async with get_session_factory()() as session:
+        now_expr = _build_now_expr(session)
+        lease_active_expr = case(
+            (
+                and_(
+                    AgentConversation.turn_lock_expires_at.is_not(None),
+                    AgentConversation.turn_lock_expires_at > now_expr,
+                ),
+                1,
+            ),
+            else_=0,
+        ).label("lease_active")
+        stmt = select(
+            AgentConversation.conversation_id,
+            lease_active_expr,
+        ).where(AgentConversation.conversation_id == cid)
+        if _session_dialect_name(session) != "sqlite":
+            stmt = stmt.with_for_update()
+        row = (await session.execute(stmt)).one_or_none()
+        if row is None:
+            if hasattr(session, "rollback"):
+                await session.rollback()
+            return "not_found"
+        if bool(row.lease_active) or cid in get_active_local_conversation_ids():
+            if hasattr(session, "rollback"):
+                await session.rollback()
+            return "busy"
+        await session.execute(
+            delete(AgentConversation).where(AgentConversation.conversation_id == cid)
+        )
+        await session.commit()
+        return "deleted"
 
 
 def _clean_title(value: str) -> str:
@@ -1349,41 +1526,119 @@ async def generate_follow_up_questions(
 ) -> dict[str, Any] | None:
     """为已完成的研究轮次生成并持久化推荐追问；支持 single-flight 合并与区分原因的有界负缓存。"""
     cid = normalize_conversation_id(conversation_id)
+    target_turn_id = (turn_id or "").strip() or None
     async with get_session_factory()() as session:
         row = await session.get(AgentConversation, cid)
         if row is None:
             return None
-        events = (
+        if target_turn_id is None:
+            # 走 idx_ace_conv_type_event 倒序取最近完成的轮次
+            target_turn_id = await session.scalar(
+                select(AgentConversationEvent.turn_id)
+                .where(
+                    AgentConversationEvent.conversation_id == cid,
+                    AgentConversationEvent.event_type == "done",
+                )
+                .order_by(AgentConversationEvent.event_id.desc())
+                .limit(1)
+            )
+            if not target_turn_id:
+                return {"turn_id": None, "questions": []}
+
+        # 走 idx_ace_conv_turn_type 精准确认目标轮次已完成
+        has_done = await session.scalar(
+            select(AgentConversationEvent.event_id)
+            .where(
+                AgentConversationEvent.conversation_id == cid,
+                AgentConversationEvent.turn_id == target_turn_id,
+                AgentConversationEvent.event_type == "done",
+            )
+            .limit(1)
+        )
+        if has_done is None:
+            return {"turn_id": target_turn_id, "questions": []}
+
+        existing_suggestion = (
             await session.execute(
                 select(AgentConversationEvent)
-                .where(AgentConversationEvent.conversation_id == cid)
+                .where(
+                    AgentConversationEvent.conversation_id == cid,
+                    AgentConversationEvent.turn_id == target_turn_id,
+                    AgentConversationEvent.event_type == "suggested_questions",
+                )
+                .order_by(AgentConversationEvent.event_id.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if existing_suggestion is not None:
+            payload = (
+                existing_suggestion.payload
+                if isinstance(existing_suggestion.payload, dict)
+                else {}
+            )
+            saved = payload.get("questions")
+            if isinstance(saved, list):
+                cleaned = [
+                    str(item).strip()
+                    for item in saved
+                    if isinstance(item, str) and item.strip()
+                ]
+                _SUGGESTION_NEG_CACHE.pop((cid, target_turn_id), None)
+                return {
+                    "turn_id": target_turn_id,
+                    "questions": cleaned[:MAX_FOLLOW_UP_QUESTIONS],
+                }
+
+        # 仅加载目标轮次所需事件（走 idx_ace_conv_turn_type），不再拉取全会话历史
+        turn_events = (
+            await session.execute(
+                select(AgentConversationEvent)
+                .where(
+                    AgentConversationEvent.conversation_id == cid,
+                    AgentConversationEvent.turn_id == target_turn_id,
+                    AgentConversationEvent.event_type.in_(
+                        ("message", "tool_call_delta", "tool_call", "token", "model_state")
+                    ),
+                )
                 .order_by(AgentConversationEvent.event_id)
             )
         ).scalars().all()
 
-    target_turn_id = (turn_id or "").strip() or None
-    if target_turn_id is None:
-        for event in reversed(events):
-            if event.event_type == "done":
-                target_turn_id = event.turn_id
-                break
-    if not target_turn_id:
-        return {"turn_id": None, "questions": []}
+        # 走 idx_ace_conv_type_event 补齐跨轮次已激活技能元数据
+        skill_events = (
+            await session.execute(
+                select(AgentConversationEvent)
+                .where(
+                    AgentConversationEvent.conversation_id == cid,
+                    AgentConversationEvent.event_type == "skill_activated",
+                )
+                .order_by(AgentConversationEvent.event_id)
+            )
+        ).scalars().all()
+        latest_state = None
+        if not any(event.event_type == "model_state" for event in turn_events):
+            latest_state = (
+                await session.execute(
+                    select(AgentConversationEvent)
+                    .where(
+                        AgentConversationEvent.conversation_id == cid,
+                        AgentConversationEvent.event_type == "model_state",
+                    )
+                    .order_by(AgentConversationEvent.event_id.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
 
-    turn_events = [event for event in events if event.turn_id == target_turn_id]
-    if not any(event.event_type == "done" for event in turn_events):
-        return {"turn_id": target_turn_id, "questions": []}
+    merged_by_id = {event.event_id: event for event in turn_events}
+    for event in skill_events:
+        merged_by_id.setdefault(event.event_id, event)
+    if latest_state is not None:
+        merged_by_id.setdefault(latest_state.event_id, latest_state)
+    context_events = sorted(merged_by_id.values(), key=lambda ev: ev.event_id or 0)
 
-    for event in reversed(turn_events):
-        if event.event_type == "suggested_questions":
-            payload = event.payload if isinstance(event.payload, dict) else {}
-            saved = payload.get("questions")
-            if isinstance(saved, list):
-                cleaned = [str(item).strip() for item in saved if isinstance(item, str) and item.strip()]
-                _SUGGESTION_NEG_CACHE.pop((cid, target_turn_id), None)
-                return {"turn_id": target_turn_id, "questions": cleaned[:MAX_FOLLOW_UP_QUESTIONS]}
-
-    question, answer, file_names, active_skills = _extract_turn_context(events, target_turn_id)
+    question, answer, file_names, active_skills = _extract_turn_context(
+        context_events, target_turn_id
+    )
     if not answer.strip():
         return {"turn_id": target_turn_id, "questions": []}
 

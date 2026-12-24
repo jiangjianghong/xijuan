@@ -6,7 +6,7 @@ import asyncio
 from datetime import datetime, timedelta
 
 import pytest
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import Session
 
 from model.tables import (
@@ -19,6 +19,13 @@ from model.tables import (
 @pytest.fixture
 def retention_db(monkeypatch):
     engine = create_engine("sqlite://")
+
+    @event.listens_for(engine, "connect")
+    def _enable_sqlite_fk(dbapi_conn, _conn_record):
+        cursor = dbapi_conn.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
     AgentConversation.__table__.create(engine)
     AgentConversationEvent.__table__.create(engine)
     AgentConversationAttachment.__table__.create(engine)
@@ -36,6 +43,9 @@ def retention_db(monkeypatch):
 
         async def commit(self):
             self.session.commit()
+
+        async def rollback(self):
+            self.session.rollback()
 
     from service import agent_conversation_retention_service as retention
 

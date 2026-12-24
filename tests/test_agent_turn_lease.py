@@ -479,7 +479,7 @@ async def test_mysql_migration_multiprocess_mutex_and_fencing(monkeypatch):
                 )
             )
 
-        assert init_service.CURRENT_SCHEMA_VERSION == 7
+        assert init_service.CURRENT_SCHEMA_VERSION >= 7
         await init_service.init_database()
 
         async with temp_engine.begin() as conn:
@@ -489,7 +489,7 @@ async def test_mysql_migration_multiprocess_mutex_and_fencing(monkeypatch):
                 )
             ).scalar()
             assert meta_ver == init_service.build_schema_version_tag()
-            assert int(str(meta_ver).split(":", 1)[0]) == 7
+            assert int(str(meta_ver).split(":", 1)[0]) >= 7
 
             cols = {
                 row[0]

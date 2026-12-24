@@ -82,6 +82,7 @@ class AgentConversation(Base):
 
     __table_args__ = (
         Index("ix_agent_conv_lock_exp", "turn_lock_expires_at"),
+        Index("idx_ac_updated_created_id", "updated_at", "created_at", "conversation_id"),
     )
 
 
@@ -104,6 +105,8 @@ class AgentConversationEvent(Base):
 
     __table_args__ = (
         Index("ix_agent_conversation_event_order", "conversation_id", "event_id"),
+        Index("idx_ace_conv_type_event", "conversation_id", "event_type", "event_id"),
+        Index("idx_ace_conv_turn_type", "conversation_id", "turn_id", "event_type"),
     )
 
 
