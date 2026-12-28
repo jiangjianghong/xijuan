@@ -314,7 +314,7 @@ async def test_file_parse_stream_uses_at_most_one_connection_per_request(
         yield
 
     @asynccontextmanager
-    async def _track(log_id, file_id, session):
+    async def _track(log_id, file_id, session, **kwargs):
         yield
 
     async def _noop(*args, **kwargs):
