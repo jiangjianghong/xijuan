@@ -17,7 +17,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from model.database import get_session_factory
 from model.tables import File, FileContent
 from service.lease_service import (
+    POLLER_LEASE_PREFIX,
     build_lease_expiry_expr,
+    build_poller_lease_owner,
     resolve_lease_ttl,
 )
 from service.mineru_client import (
@@ -76,7 +78,7 @@ _MINERU_TASK_ID_RETRY_DELAYS = (0.5, 1.0, 2.0)
 _MINERU_TASK_ID_MAX_LEN = 128
 _MYSQL_CONNECTION_ERROR_CODES = {2006, 2013, 2055}
 _ACTIVE_REMOTE_SUBSTAGES = ("submitting", "remote_polling", "fetching")
-_POLLER_LEASE_OWNER = "mineru-poller"
+_POLLER_LEASE_OWNER = POLLER_LEASE_PREFIX
 _UNSET = object()
 _submit_gate_lock = asyncio.Lock()
 
@@ -229,7 +231,7 @@ async def _persist_mineru_task_state(
             async with get_session_factory()() as s:
                 row_values = dict(values)
                 if assign_poller_lease:
-                    row_values["lease_owner"] = _POLLER_LEASE_OWNER
+                    row_values["lease_owner"] = build_poller_lease_owner()
                     row_values["lease_expires_at"] = build_lease_expiry_expr(
                         s, resolve_lease_ttl()
                     )

@@ -1029,3 +1029,194 @@ async def test_poller_terminal_failure_finalizes_invocation_log_and_pushes_callb
         assert log_row.status == "failed"
         assert log_row.finished_at is not None
         assert "remote boom" in (log_row.error or "")
+
+
+@pytest.mark.asyncio
+async def test_poller_submitter_affinity_blocks_other_live_instance_and_fails_over_on_expiry(
+    isolated_mysql_db, monkeypatch
+):
+    """提交实例存活持租约时其他实例不得扫描/抢单；租约过期后允许其他实例接管完成。"""
+    sf, cfg, _ = isolated_mysql_db
+    file_id = "affinity-1"
+
+    async def fake_post(url, files=None, data=None, timeout=None):
+        return _MockResponse(200, {"task_id": "task-affinity-1"})
+
+    _install_mineru_client(monkeypatch, fake_post)
+    monkeypatch.setattr(
+        parse_service,
+        "get_file_type_runtime_config",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                type_id="default", max_parse_pages=None, default_parser="mineru"
+            )
+        ),
+    )
+
+    async with sf() as s:
+        s.add(
+            FileModel(
+                file_id=file_id,
+                type_id="default",
+                file_name="affinity.pdf",
+                progress="queued",
+                run_version=1,
+            )
+        )
+        await s.commit()
+
+    # 实例 A 提交任务 -> 写入实例亲和租约 mineru-poller:{INSTANCE_ID}
+    async with sf() as s:
+        res = await parse_service.parse_file(
+            "affinity.pdf", b"%PDF-aff", file_id, s, defer_remote_polling=True
+        )
+    assert isinstance(res, DeferredRemoteParsing)
+
+    async with sf() as s:
+        row = await s.get(FileModel, file_id)
+        assert row.lease_owner == f"mineru-poller:{lease_service.INSTANCE_ID}"
+        assert row.lease_expires_at is not None
+
+    poll_calls: list[str] = []
+
+    async def fake_get_should_not_run(url, timeout=None):
+        poll_calls.append(url)
+        return _MockResponse(200, {"status": "completed"})
+
+    # 实例 B 在实例 A 租约有效期内执行轮询：必须直接跳过，既不抢单也不打远端 MinerU
+    stats_b = await mineru_poller.poll_remote_parsing_once(
+        sf,
+        poll_client=_FakePollClient(fake_get_should_not_run),
+        owner_prefix="other-dev-machine",
+    )
+    assert stats_b["scanned"] == 0
+    assert stats_b["completed_claimed"] == 0
+    assert poll_calls == []
+
+    # 模拟实例 A 硬崩溃导致租约过期：先由实例 B 轮询到 active，租约自动收归实例 B 名下
+    async with sf() as s:
+        await s.execute(
+            text(
+                "UPDATE files SET lease_expires_at=DATE_SUB(NOW(), INTERVAL 10 SECOND) "
+                "WHERE file_id=:fid"
+            ),
+            {"fid": file_id},
+        )
+        await s.commit()
+
+    stats_failover_active = await mineru_poller.poll_remote_parsing_once(
+        sf,
+        poll_client=_FakePollClient(
+            lambda url, timeout=None: asyncio.sleep(
+                0, result=_MockResponse(200, {"status": "processing"})
+            )
+        ),
+        owner_prefix="other-dev-machine",
+    )
+    assert stats_failover_active["scanned"] == 1
+    assert stats_failover_active["active"] == 1
+    async with sf() as s:
+        row = await s.get(FileModel, file_id)
+        assert row.lease_owner == "mineru-poller:other-dev-machine"
+
+    # 随后远端完成，实例 B 成功抢占并完成推进
+    monkeypatch.setattr(
+        mineru_poller,
+        "fetch_async_result_once",
+        AsyncMock(return_value={"md_content": "# failover ok", "middle_json": "{}", "middle_json_obj": None}),
+    )
+    monkeypatch.setattr(pipeline_service, "parse_tables", AsyncMock(return_value=[]))
+    monkeypatch.setattr(pipeline_service, "save_tables", AsyncMock())
+    monkeypatch.setattr(pipeline_service, "chunk_content", AsyncMock(return_value=[]))
+    monkeypatch.setattr(pipeline_service, "save_chunks", AsyncMock())
+    monkeypatch.setattr(
+        pipeline_service,
+        "run_extraction",
+        AsyncMock(return_value={"total": 0, "succeeded": 0, "failed": 0, "results": []}),
+    )
+    monkeypatch.setattr(
+        pipeline_service,
+        "run_analysis",
+        AsyncMock(return_value={"total": 0, "succeeded": 0, "failed": 0, "results": []}),
+    )
+    monkeypatch.setattr(
+        pipeline_service,
+        "get_file_type_runtime_config",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                type_id="default", enable_embedding=False, max_parse_pages=None, default_parser="mineru"
+            )
+        ),
+    )
+
+    stats_done = await mineru_poller.poll_remote_parsing_once(
+        sf,
+        poll_client=_FakePollClient(
+            lambda url, timeout=None: asyncio.sleep(
+                0, result=_MockResponse(200, {"status": "completed"})
+            )
+        ),
+        owner_prefix="other-dev-machine",
+        spawn_resume=False,
+    )
+    assert stats_done["completed_claimed"] == 1
+    async with sf() as s:
+        assert (await s.get(FileModel, file_id)).progress == "complete"
+
+
+@pytest.mark.asyncio
+async def test_graceful_shutdown_downgrades_owned_polling_lease_for_immediate_restart_pickup(
+    isolated_mysql_db,
+):
+    """优雅停机降级本实例亲和租约回公共标识后，新进程无需等待 TTL 即可立即接管。"""
+    sf, cfg, _ = isolated_mysql_db
+    fp = compute_mineru_task_fingerprint(cfg.mineru.base_url, cfg.mineru.backend, None)
+    file_id = "graceful-handoff-1"
+
+    async with sf() as s:
+        s.add(
+            FileModel(
+                file_id=file_id,
+                type_id="default",
+                file_name="restart.pdf",
+                progress="parsing",
+                parsing_substage="remote_polling",
+                mineru_task_id="task-restart-1",
+                mineru_task_fingerprint=fp,
+                run_version=1,
+                lease_owner="mineru-poller:inst-A",
+                lease_expires_at=datetime.now() + timedelta(seconds=60),
+            )
+        )
+        await s.commit()
+
+    # 优雅停机前，新进程无法抢占
+    stats_before = await mineru_poller.poll_remote_parsing_once(
+        sf,
+        poll_client=_FakePollClient(
+            lambda url, timeout=None: asyncio.sleep(0, result=_MockResponse(200, {"status": "processing"}))
+        ),
+        owner_prefix="inst-A-new",
+    )
+    assert stats_before["scanned"] == 0
+
+    # 执行优雅停机降级
+    downgraded = await mineru_poller._release_owned_remote_polling_leases(
+        sf, effective_instance="inst-A"
+    )
+    assert downgraded == 1
+    async with sf() as s:
+        assert (await s.get(FileModel, file_id)).lease_owner == "mineru-poller"
+
+    # 新进程无需等待 TTL 首轮即可无缝接管并收归新实例名下
+    stats_after = await mineru_poller.poll_remote_parsing_once(
+        sf,
+        poll_client=_FakePollClient(
+            lambda url, timeout=None: asyncio.sleep(0, result=_MockResponse(200, {"status": "processing"}))
+        ),
+        owner_prefix="inst-A-new",
+    )
+    assert stats_after["scanned"] == 1
+    assert stats_after["active"] == 1
+    async with sf() as s:
+        assert (await s.get(FileModel, file_id)).lease_owner == "mineru-poller:inst-A-new"

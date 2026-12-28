@@ -854,6 +854,7 @@ async def test_mineru_poller_fetching_queue_wait_keeps_lease_alive_and_preserves
     ("new_owner", "new_substage", "new_run_version", "should_cancel"),
     [
         ("mineru-poller", "remote_polling", 1, False),
+        ("mineru-poller:inst-A", "remote_polling", 1, False),
         ("inst-b:fetch:12345678", "fetching", 1, False),
         ("mineru-poller", "remote_polling", 2, True),
         (None, None, 1, True),

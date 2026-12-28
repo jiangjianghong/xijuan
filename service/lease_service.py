@@ -26,6 +26,25 @@ from utils.config import get_config
 
 
 INSTANCE_ID = f"{socket.gethostname()}:{os.getpid()}:{uuid4().hex[:8]}"
+POLLER_LEASE_PREFIX = "mineru-poller"
+
+
+def build_poller_lease_owner(instance_id: str | None = None) -> str:
+    """构造绑定提交实例亲和性的远端轮询租约持有者标识（最长 128 字符）。"""
+    inst = (instance_id if instance_id is not None else INSTANCE_ID).strip()
+    if not inst or inst == POLLER_LEASE_PREFIX:
+        return POLLER_LEASE_PREFIX
+    if inst.startswith(f"{POLLER_LEASE_PREFIX}:"):
+        return inst[:128]
+    return f"{POLLER_LEASE_PREFIX}:{inst}"[:128]
+
+
+def is_poller_lease_owner(owner: str | None) -> bool:
+    """判断租约持有者是否为后台 MinerU 轮询器（兼容公共标识与实例亲和标识）。"""
+    return isinstance(owner, str) and (
+        owner == POLLER_LEASE_PREFIX
+        or owner.startswith(f"{POLLER_LEASE_PREFIX}:")
+    )
 
 # 处理中状态 -> 对应失败状态
 _ING_TO_FAILED: dict[str, str] = {
@@ -213,7 +232,7 @@ async def _is_handed_off_to_poller(
     run_version: int | None = None,
 ) -> bool:
     """判断租约是否已正常移交给后台 MinerU 轮询器或拉取续接任务。"""
-    if owner == "mineru-poller" or ":fetch:" in owner:
+    if is_poller_lease_owner(owner) or ":fetch:" in owner:
         return False
     if not hasattr(session, "execute"):
         return False
@@ -232,7 +251,7 @@ async def _is_handed_off_to_poller(
     row_owner, row_substage, row_ver = row[0], row[1], row[2]
     if run_version is not None and (row_ver is None or int(row_ver) != int(run_version)):
         return False
-    if row_owner == "mineru-poller" and row_substage == "remote_polling":
+    if is_poller_lease_owner(row_owner) and row_substage == "remote_polling":
         return True
     if isinstance(row_owner, str) and ":fetch:" in row_owner and row_substage == "fetching":
         return True

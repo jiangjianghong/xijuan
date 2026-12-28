@@ -19,7 +19,7 @@ from uuid import uuid4
 
 import anyio
 from loguru import logger
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 
 from logs import log_context
 from model.database import get_session_factory
@@ -31,7 +31,10 @@ from service.invocation_log_service import (
 )
 from service.lease_service import (
     INSTANCE_ID,
+    POLLER_LEASE_PREFIX,
     build_lease_expiry_expr,
+    build_now_expr,
+    build_poller_lease_owner,
     heartbeat_loop,
     release_file_lease,
     resolve_lease_ttl,
@@ -291,25 +294,98 @@ def _on_resume_task_done(task: asyncio.Task[Any]) -> None:
         )
 
 
+def _build_poller_affinity_condition(session: Any, effective_instance: str) -> Any:
+    """仅允许扫描/接管：本实例亲和任务、无绑定公共任务或原实例租约已过期任务。"""
+    my_poller_owner = build_poller_lease_owner(effective_instance)
+    now_expr = build_now_expr(session)
+    return or_(
+        File.lease_owner.is_(None),
+        File.lease_owner == POLLER_LEASE_PREFIX,
+        File.lease_owner == my_poller_owner,
+        File.lease_owner == effective_instance,
+        File.lease_expires_at.is_(None),
+        File.lease_expires_at < now_expr,
+    )
+
+
 async def _refresh_remote_polling_lease(
     session_factory: Any,
     file_id: str,
     run_version: Optional[int],
-) -> None:
-    conditions = [
-        File.file_id == file_id,
-        File.progress == "parsing",
-        File.parsing_substage == "remote_polling",
-    ]
-    if run_version is not None:
-        conditions.append(File.run_version == int(run_version))
+    *,
+    effective_instance: Optional[str] = None,
+) -> bool:
+    inst = (effective_instance or INSTANCE_ID).strip()
+    my_poller_owner = build_poller_lease_owner(inst)
     async with session_factory() as s:
-        await s.execute(
+        conditions = [
+            File.file_id == file_id,
+            File.progress == "parsing",
+            File.parsing_substage == "remote_polling",
+            _build_poller_affinity_condition(s, inst),
+        ]
+        if run_version is not None:
+            conditions.append(File.run_version == int(run_version))
+        res = await s.execute(
             update(File)
             .where(*conditions)
-            .values(lease_expires_at=build_lease_expiry_expr(s, resolve_lease_ttl()))
+            .values(
+                lease_owner=my_poller_owner,
+                lease_expires_at=build_lease_expiry_expr(s, resolve_lease_ttl()),
+            )
         )
         await s.commit()
+        return bool((getattr(res, "rowcount", 0) or 0) > 0)
+
+
+async def _safe_refresh_polling_lease(
+    session_factory: Any,
+    file_id: str,
+    run_version: Optional[int],
+    effective_instance: str,
+) -> None:
+    try:
+        await _refresh_remote_polling_lease(
+            session_factory,
+            file_id,
+            run_version,
+            effective_instance=effective_instance,
+        )
+    except Exception as exc:
+        logger.warning(
+            "刷新 remote_polling 租约心跳失败: file_id={}, error={}",
+            file_id,
+            exc,
+        )
+
+
+async def _release_owned_remote_polling_leases(
+    session_factory: Any = None,
+    *,
+    effective_instance: Optional[str] = None,
+) -> int:
+    """优雅停机时将本实例亲和租约降级回公共标识，便于新进程首轮无缝接管。"""
+    sf = session_factory if session_factory is not None else get_session_factory()
+    my_poller_owner = build_poller_lease_owner(effective_instance or INSTANCE_ID)
+    async with sf() as s:
+        res = await s.execute(
+            update(File)
+            .where(
+                File.progress == "parsing",
+                File.parsing_substage == "remote_polling",
+                File.lease_owner == my_poller_owner,
+            )
+            .values(lease_owner=POLLER_LEASE_PREFIX)
+        )
+        await s.commit()
+        count = int(getattr(res, "rowcount", 0) or 0)
+    if count > 0:
+        logger.info(
+            "优雅停机已移交 remote_polling 轮询亲和租约: owner={}, count={}",
+            my_poller_owner,
+            count,
+        )
+    return count
 
 
 async def _claim_fetching_cas(
@@ -317,16 +393,20 @@ async def _claim_fetching_cas(
     file_id: str,
     run_version: Optional[int],
     claim_owner: str,
+    *,
+    effective_instance: Optional[str] = None,
 ) -> bool:
     """原子 CAS：`remote_polling` → `fetching`，防多 poller 重复拉取结果。"""
-    conditions = [
-        File.file_id == file_id,
-        File.progress == "parsing",
-        File.parsing_substage == "remote_polling",
-    ]
-    if run_version is not None:
-        conditions.append(File.run_version == int(run_version))
+    inst = (effective_instance or INSTANCE_ID).strip()
     async with session_factory() as s:
+        conditions = [
+            File.file_id == file_id,
+            File.progress == "parsing",
+            File.parsing_substage == "remote_polling",
+            _build_poller_affinity_condition(s, inst),
+        ]
+        if run_version is not None:
+            conditions.append(File.run_version == int(run_version))
         res = await s.execute(
             update(File)
             .where(*conditions)
@@ -556,6 +636,8 @@ async def poll_remote_parsing_once(
         "transient_error": 0,
     }
 
+    effective_instance = (owner_prefix or INSTANCE_ID).strip()
+
     async with sf() as s:
         rows = (
             await s.execute(
@@ -571,6 +653,7 @@ async def poll_remote_parsing_once(
                 .where(
                     File.progress == "parsing",
                     File.parsing_substage == "remote_polling",
+                    _build_poller_affinity_condition(s, effective_instance),
                 )
                 .order_by(File.updated_at.asc(), File.file_id.asc())
                 .limit(_POLL_BATCH_LIMIT)
@@ -620,6 +703,7 @@ async def poll_remote_parsing_once(
 
         track_key = (file_id, task_id)
         if time.monotonic() < _auth_backoff_until.get(track_key, 0.0):
+            await _safe_refresh_polling_lease(sf, file_id, run_version, effective_instance)
             stats["auth_error"] += 1
             return
 
@@ -633,18 +717,12 @@ async def poll_remote_parsing_once(
 
         if state == "active":
             _cleanup_task_tracking(file_id, task_id)
-            try:
-                await _refresh_remote_polling_lease(sf, file_id, run_version)
-            except Exception as exc:
-                logger.warning(
-                    "刷新 remote_polling 租约心跳失败: file_id={}, error={}",
-                    file_id,
-                    exc,
-                )
+            await _safe_refresh_polling_lease(sf, file_id, run_version, effective_instance)
             stats["active"] += 1
             return
 
         if state == "transient_error":
+            await _safe_refresh_polling_lease(sf, file_id, run_version, effective_instance)
             logger.warning(
                 "后台轮询 MinerU 状态瞬断（保留任务等待下轮）: file_id={}, task_id={}, detail={}",
                 file_id,
@@ -655,6 +733,7 @@ async def poll_remote_parsing_once(
             return
 
         if state == "auth_error":
+            await _safe_refresh_polling_lease(sf, file_id, run_version, effective_instance)
             _auth_backoff_until[track_key] = time.monotonic() + _AUTH_BACKOFF_SECONDS
             logger.warning(
                 "后台轮询 MinerU 鉴权失败，保留 mineru_task_id 并退避 {}s: "
@@ -680,6 +759,8 @@ async def poll_remote_parsing_once(
                 raw_status,
             )
             stats["unknown"] += 1
+            if count < _MAX_UNKNOWN_STATES:
+                await _safe_refresh_polling_lease(sf, file_id, run_version, effective_instance)
             if count >= _MAX_UNKNOWN_STATES:
                 _cleanup_task_tracking(file_id, task_id)
                 err = MineruUnknownStateError(
@@ -740,8 +821,14 @@ async def poll_remote_parsing_once(
 
         if state == "completed":
             _cleanup_task_tracking(file_id, task_id)
-            claim_owner = f"{owner_prefix or INSTANCE_ID}:fetch:{uuid4().hex[:8]}"
-            claimed = await _claim_fetching_cas(sf, file_id, run_version, claim_owner)
+            claim_owner = f"{effective_instance}:fetch:{uuid4().hex[:8]}"
+            claimed = await _claim_fetching_cas(
+                sf,
+                file_id,
+                run_version,
+                claim_owner,
+                effective_instance=effective_instance,
+            )
             if not claimed:
                 stats["completed_missed"] += 1
                 return
@@ -801,3 +888,8 @@ async def mineru_poller_loop() -> None:
         if pending:
             with anyio.move_on_after(_RESUME_SHUTDOWN_TIMEOUT, shield=True):
                 await asyncio.gather(*pending, return_exceptions=True)
+        with anyio.move_on_after(3.0, shield=True):
+            try:
+                await _release_owned_remote_polling_leases()
+            except Exception as exc:
+                logger.warning("优雅停机移交 remote_polling 租约失败: {}", format_exception(exc))
