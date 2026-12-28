@@ -503,7 +503,8 @@ async def test_file_parse_and_retry_parsing_parser_api(client: AsyncClient, monk
     async def noop_retry(*args, **kwargs):
         return None
 
-    monkeypatch.setattr(file_router_mod, "_run_pipeline_background", noop_pipeline)
+    monkeypatch.setattr(file_router_mod, "run_pipeline", noop_pipeline)
+    monkeypatch.setattr(pipeline_service, "run_pipeline", noop_pipeline)
     monkeypatch.setattr(file_router_mod, "run_from_stage", noop_retry)
     monkeypatch.setattr(pipeline_service, "run_from_stage", noop_retry)
 

@@ -199,16 +199,28 @@ async def _resume_after_remote_completion(
     hb_task: Optional[asyncio.Task[Any]] = None
     ambient = {"file_id": file_id, **({"file_name": effective_name} if effective_name else {})}
 
+    async def _keep_fetching_state(_fid: str) -> None:
+        return None
+
     try:
         with log_context(file_id=file_id, type_id=effective_type), limiter_context(**ambient):
-            async with pipeline_slot(file_id, file_name=effective_name):
+            if current_task is not None:
+                hb_task = asyncio.create_task(
+                    heartbeat_loop(
+                        file_id,
+                        current_task,
+                        owner=claim_owner,
+                        run_version=run_version,
+                    ),
+                    name=f"lease-hb-fetch-{file_id}",
+                )
+            async with pipeline_slot(
+                file_id,
+                file_name=effective_name,
+                mark_queued=_keep_fetching_state,
+            ):
                 async with session_factory() as session:
                     async with track_file_call(log_id, file_id, session):
-                        if current_task is not None:
-                            hb_task = asyncio.create_task(
-                                heartbeat_loop(file_id, current_task, owner=claim_owner),
-                                name=f"lease-hb-fetch-{file_id}",
-                            )
                         cfg = get_config().mineru
                         try:
                             result = await fetch_async_result_once(

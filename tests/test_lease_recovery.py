@@ -575,3 +575,345 @@ async def test_lease_reaper_loop_survives_exception(monkeypatch):
     with pytest.raises(asyncio.CancelledError):
         await lease_service.lease_reaper_loop()
     assert attempts == 2
+
+
+# ── 批量并发上传租约、MinerU 续接排队与移交回归测试 ──────────────
+
+
+@pytest.mark.asyncio
+async def test_batch_concurrent_uploads_exceeding_global_pipeline_never_falsely_reaped(
+    monkeypatch, tmp_path
+):
+    """批量上传数量超过 global_pipeline 且排队/解析耗时超过 TTL 时，不得被误判租约过期。"""
+    import importlib
+    import io
+    from fastapi import BackgroundTasks
+    from starlette.datastructures import UploadFile
+    import model.database as db_mod
+    from model.tables import DocType
+    from service import invocation_log_service, stage_status
+    from utils import vl_client
+    from utils.concurrency import clear_limiters
+
+    file_router = importlib.import_module("blue_print.file_router")
+
+    async with _isolated_mysql_session_factory(monkeypatch) as factory:
+        cfg = deepcopy(get_config())
+        cfg.concurrency.global_pipeline = 2
+        cfg.server.lease_ttl_seconds = 2
+
+        monkeypatch.setattr(db_mod, "get_session_factory", lambda: factory)
+        monkeypatch.setattr(file_router, "get_session_factory", lambda: factory)
+        monkeypatch.setattr(stage_status, "get_session_factory", lambda: factory)
+        monkeypatch.setattr(
+            invocation_log_service, "get_session_factory", lambda: factory
+        )
+        monkeypatch.setattr(pipeline_gate, "get_config", lambda: cfg)
+        monkeypatch.setattr(file_router, "get_config", lambda: cfg)
+        monkeypatch.setattr(lease_service, "get_config", lambda: cfg)
+        monkeypatch.setattr(lease_service, "resolve_lease_ttl", lambda ttl_seconds=None: 2)
+        monkeypatch.setattr(file_router, "resolve_lease_ttl", lambda ttl_seconds=None: 2)
+        monkeypatch.setattr(
+            lease_service,
+            "_resolve_heartbeat_interval",
+            lambda interval_seconds=None: 0.2,
+        )
+        monkeypatch.setattr(vl_client, "_get_pdf_storage_dir", lambda: tmp_path)
+        monkeypatch.setattr(file_router, "trigger_retention_check", lambda: None)
+
+        async def _empty_params(_type_id, _db):
+            return []
+
+        async def _fake_snapshot(_session, _type_id, field_versions=None, rule_versions=None):
+            return {"fields": [], "rules": []}
+
+        monkeypatch.setattr("service.type_param_store.load_type_param_defs", _empty_params)
+        monkeypatch.setattr(file_router, "resolve_file_config_snapshot", _fake_snapshot)
+
+        async def _slow_run_pipeline(
+            file_id, file_name, pdf_path, session, *, run_version=None, **kwargs
+        ):
+            assert run_version == 1
+            row = await session.get(File, file_id)
+            row.progress = "parsing"
+            row.error = None
+            await session.commit()
+            # 超过 2 秒租约 TTL，验证执行期持续续租
+            await asyncio.sleep(2.3)
+
+            row = await session.get(File, file_id)
+            row.progress = "tableing"
+            row.error = None
+            await session.commit()
+            await asyncio.sleep(0.15)
+
+            row = await session.get(File, file_id)
+            row.progress = "complete"
+            row.error = None
+            row.lease_owner = None
+            row.lease_expires_at = None
+            row.retry_from_stage = None
+            row.last_stable_progress = "complete"
+            await session.commit()
+
+        monkeypatch.setattr(file_router, "run_pipeline", _slow_run_pipeline)
+
+        async with factory() as s:
+            s.add(DocType(type_id="default", type_name="默认类型", enabled=1))
+            await s.commit()
+
+        clear_limiters()
+        file_ids: list[str] = []
+        bg_tasks: list[asyncio.Task] = []
+        observed_failures: list[tuple[str, str, str | None]] = []
+        reap_totals = {"ing_recovered": 0, "queued_retry_recovered": 0}
+        stop_reaper = asyncio.Event()
+
+        async def _reaper():
+            while not stop_reaper.is_set():
+                async with factory() as s:
+                    stats = await lease_service.reap_expired_leases(s)
+                    reap_totals["ing_recovered"] += stats["ing_recovered"]
+                    reap_totals["queued_retry_recovered"] += stats["queued_retry_recovered"]
+                    rows = (
+                        await s.execute(
+                            select(File.file_id, File.progress, File.error).where(
+                                File.file_id.in_(file_ids)
+                            )
+                        )
+                    ).all()
+                    for fid, prog, err in rows:
+                        if (isinstance(prog, str) and prog.endswith("_failed")) or (
+                            err and "租约过期或服务重启恢复" in err
+                        ):
+                            observed_failures.append((fid, prog, err))
+                await asyncio.sleep(0.25)
+
+        try:
+            for idx in range(4):
+                bg = BackgroundTasks()
+                upload = UploadFile(
+                    file=io.BytesIO(f"%PDF-1.4-{idx}".encode()),
+                    filename=f"batch_{idx}.pdf",
+                )
+                resp = await file_router.parse_file(
+                    background_tasks=bg,
+                    file=upload,
+                    mode="async",
+                    type_id="default",
+                    parser=None,
+                    callback_url=None,
+                    model_config_json=None,
+                    params=None,
+                    field_versions_json=None,
+                    rule_versions_json=None,
+                    request=None,
+                )
+                fid = resp.data["file_id"]
+                file_ids.append(fid)
+                assert len(bg.tasks) == 1
+                bg_tasks.append(asyncio.create_task(bg.tasks[0]()))
+
+            reaper_task = asyncio.create_task(_reaper())
+            await asyncio.wait_for(asyncio.gather(*bg_tasks), timeout=20.0)
+            stop_reaper.set()
+            await asyncio.wait_for(reaper_task, timeout=2.0)
+
+            assert observed_failures == [], f"不应出现短暂租约过期失败: {observed_failures}"
+            assert reap_totals == {"ing_recovered": 0, "queued_retry_recovered": 0}
+
+            async with factory() as s:
+                rows = (
+                    await s.execute(select(File).where(File.file_id.in_(file_ids)))
+                ).scalars().all()
+                assert len(rows) == 4
+                for row in rows:
+                    assert row.progress == "complete"
+                    assert row.error is None
+                    assert row.lease_owner is None
+                    assert row.lease_expires_at is None
+        finally:
+            stop_reaper.set()
+            for t in bg_tasks:
+                if not t.done():
+                    t.cancel()
+            clear_limiters()
+
+
+@pytest.mark.asyncio
+async def test_mineru_poller_fetching_queue_wait_keeps_lease_alive_and_preserves_parsing_state(
+    monkeypatch,
+):
+    """MinerU 远端完成切 fetching 后等待 pipeline_slot 超 TTL 时，持续续租且不回退 queued。"""
+    import model.database as db_mod
+    from service import mineru_poller
+    from utils.concurrency import clear_limiters, get_limiter
+
+    async with _isolated_mysql_session_factory(monkeypatch) as factory:
+        cfg = deepcopy(get_config())
+        cfg.concurrency.global_pipeline = 1
+        cfg.server.lease_ttl_seconds = 2
+
+        monkeypatch.setattr(db_mod, "get_session_factory", lambda: factory)
+        monkeypatch.setattr(mineru_poller, "get_config", lambda: cfg)
+        monkeypatch.setattr(pipeline_gate, "get_config", lambda: cfg)
+        monkeypatch.setattr(lease_service, "get_config", lambda: cfg)
+        monkeypatch.setattr(lease_service, "resolve_lease_ttl", lambda ttl_seconds=None: 2)
+        monkeypatch.setattr(
+            lease_service,
+            "_resolve_heartbeat_interval",
+            lambda interval_seconds=None: 0.2,
+        )
+
+        file_id = "poll_wait_lease_1"
+        claim_owner = "poller-test:fetch:001"
+        async with factory() as s:
+            s.add(
+                File(
+                    file_id=file_id,
+                    type_id="default",
+                    file_name="wait.pdf",
+                    file_size=128,
+                    progress="parsing",
+                    parsing_substage="fetching",
+                    run_version=1,
+                    lease_owner=claim_owner,
+                    lease_expires_at=lease_service.build_lease_expiry_expr(s, 2),
+                )
+            )
+            await s.commit()
+
+        async def _fake_fetch(*args, **kwargs):
+            return {"md_content": "# ok", "middle_json": "{}", "middle_json_obj": None}
+
+        async def _fake_resume(fid, content, middle_json_str, page_mapping, session, **kwargs):
+            row = await session.get(File, fid)
+            row.progress = "complete"
+            row.parsing_substage = None
+            row.error = None
+            row.lease_owner = None
+            row.lease_expires_at = None
+            await session.commit()
+
+        monkeypatch.setattr(mineru_poller, "fetch_async_result_once", _fake_fetch)
+        monkeypatch.setattr(mineru_poller, "resume_pipeline_from_tableing", _fake_resume)
+        monkeypatch.setattr(
+            mineru_poller, "_build_page_mapping_with_metrics", lambda *a, **kw: []
+        )
+
+        clear_limiters()
+        limiter = get_limiter("global_pipeline", 1)
+        hold_token = await limiter.acquire({"file_id": "blocker"})
+        resume_task: asyncio.Task | None = None
+        try:
+            resume_task = asyncio.create_task(
+                mineru_poller._resume_after_remote_completion(
+                    file_id=file_id,
+                    file_name="wait.pdf",
+                    type_id="default",
+                    task_id="task-wait-1",
+                    run_version=1,
+                    frozen_config_snapshot=None,
+                    claim_owner=claim_owner,
+                    session_factory=factory,
+                )
+            )
+
+            # 占满槽位超过 2 秒 TTL，期间持续运行租约回收器
+            for _ in range(10):
+                await asyncio.sleep(0.26)
+                async with factory() as s:
+                    stats = await lease_service.reap_expired_leases(s)
+                    assert stats["ing_recovered"] == 0
+                    assert stats["queued_retry_recovered"] == 0
+                    row = await s.get(File, file_id)
+                    assert row.progress == "parsing", f"不应回退或失败，实际 {row.progress}"
+                    assert row.parsing_substage == "fetching"
+                    assert row.error is None
+
+            limiter.release(hold_token)
+            hold_token = None
+            await asyncio.wait_for(resume_task, timeout=5.0)
+
+            async with factory() as s:
+                row = await s.get(File, file_id)
+                assert row.progress == "complete"
+                assert row.parsing_substage is None
+                assert row.lease_owner is None
+                assert row.lease_expires_at is None
+        finally:
+            if hold_token is not None:
+                limiter.release(hold_token)
+            if resume_task is not None and not resume_task.done():
+                resume_task.cancel()
+            clear_limiters()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("new_owner", "new_substage", "new_run_version", "should_cancel"),
+    [
+        ("mineru-poller", "remote_polling", 1, False),
+        ("inst-b:fetch:12345678", "fetching", 1, False),
+        ("mineru-poller", "remote_polling", 2, True),
+        (None, None, 1, True),
+    ],
+)
+async def test_heartbeat_loop_exits_quietly_on_mineru_poller_handoff(
+    monkeypatch, new_owner, new_substage, new_run_version, should_cancel
+):
+    """租约移交给 mineru-poller/fetching 且 run_version 一致时安静退出；否则仍取消旧任务。"""
+    import model.database as db_mod
+
+    async with _isolated_mysql_session_factory(monkeypatch) as factory:
+        monkeypatch.setattr(db_mod, "get_session_factory", lambda: factory)
+        file_id = "hb_handoff_file"
+
+        async with factory() as s:
+            await _seed_complete_file(s, file_id)
+            assert await lease_service.claim_file_lease(
+                s, file_id, owner="inst-A", ttl_seconds=60
+            ) is True
+
+        cancelled = asyncio.Event()
+
+        async def _worker():
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        target_task = asyncio.create_task(_worker())
+        hb_task = asyncio.create_task(
+            lease_service.heartbeat_loop(
+                file_id,
+                target_task,
+                owner="inst-A",
+                interval_seconds=0.05,
+                ttl_seconds=60,
+                run_version=1,
+            )
+        )
+
+        try:
+            async with factory() as s:
+                row = await s.get(File, file_id)
+                row.lease_owner = new_owner
+                row.parsing_substage = new_substage
+                row.run_version = new_run_version
+                await s.commit()
+
+            await asyncio.wait_for(hb_task, timeout=2.0)
+            if should_cancel:
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(target_task, timeout=2.0)
+                assert cancelled.is_set()
+            else:
+                await asyncio.sleep(0.05)
+                assert not target_task.done()
+                assert not cancelled.is_set()
+        finally:
+            if not target_task.done():
+                target_task.cancel()
+                await asyncio.gather(target_task, return_exceptions=True)

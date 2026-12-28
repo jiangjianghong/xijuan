@@ -130,7 +130,7 @@ async def claim_file_lease(
     )
     result = await session.execute(stmt)
     await session.commit()
-    return bool((result.rowcount or 0) > 0)
+    return bool((getattr(result, "rowcount", 0) or 0) > 0)
 
 
 async def renew_file_lease(
@@ -151,7 +151,7 @@ async def renew_file_lease(
     )
     result = await session.execute(stmt)
     await session.commit()
-    return bool((result.rowcount or 0) > 0)
+    return bool((getattr(result, "rowcount", 0) or 0) > 0)
 
 
 async def is_file_lease_active(
@@ -202,7 +202,41 @@ async def release_file_lease(
     )
     result = await session.execute(stmt)
     await session.commit()
-    return bool((result.rowcount or 0) > 0)
+    return bool((getattr(result, "rowcount", 0) or 0) > 0)
+
+
+async def _is_handed_off_to_poller(
+    session: AsyncSession,
+    file_id: str,
+    *,
+    owner: str,
+    run_version: int | None = None,
+) -> bool:
+    """判断租约是否已正常移交给后台 MinerU 轮询器或拉取续接任务。"""
+    if owner == "mineru-poller" or ":fetch:" in owner:
+        return False
+    if not hasattr(session, "execute"):
+        return False
+    try:
+        row = (
+            await session.execute(
+                select(File.lease_owner, File.parsing_substage, File.run_version).where(
+                    File.file_id == file_id
+                )
+            )
+        ).first()
+    except Exception:
+        return False
+    if row is None or len(row) < 3:
+        return False
+    row_owner, row_substage, row_ver = row[0], row[1], row[2]
+    if run_version is not None and (row_ver is None or int(row_ver) != int(run_version)):
+        return False
+    if row_owner == "mineru-poller" and row_substage == "remote_polling":
+        return True
+    if isinstance(row_owner, str) and ":fetch:" in row_owner and row_substage == "fetching":
+        return True
+    return False
 
 
 async def heartbeat_loop(
@@ -212,6 +246,7 @@ async def heartbeat_loop(
     owner: str = INSTANCE_ID,
     interval_seconds: float | None = None,
     ttl_seconds: int | None = None,
+    run_version: int | None = None,
 ) -> None:
     """周期性续租后台协程；若发现租约丢失/被替换，主动取消目标任务并退出。"""
     from model.database import get_session_factory
@@ -221,6 +256,7 @@ async def heartbeat_loop(
         await asyncio.sleep(interval)
         if target_task.done():
             return
+        handed_off = False
         try:
             session_factory = get_session_factory()
             async with session_factory() as session:
@@ -230,6 +266,13 @@ async def heartbeat_loop(
                     owner=owner,
                     ttl_seconds=ttl_seconds,
                 )
+                if not renewed:
+                    handed_off = await _is_handed_off_to_poller(
+                        session,
+                        file_id,
+                        owner=owner,
+                        run_version=run_version,
+                    )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -242,6 +285,13 @@ async def heartbeat_loop(
             continue
 
         if not renewed:
+            if handed_off:
+                logger.debug(
+                    "文件租约已移交后台 MinerU 轮询器，停止本地心跳: file_id={}, owner={}",
+                    file_id,
+                    owner,
+                )
+                return
             logger.warning(
                 "检测到文件租约已丢失或被其他实例接管，主动取消任务: file_id={}, owner={}",
                 file_id,

@@ -952,7 +952,7 @@ async def _execute_pipeline_entry(
     统一负责：
     1. pipeline_started 标记与排队/进入管线前取消或抛错兜底；
     2. 登记/清理进程内 active_pipeline_tasks[file_id]（支持 force=true 取消）；
-    3. 拿到槽位进入执行期后对持租约任务（run_version 非 None）启停 heartbeat_loop；
+    3. 排队等待及执行全周期对持租约任务（run_version 非 None）启停 heartbeat_loop；
     4. 异步 MinerU 提交返回 DeferredRemoteParsing 时立即退出 pipeline_slot 释放槽位，
        交由后台 mineru_poller 接管（sync 模式在槽位外短轮询 DB 投影等待终态）；
     5. 退出时安全释放本轮租约与上传预算票据。
@@ -967,16 +967,16 @@ async def _execute_pipeline_entry(
     try:
         ambient = {"file_id": file_id, **({"file_name": file_name} if file_name else {})}
         with log_context(file_id=file_id, type_id=type_id), limiter_context(**ambient):
+            if enable_heartbeat and run_version is not None and current_task is not None:
+                hb_task = asyncio.create_task(
+                    heartbeat_loop(file_id, current_task, run_version=run_version),
+                    name=f"lease-hb-{file_id}",
+                )
             async with pipeline_slot(file_id, file_name=file_name):
                 session_factory = get_session_factory()
                 async with session_factory() as session:
                     async with track_file_call(log_id, file_id, session) as usage:
                         pipeline_started = True
-                        if enable_heartbeat and run_version is not None and current_task is not None:
-                            hb_task = asyncio.create_task(
-                                heartbeat_loop(file_id, current_task),
-                                name=f"lease-hb-{file_id}",
-                            )
                         result = await coro_factory(session)
                         if isinstance(result, DeferredRemoteParsing):
                             deferred_signal = result
@@ -1081,6 +1081,11 @@ async def _stream_pipeline_entry(
     deferred_signal: DeferredRemoteParsing | None = None
     handed_off_to_poller = False
     try:
+        if enable_heartbeat and run_version is not None and current_task is not None:
+            hb_task = asyncio.create_task(
+                heartbeat_loop(file_id, current_task, run_version=run_version),
+                name=f"lease-hb-{file_id}",
+            )
         async with pipeline_slot(file_id, file_name=file_name):
             session_factory = get_session_factory()
             async with session_factory() as session:
@@ -1088,11 +1093,6 @@ async def _stream_pipeline_entry(
                     log_id, file_id, session, bind_scope=False
                 ) as usage:
                     pipeline_started = True
-                    if enable_heartbeat and run_version is not None and current_task is not None:
-                        hb_task = asyncio.create_task(
-                            heartbeat_loop(file_id, current_task),
-                            name=f"lease-hb-{file_id}",
-                        )
                     ctx_factory = _pipeline_ambient_context_factory(
                         file_id=file_id,
                         type_id=type_id,
@@ -1240,6 +1240,7 @@ async def _run_pipeline_background(
     model_config: dict | None = None,
     parser: str | None = None,
     budget_ticket: str | None = None,
+    run_version: int | None = None,
 ):
     """后台运行 pipeline（委托统一入口包装器）。"""
     await _execute_pipeline_entry(
@@ -1247,17 +1248,18 @@ async def _run_pipeline_background(
         file_name,
         "parsing",
         log_id,
-        None,
+        run_version,
         lambda session: run_pipeline(
             file_id, file_name, pdf_path, session,
             callback_url=callback_url, callback_mode=callback_mode,
             parser=parser,
             defer_remote_polling=True,
+            **({"run_version": run_version} if run_version is not None else {}),
             **({"model_config": model_config} if model_config is not None else {}),
         ),
         type_id=type_id,
         is_retry=False,
-        enable_heartbeat=False,
+        enable_heartbeat=(run_version is not None),
         reraise=False,
         budget_ticket=budget_ticket,
         deferred_callback_url=callback_url,
@@ -1275,6 +1277,7 @@ async def _stream_pipeline_generator(
     model_config: dict | None = None,
     parser: str | None = None,
     budget_ticket: str | None = None,
+    run_version: int | None = None,
 ):
     """流式 pipeline 生成器（委托统一流式入口包装器）。"""
     deferred_holder: dict[str, Any] = {}
@@ -1284,16 +1287,17 @@ async def _stream_pipeline_generator(
             file_name,
             "parsing",
             log_id,
-            None,
+            run_version,
             lambda session: run_pipeline_stream(
                 file_id, file_name, pdf_path, session,
                 parser=parser,
                 deferred_holder=deferred_holder,
+                **({"run_version": run_version} if run_version is not None else {}),
                 **({"model_config": model_config} if model_config is not None else {}),
             ),
             type_id=type_id,
             is_retry=False,
-            enable_heartbeat=False,
+            enable_heartbeat=(run_version is not None),
             budget_ticket=budget_ticket,
             deferred_holder=deferred_holder,
             deferred_model_config=model_config,
@@ -1497,6 +1501,7 @@ async def parse_file(
 
         # 落盘成功后再开短事务受理；若 DB 写入失败，立即删除已落盘 PDF 并释放预算
         log_id = new_log_id()
+        initial_run_version = 1
         try:
             async with session_factory() as db:
                 # file_id 已带纳秒时间戳，每次上传都是全新记录，直接建档
@@ -1508,6 +1513,10 @@ async def parse_file(
                     parser=effective_parser,
                     input_params=input_params,
                     config_snapshot=config_snapshot,
+                    run_version=initial_run_version,
+                    retry_from_stage="parsing",
+                    lease_owner=INSTANCE_ID,
+                    lease_expires_at=build_lease_expiry_expr(db, resolve_lease_ttl()),
                     # 初始即排队态：拿到 global_pipeline 令牌后由 parse_service 改写为 parsing，
                     # 排队时长因此不计入解析耗时
                     progress="queued",
@@ -1547,6 +1556,7 @@ async def parse_file(
                 request_model_config,
                 effective_parser,
                 budget_ticket=budget_ticket,
+                run_version=initial_run_version,
             )
             handed_off = True
             return ResponseWrapper(
@@ -1568,6 +1578,7 @@ async def parse_file(
                     request_model_config,
                     effective_parser,
                     budget_ticket=budget_ticket,
+                    run_version=initial_run_version,
                 ),
                 media_type="text/event-stream",
                 headers={
@@ -1585,17 +1596,18 @@ async def parse_file(
                 file_name,
                 "parsing",
                 log_id,
-                None,
+                initial_run_version,
                 lambda session: run_pipeline(
                     file_id, file_name, pdf_target, session,
                     callback_url=callback_url, callback_mode=callback_mode.value,
                     parser=effective_parser,
+                    run_version=initial_run_version,
                     defer_remote_polling=True,
                     **({"model_config": request_model_config} if request_model_config is not None else {}),
                 ),
                 type_id=type_id,
                 is_retry=False,
-                enable_heartbeat=False,
+                enable_heartbeat=True,
                 reraise=True,
                 budget_ticket=budget_ticket,
                 deferred_callback_url=callback_url,
