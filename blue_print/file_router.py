@@ -114,7 +114,11 @@ from service.mineru_client import (
     cancel_remote_task,
     compute_mineru_task_fingerprint,
 )
-from service.mineru_poller import register_deferred_context
+from service.mineru_poller import (
+    discard_deferred_context,
+    rebind_deferred_context,
+    register_deferred_context,
+)
 from utils.config import get_config
 from utils.file_utils import generate_file_id
 from utils.milvus_client import get_milvus_client
@@ -977,22 +981,29 @@ async def _execute_pipeline_entry(
                 async with session_factory() as session:
                     async with track_file_call(log_id, file_id, session) as usage:
                         pipeline_started = True
+                        # 前置预登记异步续接上下文，消除「先落库 remote_polling 后登记内存」竞态窗口
+                        register_deferred_context(
+                            file_id,
+                            run_version,
+                            callback_url=deferred_callback_url,
+                            callback_mode=deferred_callback_mode,
+                            log_id=log_id,
+                            model_config=deferred_model_config,
+                            type_id=type_id,
+                            file_name=file_name,
+                            is_retry=is_retry,
+                        )
                         result = await coro_factory(session)
                         if isinstance(result, DeferredRemoteParsing):
                             deferred_signal = result
                             handed_off_to_poller = True
                             usage.defer_finalize = True
-                            register_deferred_context(
-                                result.file_id,
-                                result.run_version,
-                                callback_url=deferred_callback_url,
-                                callback_mode=deferred_callback_mode,
-                                log_id=log_id,
-                                model_config=deferred_model_config,
-                                type_id=type_id,
-                                file_name=file_name,
-                                is_retry=is_retry,
-                            )
+                            if result.run_version != run_version:
+                                rebind_deferred_context(
+                                    result.file_id,
+                                    run_version,
+                                    result.run_version,
+                                )
                             return_value = result
                         else:
                             return_value = result
@@ -1041,6 +1052,8 @@ async def _execute_pipeline_entry(
         if reraise:
             raise
     finally:
+        if not handed_off_to_poller:
+            discard_deferred_context(file_id, run_version)
         with anyio.move_on_after(5.0, shield=True):
             await _stop_heartbeat_safely(hb_task)
         _unregister_active_task(file_id, current_task)
@@ -1093,6 +1106,16 @@ async def _stream_pipeline_entry(
                     log_id, file_id, session, bind_scope=False
                 ) as usage:
                     pipeline_started = True
+                    # 前置预登记异步续接上下文，消除「先落库 remote_polling 后登记内存」竞态窗口
+                    register_deferred_context(
+                        file_id,
+                        run_version,
+                        log_id=log_id,
+                        model_config=deferred_model_config,
+                        type_id=type_id,
+                        file_name=file_name,
+                        is_retry=is_retry,
+                    )
                     ctx_factory = _pipeline_ambient_context_factory(
                         file_id=file_id,
                         type_id=type_id,
@@ -1113,15 +1136,12 @@ async def _stream_pipeline_entry(
                             deferred_signal = maybe_deferred
                             handed_off_to_poller = True
                             usage.defer_finalize = True
-                            register_deferred_context(
-                                maybe_deferred.file_id,
-                                maybe_deferred.run_version,
-                                log_id=log_id,
-                                model_config=deferred_model_config,
-                                type_id=type_id,
-                                file_name=file_name,
-                                is_retry=is_retry,
-                            )
+                            if maybe_deferred.run_version != run_version:
+                                rebind_deferred_context(
+                                    maybe_deferred.file_id,
+                                    run_version,
+                                    maybe_deferred.run_version,
+                                )
         # 此时已退出 pipeline_slot，global_pipeline 槽位已归还
         if deferred_signal is not None:
             with anyio.move_on_after(5.0, shield=True):
@@ -1159,6 +1179,8 @@ async def _stream_pipeline_entry(
             )
         raise
     finally:
+        if not handed_off_to_poller:
+            discard_deferred_context(file_id, run_version)
         with anyio.move_on_after(5.0, shield=True):
             await _stop_heartbeat_safely(hb_task)
         _unregister_active_task(file_id, current_task)
@@ -1534,6 +1556,7 @@ async def parse_file(
             log_id=log_id, kind="file_parse", status="queued", file_id=file_id,
             file_name=file_name, file_size=total_bytes, type_id=type_id,
             request_input=raw_input, parameters={"mode": mode, "type_id": type_id, "parser": effective_parser,
+                "run_version": initial_run_version,
                 "callback_url": callback_url, "callback_mode": callback_mode.value,
                 "input_params": input_params,
                 "config_versions": version_map_from_snapshot(config_snapshot),
@@ -2018,6 +2041,7 @@ async def retry_file(
         request_input={"path": {"file_id": file_id, "stage": stage},
             "query": list(request.query_params.multi_items()) if request else []},
         parameters={"mode": mode, "type_id": type_id, "stage": stage, "parser": effective_parser,
+            "run_version": new_run_version,
             "force_reparse": force_reparse,
             "callback_url": callback_url, "callback_mode": callback_mode.value,
             "input_params": input_params,

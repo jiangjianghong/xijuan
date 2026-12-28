@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 import time
 from typing import Any, Awaitable, Callable, Optional
 from uuid import uuid4
@@ -22,8 +23,12 @@ from sqlalchemy import select, update
 
 from logs import log_context
 from model.database import get_session_factory
-from model.tables import File
-from service.invocation_log_service import track_file_call
+from model.tables import File, InvocationLog
+from service.invocation_log_service import (
+    finalize_file_log,
+    safe_update_log,
+    track_file_call,
+)
 from service.lease_service import (
     INSTANCE_ID,
     build_lease_expiry_expr,
@@ -43,7 +48,7 @@ from service.pipeline_service import (
     _build_page_mapping_with_metrics,
     resume_pipeline_from_tableing,
 )
-from service.stage_status import mark_file_failed_shielded
+from service.stage_status import mark_file_failed_shielded, shield_async
 from utils.callback import notify_callback
 from utils.concurrency import limiter_context
 from utils.config import get_config
@@ -61,6 +66,10 @@ _deferred_contexts: dict[tuple[str, Optional[int]], dict[str, Any]] = {}
 _active_resume_tasks: set[asyncio.Task[Any]] = set()
 
 
+def _normalize_context_key(file_id: str, run_version: Optional[int]) -> tuple[str, Optional[int]]:
+    return (file_id, int(run_version) if run_version is not None else None)
+
+
 def register_deferred_context(
     file_id: str,
     run_version: Optional[int],
@@ -74,8 +83,9 @@ def register_deferred_context(
     is_retry: bool = False,
 ) -> None:
     """登记异步提交后待后台轮询器续接的上下文（回调/日志/模型配置覆盖）。"""
-    key = (file_id, int(run_version) if run_version is not None else None)
+    key = _normalize_context_key(file_id, run_version)
     _deferred_contexts[key] = {
+        "_registered": True,
         "callback_url": callback_url,
         "callback_mode": callback_mode,
         "log_id": log_id,
@@ -86,15 +96,170 @@ def register_deferred_context(
     }
 
 
+def discard_deferred_context(file_id: str, run_version: Optional[int]) -> None:
+    """清理未移交后台轮询器的预登记上下文，防止非异步路径内存残留。"""
+    _deferred_contexts.pop(_normalize_context_key(file_id, run_version), None)
+
+
+def rebind_deferred_context(
+    file_id: str,
+    old_run_version: Optional[int],
+    new_run_version: Optional[int],
+) -> None:
+    """若实际 run_version 与预登记键不同，将仍在内存中的上下文迁移到新键。"""
+    old_key = _normalize_context_key(file_id, old_run_version)
+    new_key = _normalize_context_key(file_id, new_run_version)
+    if old_key == new_key:
+        return
+    ctx = _deferred_contexts.pop(old_key, None)
+    if ctx is not None:
+        _deferred_contexts[new_key] = ctx
+
+
 def pop_deferred_context(
     file_id: str, run_version: Optional[int]
 ) -> dict[str, Any]:
     """取出并清理异步续接上下文（不存在时返回空字典）。"""
-    key = (file_id, int(run_version) if run_version is not None else None)
+    key = _normalize_context_key(file_id, run_version)
     ctx = _deferred_contexts.pop(key, None)
     if ctx is not None:
         return ctx
     return _deferred_contexts.pop((file_id, None), None) or {}
+
+
+def _strip_redacted_secrets(raw_model_config: Any) -> Optional[dict[str, Any]]:
+    """从调用日志恢复 model_config 时剔除脱敏占位符，防止将 '***' 当作密钥发送。"""
+    if not isinstance(raw_model_config, dict):
+        return None
+    cleaned: dict[str, Any] = {}
+    for group, fields in raw_model_config.items():
+        if not isinstance(fields, dict):
+            continue
+        group_clean = {
+            k: v
+            for k, v in fields.items()
+            if not (k in ("api_key", "llm_api_key") and v == "***")
+        }
+        if group_clean:
+            cleaned[group] = group_clean
+    return cleaned or None
+
+
+async def resolve_deferred_context(
+    session_factory: Any,
+    file_id: str,
+    run_version: Optional[int],
+) -> dict[str, Any]:
+    """优先取内存预登记上下文；未命中时从 invocation_log 持久化表恢复回调与日志 ID。"""
+    ctx = pop_deferred_context(file_id, run_version)
+    if ctx.get("_registered"):
+        return ctx
+
+    if session_factory is None:
+        return ctx
+
+    try:
+        async with session_factory() as s:
+            rows = (
+                await s.execute(
+                    select(
+                        InvocationLog.log_id,
+                        InvocationLog.kind,
+                        InvocationLog.status,
+                        InvocationLog.type_id,
+                        InvocationLog.file_name,
+                        InvocationLog.parameters,
+                    )
+                    .where(
+                        InvocationLog.file_id == file_id,
+                        InvocationLog.kind.in_(("file_parse", "file_retry")),
+                    )
+                    .order_by(
+                        InvocationLog.created_at.desc(),
+                        InvocationLog.log_id.desc(),
+                    )
+                    .limit(5)
+                )
+            ).all()
+    except Exception as exc:
+        logger.warning(
+            "从调用日志表查询异步续接上下文失败: file_id={}, run_version={}, error={}",
+            file_id,
+            run_version,
+            format_exception(exc),
+        )
+        return ctx
+
+    matched = None
+    target_ver = int(run_version) if run_version is not None else None
+    if target_ver is not None:
+        for row in rows:
+            params = row.parameters if isinstance(row.parameters, dict) else {}
+            raw_ver = params.get("run_version")
+            if raw_ver is not None:
+                try:
+                    if int(raw_ver) == target_ver:
+                        matched = row
+                        break
+                except (TypeError, ValueError):
+                    continue
+    if matched is None:
+        for row in rows:
+            params = row.parameters if isinstance(row.parameters, dict) else {}
+            if row.status in ("running", "queued") and params.get("run_version") is None:
+                matched = row
+                break
+    if matched is None:
+        return ctx
+
+    params = matched.parameters if isinstance(matched.parameters, dict) else {}
+    restored = {
+        "_registered": True,
+        "_restored_from_db": True,
+        "callback_url": params.get("callback_url"),
+        "callback_mode": params.get("callback_mode"),
+        "log_id": matched.log_id,
+        "model_config": _strip_redacted_secrets(params.get("model_config")),
+        "type_id": params.get("type_id") or matched.type_id or "default",
+        "file_name": matched.file_name or "",
+        "is_retry": matched.kind == "file_retry",
+    }
+    logger.info(
+        "从调用日志表恢复 MinerU 异步续接上下文: file_id={}, run_version={}, log_id={}, has_callback={}",
+        file_id,
+        run_version,
+        matched.log_id,
+        bool(restored["callback_url"]),
+    )
+    return restored
+
+
+async def _finalize_poller_failure_log(
+    log_id: Optional[str],
+    file_id: str,
+    err: BaseException,
+    *,
+    run_version: Optional[int] = None,
+) -> None:
+    """后台轮询器在远端任务失败出口统一收尾 invocation_log，避免日志卡在 running。"""
+    if not log_id:
+        return
+    err_text = format_exception(err)
+    try:
+        await shield_async(
+            finalize_file_log(log_id, file_id, err_text, run_version=run_version),
+            desc=f"finalize_poller_failure_log:{log_id}:{file_id}",
+        )
+    except Exception:
+        await shield_async(
+            safe_update_log(
+                log_id,
+                status="failed",
+                error=err_text,
+                finished_at=datetime.now(),
+            ),
+            desc=f"fallback_poller_failure_log:{log_id}:{file_id}",
+        )
 
 
 def clear_poller_state() -> None:
@@ -188,7 +353,7 @@ async def _resume_after_remote_completion(
     poll_client: Any = None,
 ) -> None:
     """抢到 `fetching` 租约后：抢管线槽位 → 流式拉取结果 → 落库清副状态 → 推进下游至完成。"""
-    ctx = pop_deferred_context(file_id, run_version)
+    ctx = await resolve_deferred_context(session_factory, file_id, run_version)
     callback_url = ctx.get("callback_url")
     callback_mode = ctx.get("callback_mode")
     log_id = ctx.get("log_id")
@@ -220,7 +385,13 @@ async def _resume_after_remote_completion(
                 mark_queued=_keep_fetching_state,
             ):
                 async with session_factory() as session:
-                    async with track_file_call(log_id, file_id, session):
+                    async with track_file_call(
+                        log_id,
+                        file_id,
+                        session,
+                        run_version=run_version,
+                        preserve_started_at=True,
+                    ):
                         cfg = get_config().mineru
                         try:
                             result = await fetch_async_result_once(
@@ -433,6 +604,17 @@ async def poll_remote_parsing_once(
                 mineru_task_fingerprint=None,
                 parsing_substage=None,
             )
+            ctx = await resolve_deferred_context(sf, file_id, run_version)
+            await _finalize_poller_failure_log(
+                ctx.get("log_id"), file_id, err, run_version=run_version
+            )
+            await notify_callback(
+                ctx.get("callback_url"),
+                file_id,
+                "parsing_failed",
+                event="stage_failed",
+                data={"stage": "parsing", "error": format_exception(err)},
+            )
             stats["failed"] += 1
             return
 
@@ -512,7 +694,10 @@ async def poll_remote_parsing_once(
                     run_version=run_version,
                     parsing_substage=None,
                 )
-                ctx = pop_deferred_context(file_id, run_version)
+                ctx = await resolve_deferred_context(sf, file_id, run_version)
+                await _finalize_poller_failure_log(
+                    ctx.get("log_id"), file_id, err, run_version=run_version
+                )
                 await notify_callback(
                     ctx.get("callback_url"),
                     file_id,
@@ -539,7 +724,10 @@ async def poll_remote_parsing_once(
                 mineru_task_fingerprint=None,
                 parsing_substage=None,
             )
-            ctx = pop_deferred_context(file_id, run_version)
+            ctx = await resolve_deferred_context(sf, file_id, run_version)
+            await _finalize_poller_failure_log(
+                ctx.get("log_id"), file_id, err, run_version=run_version
+            )
             await notify_callback(
                 ctx.get("callback_url"),
                 file_id,

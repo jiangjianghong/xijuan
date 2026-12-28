@@ -669,3 +669,363 @@ async def test_stream_mode_wait_releases_global_pipeline_slot(isolated_mysql_db,
     assert "tableing" in event_names
     assert event_names[-1] == "complete"
     assert get_limiter("global_pipeline", 1).snapshot()["active"] == 0
+
+
+# ── 异步回调与调用日志跨实例/重启/竞态恢复回归测试 ──────────────
+
+
+@pytest.mark.asyncio
+async def test_poller_recovers_callback_and_finalizes_invocation_log_across_instance_or_restart(
+    isolated_mysql_db, monkeypatch
+):
+    """清空内存上下文（跨实例抢单或重启）后，轮询器仍从 invocation_log 恢复回调并收尾日志。"""
+    from model.tables import InvocationLog
+    from service import invocation_log_service
+
+    sf, cfg, _ = isolated_mysql_db
+    monkeypatch.setattr(invocation_log_service, "get_session_factory", lambda: sf)
+    monkeypatch.setattr(file_router, "get_session_factory", lambda: sf)
+
+    file_id = "recover-ctx-1"
+    log_id = "recover-log-1"
+    cb_url = "http://downstream.test/cb"
+    initial_started_at = datetime(2026, 12, 28, 16, 0, 0)
+    fp = compute_mineru_task_fingerprint(cfg.mineru.base_url, cfg.mineru.backend, None)
+
+    async with sf() as s:
+        s.add(
+            FileModel(
+                file_id=file_id,
+                type_id="default",
+                file_name="fast.docx",
+                file_size=512,
+                progress="parsing",
+                parsing_substage="remote_polling",
+                mineru_task_id="task-recover-1",
+                mineru_task_fingerprint=fp,
+                run_version=1,
+                lease_owner="mineru-poller",
+                lease_expires_at=datetime.now() + timedelta(seconds=60),
+            )
+        )
+        s.add(
+            InvocationLog(
+                log_id=log_id,
+                kind="file_parse",
+                status="running",
+                file_id=file_id,
+                file_name="fast.docx",
+                file_size=512,
+                type_id="default",
+                parameters={
+                    "mode": "async",
+                    "type_id": "default",
+                    "parser": "mineru",
+                    "run_version": 1,
+                    "callback_url": cb_url,
+                    "callback_mode": "full",
+                    "model_config": {
+                        "extraction": {"model": "qwen-custom", "api_key": "***"}
+                    },
+                },
+                started_at=initial_started_at,
+            )
+        )
+        await s.commit()
+
+    # 模拟重启：recover_interrupted_logs 不得误标仍在 remote_polling 的日志为失败
+    async with sf() as s:
+        await invocation_log_service.recover_interrupted_logs(s)
+    async with sf() as s:
+        assert (await s.get(InvocationLog, log_id)).status == "running"
+
+    # 清空进程内内存字典，等效跨实例抢单或服务重启
+    mineru_poller.clear_poller_state()
+
+    callbacks: list[tuple[str | None, str, str | None]] = []
+
+    async def _record_callback(url, fid, status, event=None, data=None, **kwargs):
+        callbacks.append((url, status, event))
+
+    seen_model_configs: list[dict | None] = []
+    orig_resume = pipeline_service.resume_pipeline_from_tableing
+
+    async def _spy_resume(fid, content, middle_json_str, page_mapping, session, **kwargs):
+        seen_model_configs.append(kwargs.get("model_config"))
+        return await orig_resume(fid, content, middle_json_str, page_mapping, session, **kwargs)
+
+    monkeypatch.setattr(mineru_poller, "notify_callback", _record_callback)
+    monkeypatch.setattr(pipeline_service, "notify_callback", _record_callback)
+    monkeypatch.setattr(mineru_poller, "resume_pipeline_from_tableing", _spy_resume)
+    monkeypatch.setattr(
+        mineru_poller,
+        "fetch_async_result_once",
+        AsyncMock(return_value={"md_content": "# 恢复测试", "middle_json": "{}", "middle_json_obj": None}),
+    )
+    monkeypatch.setattr(pipeline_service, "parse_tables", AsyncMock(return_value=[]))
+    monkeypatch.setattr(pipeline_service, "save_tables", AsyncMock())
+    monkeypatch.setattr(pipeline_service, "chunk_content", AsyncMock(return_value=[]))
+    monkeypatch.setattr(pipeline_service, "save_chunks", AsyncMock())
+    monkeypatch.setattr(
+        pipeline_service,
+        "run_extraction",
+        AsyncMock(return_value={"total": 0, "succeeded": 0, "failed": 0, "results": []}),
+    )
+    monkeypatch.setattr(
+        pipeline_service,
+        "run_analysis",
+        AsyncMock(return_value={"total": 0, "succeeded": 0, "failed": 0, "results": []}),
+    )
+    monkeypatch.setattr(
+        pipeline_service,
+        "get_file_type_runtime_config",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                type_id="default", enable_embedding=False, max_parse_pages=None, default_parser="mineru"
+            )
+        ),
+    )
+
+    poll_client = _FakePollClient(lambda url, timeout=None: asyncio.sleep(0, result=_MockResponse(200, {"status": "completed"})))
+    stats = await mineru_poller.poll_remote_parsing_once(
+        sf, poll_client=poll_client, spawn_resume=False
+    )
+    assert stats["completed_claimed"] == 1
+
+    # 等待异步派发的日志收尾短任务完成
+    await invocation_log_service.wait_pending_file_log_finalizers(timeout=5.0)
+
+    # 下游应收到全部阶段回调及 complete，且 URL 正确
+    assert all(url == cb_url for url, _, _ in callbacks)
+    assert (cb_url, "parsing", "stage_done") in callbacks
+    for st in ("tableing", "chunking", "embedding", "extracting", "analyzing"):
+        assert (cb_url, st, None) in callbacks
+    assert (cb_url, "complete", None) in callbacks
+
+    # 恢复的 model_config 保留 model，但剔除了脱敏占位符 api_key='***'
+    assert seen_model_configs == [{"extraction": {"model": "qwen-custom"}}]
+
+    async with sf() as s:
+        assert (await s.get(FileModel, file_id)).progress == "complete"
+        log_row = await s.get(InvocationLog, log_id)
+        assert log_row.status == "complete"
+        assert log_row.finished_at is not None
+        assert log_row.started_at == initial_started_at
+
+
+@pytest.mark.asyncio
+async def test_fast_completion_before_submit_return_still_delivers_callbacks_and_finalizes_log(
+    isolated_mysql_db, monkeypatch
+):
+    """极快文档在 on_task_submitted 刚落库、尚未返回提交包装器时即被轮询抢跑，回调与日志仍完整送达。"""
+    from model.tables import InvocationLog
+    from service import invocation_log_service
+
+    sf, cfg, _ = isolated_mysql_db
+    monkeypatch.setattr(invocation_log_service, "get_session_factory", lambda: sf)
+    monkeypatch.setattr(file_router, "get_session_factory", lambda: sf)
+    cfg.concurrency.global_pipeline = 2
+    cfg.mineru.max_remote_inflight = 2
+
+    file_id = "race-fast-1"
+    log_id = "race-log-1"
+    cb_url = "http://downstream.test/race"
+
+    async with sf() as s:
+        s.add(
+            FileModel(
+                file_id=file_id,
+                type_id="default",
+                file_name="race.docx",
+                file_size=256,
+                progress="queued",
+                run_version=1,
+                retry_from_stage="parsing",
+                lease_owner=lease_service.INSTANCE_ID,
+                lease_expires_at=datetime.now() + timedelta(seconds=60),
+            )
+        )
+        s.add(
+            InvocationLog(
+                log_id=log_id,
+                kind="file_parse",
+                status="queued",
+                file_id=file_id,
+                file_name="race.docx",
+                file_size=256,
+                type_id="default",
+                parameters={
+                    "mode": "async",
+                    "type_id": "default",
+                    "parser": "mineru",
+                    "run_version": 1,
+                    "callback_url": cb_url,
+                    "callback_mode": "full",
+                },
+            )
+        )
+        await s.commit()
+
+    callbacks: list[tuple[str | None, str, str | None]] = []
+
+    async def _record_callback(url, fid, status, event=None, data=None, **kwargs):
+        callbacks.append((url, status, event))
+
+    monkeypatch.setattr(mineru_poller, "notify_callback", _record_callback)
+    monkeypatch.setattr(pipeline_service, "notify_callback", _record_callback)
+    monkeypatch.setattr(
+        parse_service,
+        "get_file_type_runtime_config",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                type_id="default", max_parse_pages=None, default_parser="mineru"
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        mineru_poller,
+        "fetch_async_result_once",
+        AsyncMock(return_value={"md_content": "# race ok", "middle_json": "{}", "middle_json_obj": None}),
+    )
+    monkeypatch.setattr(pipeline_service, "parse_tables", AsyncMock(return_value=[]))
+    monkeypatch.setattr(pipeline_service, "save_tables", AsyncMock())
+    monkeypatch.setattr(pipeline_service, "chunk_content", AsyncMock(return_value=[]))
+    monkeypatch.setattr(pipeline_service, "save_chunks", AsyncMock())
+    monkeypatch.setattr(
+        pipeline_service,
+        "run_extraction",
+        AsyncMock(return_value={"total": 0, "succeeded": 0, "failed": 0, "results": []}),
+    )
+    monkeypatch.setattr(
+        pipeline_service,
+        "run_analysis",
+        AsyncMock(return_value={"total": 0, "succeeded": 0, "failed": 0, "results": []}),
+    )
+    monkeypatch.setattr(
+        pipeline_service,
+        "get_file_type_runtime_config",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                type_id="default", enable_embedding=False, max_parse_pages=None, default_parser="mineru"
+            )
+        ),
+    )
+
+    orig_persist = parse_service._persist_mineru_task_state
+    poller_task_holder: list[asyncio.Task] = []
+
+    async def _persist_then_poll(*args, **kwargs):
+        await orig_persist(*args, **kwargs)
+        if kwargs.get("assign_poller_lease"):
+            poll_client = _FakePollClient(
+                lambda url, timeout=None: asyncio.sleep(0, result=_MockResponse(200, {"status": "completed"}))
+            )
+            # 在提交函数尚未返回 _execute_pipeline_entry 前立即触发轮询完成
+            stats = await mineru_poller.poll_remote_parsing_once(
+                sf, poll_client=poll_client, spawn_resume=False
+            )
+            assert stats["completed_claimed"] == 1
+
+    monkeypatch.setattr(parse_service, "_persist_mineru_task_state", _persist_then_poll)
+
+    async def fake_post(url, files=None, data=None, timeout=None):
+        return _MockResponse(200, {"task_id": "race-task-1"})
+
+    _install_mineru_client(monkeypatch, fake_post)
+
+    await file_router._run_pipeline_background(
+        file_id,
+        "race.docx",
+        b"%PDF-race",
+        callback_url=cb_url,
+        type_id="default",
+        callback_mode="full",
+        log_id=log_id,
+        parser="mineru",
+        run_version=1,
+    )
+    await invocation_log_service.wait_pending_file_log_finalizers(timeout=5.0)
+    assert not poller_task_holder
+    assert (cb_url, "parsing", "stage_done") in callbacks
+    assert (cb_url, "complete", None) in callbacks
+    assert mineru_poller._deferred_contexts == {}
+
+    async with sf() as s:
+        assert (await s.get(FileModel, file_id)).progress == "complete"
+        log_row = await s.get(InvocationLog, log_id)
+        assert log_row.status == "complete"
+        assert log_row.finished_at is not None
+
+
+@pytest.mark.asyncio
+async def test_poller_terminal_failure_finalizes_invocation_log_and_pushes_callback(
+    isolated_mysql_db, monkeypatch
+):
+    """远端 MinerU 终态失败时，即使内存上下文已清空，也会回调下游并收敛调用日志为 failed。"""
+    from model.tables import InvocationLog
+    from service import invocation_log_service
+
+    sf, cfg, _ = isolated_mysql_db
+    monkeypatch.setattr(invocation_log_service, "get_session_factory", lambda: sf)
+    file_id = "fail-ctx-1"
+    log_id = "fail-log-1"
+    cb_url = "http://downstream.test/fail"
+    fp = compute_mineru_task_fingerprint(cfg.mineru.base_url, cfg.mineru.backend, None)
+
+    async with sf() as s:
+        s.add(
+            FileModel(
+                file_id=file_id,
+                type_id="default",
+                file_name="bad.docx",
+                file_size=64,
+                progress="parsing",
+                parsing_substage="remote_polling",
+                mineru_task_id="task-fail-ctx",
+                mineru_task_fingerprint=fp,
+                run_version=1,
+            )
+        )
+        s.add(
+            InvocationLog(
+                log_id=log_id,
+                kind="file_parse",
+                status="running",
+                file_id=file_id,
+                file_name="bad.docx",
+                file_size=64,
+                type_id="default",
+                parameters={
+                    "mode": "async",
+                    "type_id": "default",
+                    "run_version": 1,
+                    "callback_url": cb_url,
+                    "callback_mode": "full",
+                },
+            )
+        )
+        await s.commit()
+
+    mineru_poller.clear_poller_state()
+    callbacks: list[tuple[str | None, str, str | None]] = []
+
+    async def _record_callback(url, fid, status, event=None, data=None, **kwargs):
+        callbacks.append((url, status, event))
+
+    monkeypatch.setattr(mineru_poller, "notify_callback", _record_callback)
+
+    poll_client = _FakePollClient(
+        lambda url, timeout=None: asyncio.sleep(
+            0, result=_MockResponse(200, {"status": "failed", "error": "remote boom"})
+        )
+    )
+    stats = await mineru_poller.poll_remote_parsing_once(sf, poll_client=poll_client)
+    assert stats["failed"] == 1
+    assert callbacks == [(cb_url, "parsing_failed", "stage_failed")]
+
+    async with sf() as s:
+        assert (await s.get(FileModel, file_id)).progress == "parsing_failed"
+        log_row = await s.get(InvocationLog, log_id)
+        assert log_row.status == "failed"
+        assert log_row.finished_at is not None
+        assert "remote boom" in (log_row.error or "")

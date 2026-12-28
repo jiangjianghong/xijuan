@@ -9,7 +9,7 @@ from contextvars import ContextVar
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import select, tuple_, update
+from sqlalchemy import func, select, tuple_, update
 from loguru import logger
 
 from model.database import get_session_factory
@@ -221,6 +221,7 @@ async def track_file_call(
     bind_scope: bool = True,
     run_version: int | None = None,
     summary: dict[str, Any] | None = None,
+    preserve_started_at: bool = False,
 ):
     """仅正式上传和重试使用；调试接口不进入此上下文。
 
@@ -232,7 +233,27 @@ async def track_file_call(
     不在 ``finally`` 中对外部共享 ``session`` 执行可能阻塞的回滚。
     """
     del session  # 保留参数签名兼容；收尾日志使用独立短会话
-    await safe_update_log(log_id, status="running", started_at=datetime.now())
+    if preserve_started_at:
+        if log_id:
+            now = datetime.now()
+            try:
+                async with get_session_factory()() as log_session:
+                    await log_session.execute(
+                        update(InvocationLog)
+                        .where(InvocationLog.log_id == log_id)
+                        .values(
+                            status="running",
+                            error=None,
+                            finished_at=None,
+                            started_at=func.coalesce(InvocationLog.started_at, now),
+                            updated_at=now,
+                        )
+                    )
+                    await log_session.commit()
+            except Exception:
+                logger.exception("续接更新调用日志失败: log_id={}", log_id)
+    else:
+        await safe_update_log(log_id, status="running", started_at=datetime.now())
     error: str | None = None
     usage = TokenUsageScope("file_processing", {})
     scope_cm = bind_token_usage_scope(usage) if bind_scope else nullcontext(usage)
@@ -521,8 +542,46 @@ async def finalize_file_log(
 
 
 async def recover_interrupted_logs(session) -> None:
-    """单 worker 重启后，在途调用不能继续运行。"""
-    await session.execute(update(InvocationLog).where(
-        InvocationLog.status.in_(["queued", "running"])
-    ).values(status="failed", error="服务重启，调用中断，请重新提交", finished_at=datetime.now()))
+    """单 worker 重启后，在途调用不能继续运行；保留活跃 remote_polling 任务日志交由轮询器收尾。"""
+    active_remote_file_ids: list[str] = []
+    try:
+        rows = (
+            await session.execute(
+                select(File.file_id).where(
+                    File.progress == "parsing",
+                    File.parsing_substage == "remote_polling",
+                    File.mineru_task_id.is_not(None),
+                )
+            )
+        ).all()
+        active_remote_file_ids = [row[0] for row in rows if row and row[0]]
+    except Exception:
+        # 兼容仅建了 invocation_log 表的 SQLite 单元测试环境
+        try:
+            await session.rollback()
+        except Exception:
+            pass
+        active_remote_file_ids = []
+
+    conditions = [InvocationLog.status.in_(["queued", "running"])]
+    if active_remote_file_ids:
+        from sqlalchemy import not_, and_
+
+        conditions.append(
+            not_(
+                and_(
+                    InvocationLog.kind.in_(["file_parse", "file_retry"]),
+                    InvocationLog.file_id.in_(active_remote_file_ids),
+                )
+            )
+        )
+    await session.execute(
+        update(InvocationLog)
+        .where(*conditions)
+        .values(
+            status="failed",
+            error="服务重启，调用中断，请重新提交",
+            finished_at=datetime.now(),
+        )
+    )
     await session.commit()
