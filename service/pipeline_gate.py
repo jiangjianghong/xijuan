@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+import contextvars
+from dataclasses import dataclass
 
 from loguru import logger
 from sqlalchemy import or_, select, update
@@ -20,8 +22,67 @@ from service.lease_service import (
     build_now_expr,
     resolve_lease_ttl,
 )
-from utils.concurrency import get_limiter, limiter_context
+from utils.concurrency import ObservableLimiter, get_limiter, limiter_context
 from utils.config import get_config
+
+
+@dataclass
+class _PipelineSlotState:
+    """追踪当前协程上下文持有的 global_pipeline 槽位，支持安全提前释放与按需重获。"""
+
+    limiter: ObservableLimiter
+    file_id: str
+    context: dict[str, object]
+    ambient: dict[str, object]
+    mark_queued: Callable[[str], Awaitable[None]] | None
+    token: int | None
+    closed: bool = False
+
+    def release_early(self) -> bool:
+        if self.closed or self.token is None:
+            return False
+        tok = self.token
+        self.token = None
+        self.limiter.release(tok)
+        return True
+
+    async def reacquire(self) -> bool:
+        if self.closed or self.token is not None:
+            return False
+        if self.limiter.available() <= 0 and self.mark_queued is not None:
+            try:
+                await self.mark_queued(self.file_id)
+                logger.info("管线并发已满，文件进入排队: {}", self.file_id)
+            except Exception as e:
+                logger.warning("标记排队状态失败（不影响管线）: file_id={}, error={}", self.file_id, e)
+        with limiter_context(**self.ambient):
+            self.token = await self.limiter.acquire(self.context)
+        return True
+
+
+_current_pipeline_slot: contextvars.ContextVar[_PipelineSlotState | None] = (
+    contextvars.ContextVar("current_pipeline_slot", default=None)
+)
+
+
+def release_current_pipeline_slot(file_id: str | None = None) -> bool:
+    """提前释放当前协程上下文持有的 global_pipeline 槽位（幂等且跨 Task 安全）。"""
+    state = _current_pipeline_slot.get()
+    if state is None or state.closed:
+        return False
+    if file_id is not None and state.file_id != file_id:
+        return False
+    return state.release_early()
+
+
+async def reacquire_current_pipeline_slot(file_id: str | None = None) -> bool:
+    """在提前释放后重新申请 global_pipeline 槽位（幂等）。"""
+    state = _current_pipeline_slot.get()
+    if state is None or state.closed:
+        return False
+    if file_id is not None and state.file_id != file_id:
+        return False
+    return await state.reacquire()
 
 _ACTIVE_STAGES = frozenset({
     "parsing",
@@ -137,11 +198,27 @@ async def pipeline_slot(
     if file_name:
         ambient["file_name"] = file_name
 
-    # 不跨 yield 持有 limiter_context（ContextVar），防止异步生成器跨 Task 关闭时 reset() 报错；
-    # acquire/release 通过显式 token 配对，释放阶段不依赖 ContextVar token reset。
+    # 不跨 yield 持有 limiter_context（ContextVar）或使用 ContextVar.reset()，
+    # 防止异步生成器跨 Task 关闭时 reset() 报错；
+    # acquire/release 通过 _PipelineSlotState 显式 token 配对，支持提前释放与按需重获。
     with limiter_context(**ambient):
         token = await limiter.acquire(context)
+    prev_state = _current_pipeline_slot.get()
+    state = _PipelineSlotState(
+        limiter=limiter,
+        file_id=file_id,
+        context=context,
+        ambient=ambient,
+        mark_queued=mark_queued,
+        token=token,
+    )
+    _current_pipeline_slot.set(state)
     try:
         yield
     finally:
-        limiter.release(token)
+        state.closed = True
+        if state.token is not None:
+            tok = state.token
+            state.token = None
+            limiter.release(tok)
+        _current_pipeline_slot.set(prev_state)

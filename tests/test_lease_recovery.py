@@ -828,8 +828,11 @@ async def test_mineru_poller_fetching_queue_wait_keeps_lease_alive_and_preserves
                     assert stats["queued_retry_recovered"] == 0
                     row = await s.get(File, file_id)
                     assert row.progress == "parsing", f"不应回退或失败，实际 {row.progress}"
-                    assert row.parsing_substage == "fetching"
+                    assert row.parsing_substage is None
+                    assert row.retry_from_stage == "tableing"
                     assert row.error is None
+                    fc = await s.get(FileContent, file_id)
+                    assert fc is not None and fc.file_content == "# ok"
 
             limiter.release(hold_token)
             hold_token = None

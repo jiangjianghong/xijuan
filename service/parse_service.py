@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import json
 import time
+import weakref
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, List, Optional, Tuple
@@ -33,6 +34,10 @@ from service.mineru_client import (
 from service.fast_parse_service import (
     FastParseFallbackRequiredError,
     parse_pdf_fast_for_pipeline,
+)
+from service.pipeline_gate import (
+    reacquire_current_pipeline_slot,
+    release_current_pipeline_slot,
 )
 from service.stage_status import StaleRunError, assert_run_active, mark_file_failed
 from service.type_config_service import get_file_type_runtime_config, resolve_effective_parser
@@ -80,7 +85,48 @@ _MYSQL_CONNECTION_ERROR_CODES = {2006, 2013, 2055}
 _ACTIVE_REMOTE_SUBSTAGES = ("submitting", "remote_polling", "fetching")
 _POLLER_LEASE_OWNER = POLLER_LEASE_PREFIX
 _UNSET = object()
-_submit_gate_lock = asyncio.Lock()
+_submit_wait_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+    weakref.WeakKeyDictionary()
+)
+_submit_gate_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+    weakref.WeakKeyDictionary()
+)
+_remote_slot_events: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Event] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_loop_lock(
+    store: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock],
+) -> asyncio.Lock:
+    """获取当前事件循环专属的 asyncio.Lock，避免跨事件循环复用。"""
+    loop = asyncio.get_running_loop()
+    lock = store.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        store[loop] = lock
+    return lock
+
+
+def _get_remote_slot_event() -> asyncio.Event:
+    """获取当前事件循环专属的远端名额释放唤醒事件。"""
+    loop = asyncio.get_running_loop()
+    event = _remote_slot_events.get(loop)
+    if event is None:
+        event = asyncio.Event()
+        _remote_slot_events[loop] = event
+    return event
+
+
+def notify_remote_slot_released() -> None:
+    """唤醒本进程内正在等待远端 MinerU 名额的队首提交协程（无运行中循环时安全忽略）。"""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    event = _remote_slot_events.get(loop)
+    if event is not None:
+        event.set()
 
 
 def resolve_max_remote_inflight(mineru_cfg: Any = None) -> int:
@@ -120,48 +166,88 @@ async def _set_parsing_substage(
 async def _acquire_remote_submit_slot(
     file_id: str,
     run_version: int | None,
-    max_inflight: int,
+    max_inflight: int | None = None,
     *,
     poll_sleep: float = 0.2,
+    mark_parsing_start: bool = False,
 ) -> None:
-    """在远端活跃上限内原子预占一个提交名额，并置 `parsing_substage='submitting'`。
+    """在远端活跃上限内按 FIFO 原子预占一个提交名额，并置 `parsing_substage='submitting'`。
 
-    通过模块级锁串行执行「统计活跃数 → 原子置 submitting」，防止高 `submit_concurrency`
-    下多任务同时穿透 `max_remote_inflight`。统计仅包含 `submitting|remote_polling|fetching`
-    且排除自身 `file_id`，避免续接任务自锁。
+    - 外层 `_submit_wait_locks` 保证本进程内多个待提交协程按 FIFO 排队，同一时刻
+      最多只有队首 1 个协程轮询 DB，消除多协程并发查询风暴；
+    - `max_inflight=None` 时每轮现读最新配置，使运行时热扩容立即唤醒等待中的任务；
+    - 配合 `notify_remote_slot_released()` 本地事件实现 0ms 即时唤醒与跨实例 0.2s 轮询兜底。
     """
     from sqlalchemy import func
 
-    limit = max(1, int(max_inflight))
-    while True:
-        async with _submit_gate_lock:
-            async with get_session_factory()() as s:
-                active_count = int(
-                    (
+    marked_queued = False
+    async with _get_loop_lock(_submit_wait_locks):
+        while True:
+            limit = (
+                max(1, int(max_inflight))
+                if max_inflight is not None
+                else resolve_max_remote_inflight(get_config().mineru)
+            )
+            slot_ev = _get_remote_slot_event()
+            slot_ev.clear()
+            async with _get_loop_lock(_submit_gate_locks):
+                async with get_session_factory()() as s:
+                    active_count = int(
+                        (
+                            await s.execute(
+                                select(func.count(File.file_id)).where(
+                                    File.progress == "parsing",
+                                    File.parsing_substage.in_(_ACTIVE_REMOTE_SUBSTAGES),
+                                    File.file_id != file_id,
+                                )
+                            )
+                        ).scalar()
+                        or 0
+                    )
+                    if active_count < limit:
+                        conditions = [File.file_id == file_id]
+                        if run_version is not None:
+                            conditions.append(File.run_version == int(run_version))
+                        values: dict[str, Any] = {
+                            "progress": "parsing",
+                            "parsing_substage": "submitting",
+                        }
+                        if mark_parsing_start:
+                            values["parser"] = "mineru"
+                            values["start_parsing_time"] = datetime.now()
+                            values["error"] = None
+                        res = await s.execute(
+                            update(File).where(*conditions).values(**values)
+                        )
+                        if run_version is not None and (getattr(res, "rowcount", None) == 0):
+                            await assert_run_active(s, file_id, run_version)
+                        await s.commit()
+                        return
+                    if mark_parsing_start and not marked_queued:
+                        q_conditions = [
+                            File.file_id == file_id,
+                            File.progress != "queued",
+                        ]
+                        if run_version is not None:
+                            q_conditions.append(File.run_version == int(run_version))
                         await s.execute(
-                            select(func.count(File.file_id)).where(
-                                File.progress == "parsing",
-                                File.parsing_substage.in_(_ACTIVE_REMOTE_SUBSTAGES),
-                                File.file_id != file_id,
+                            update(File)
+                            .where(*q_conditions)
+                            .values(
+                                progress="queued",
+                                retry_from_stage="parsing",
+                                error=None,
                             )
                         )
-                    ).scalar()
-                    or 0
-                )
-                if active_count < limit:
-                    conditions = [File.file_id == file_id]
-                    if run_version is not None:
-                        conditions.append(File.run_version == int(run_version))
-                    res = await s.execute(
-                        update(File)
-                        .where(*conditions)
-                        .values(progress="parsing", parsing_substage="submitting")
-                    )
-                    if run_version is not None and (getattr(res, "rowcount", None) == 0):
-                        await assert_run_active(s, file_id, run_version)
-                    await s.commit()
-                    return
-        await asyncio.sleep(poll_sleep)
+                        await s.commit()
+                        marked_queued = True
+            try:
+                await asyncio.wait_for(slot_ev.wait(), timeout=poll_sleep)
+            except asyncio.TimeoutError:
+                pass
+
+
+_ORIG_ACQUIRE_REMOTE_SUBMIT_SLOT = _acquire_remote_submit_slot
 
 
 async def _read_mineru_task_state(file_id: str) -> tuple[Optional[str], Optional[str]]:
@@ -378,6 +464,7 @@ async def _save_file_content_once(
     )
 
     await session.commit()
+    notify_remote_slot_released()
 
 
 async def parse_file(
@@ -461,31 +548,39 @@ async def parse_file(
             and (getattr(cfg, "request_mode", "sync") or "sync").strip().lower() == "async"
         )
 
-        parsing_values = {
-            "progress": "parsing",
-            "parser": effective_parser,
-            "start_parsing_time": datetime.now(),
-            "error": None,
-        }
-        if not is_mineru_async:
-            parsing_values["mineru_task_id"] = None
-            parsing_values["mineru_task_fingerprint"] = None
-            parsing_values["parsing_substage"] = None
-        elif not defer_remote_polling:
-            parsing_values["parsing_substage"] = None
-
-        conditions = [File.file_id == file_id]
-        if run_version is not None:
-            conditions.append(File.run_version == int(run_version))
-        stmt = (
-            update(File)
-            .where(*conditions)
-            .values(**parsing_values)
+        defer_direct_mineru_async = (
+            effective_parser != "pymupdf"
+            and is_mineru_async
+            and defer_remote_polling
+            and _acquire_remote_submit_slot is _ORIG_ACQUIRE_REMOTE_SUBMIT_SLOT
         )
-        res = await session.execute(stmt)
-        if run_version is not None and (getattr(res, "rowcount", None) == 0):
-            await assert_run_active(session, file_id, run_version)
-        await session.commit()
+
+        if not defer_direct_mineru_async:
+            parsing_values = {
+                "progress": "parsing",
+                "parser": effective_parser,
+                "start_parsing_time": datetime.now(),
+                "error": None,
+            }
+            if not is_mineru_async:
+                parsing_values["mineru_task_id"] = None
+                parsing_values["mineru_task_fingerprint"] = None
+                parsing_values["parsing_substage"] = None
+            elif not defer_remote_polling:
+                parsing_values["parsing_substage"] = None
+
+            conditions = [File.file_id == file_id]
+            if run_version is not None:
+                conditions.append(File.run_version == int(run_version))
+            stmt = (
+                update(File)
+                .where(*conditions)
+                .values(**parsing_values)
+            )
+            res = await session.execute(stmt)
+            if run_version is not None and (getattr(res, "rowcount", None) == 0):
+                await assert_run_active(session, file_id, run_version)
+            await session.commit()
 
         if type_cfg.max_parse_pages:
             logger.info(
@@ -603,9 +698,8 @@ async def parse_file(
                 await session.commit()
 
         if effective_parser != "pymupdf" and is_mineru_async and defer_remote_polling:
-            # 阶段 1 解耦：受 max_remote_inflight（默认严格继承 queue_width）限制，
-            # 仅在 mineru_submit 短槽位内完成探测/上传与任务 ID 落库，随后立即返回
-            # DeferredRemoteParsing 释放 global_pipeline 槽位，由后台 mineru_poller 统一轮询。
+            # 阶段 1 双向解耦：等待远端名额与上传提交前提前释放 global_pipeline 槽位，
+            # 避免提交端持管线锁等远端锁、取回端持远端锁等管线锁触发 AB-BA 死锁与队头阻塞。
             run_cfg = get_config().mineru
             max_inflight = resolve_max_remote_inflight(run_cfg)
             submit_width = max(1, int(getattr(run_cfg, "submit_concurrency", 1)))
@@ -614,7 +708,16 @@ async def parse_file(
                 run_cfg.backend,
                 type_cfg.max_parse_pages,
             )
-            await _acquire_remote_submit_slot(file_id, run_version, max_inflight)
+            released_pipeline_slot = release_current_pipeline_slot(file_id)
+            if _acquire_remote_submit_slot is _ORIG_ACQUIRE_REMOTE_SUBMIT_SLOT:
+                await _acquire_remote_submit_slot(
+                    file_id,
+                    run_version,
+                    None,
+                    mark_parsing_start=defer_direct_mineru_async,
+                )
+            else:
+                await _acquire_remote_submit_slot(file_id, run_version, max_inflight)
             submitted_deferred = False
             try:
                 limiter = get_limiter("mineru_submit", submit_width)
@@ -698,10 +801,14 @@ async def parse_file(
                             fingerprint=current_fingerprint,
                             run_version=run_version,
                         )
-                # 极少数情况：续接探测直接返回 completed 并已拉回结果，清副状态并继续
+                # 极少数情况：续接探测直接返回 completed 并已拉回结果，先清副状态释放远端名额，
+                # 再按需重获 global_pipeline 槽位继续下游阶段。
                 await _set_parsing_substage(
                     file_id, run_version, None, only_if_current="submitting"
                 )
+                notify_remote_slot_released()
+                if released_pipeline_slot:
+                    await reacquire_current_pipeline_slot(file_id)
                 content = result["md_content"]
                 middle_json_str = result["middle_json"]
                 raw_obj = result.get("middle_json_obj")
@@ -714,6 +821,7 @@ async def parse_file(
                         )
                     except Exception:
                         pass
+                    notify_remote_slot_released()
                 raise
         elif effective_parser != "pymupdf" and is_mineru_async:
             # 解析请求独立限流；排队、提交与轮询期间均不占用数据库连接，取回结果后释放令牌。
@@ -875,6 +983,7 @@ async def parse_file(
                 run_version=run_version,
                 **extra_values,
             )
+            notify_remote_slot_released()
         logger.error("文件解析失败: {}, 错误: {}", file_id, e)
         raise
 

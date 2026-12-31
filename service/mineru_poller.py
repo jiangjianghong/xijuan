@@ -16,6 +16,7 @@ from datetime import datetime
 import time
 from typing import Any, Awaitable, Callable, Optional
 from uuid import uuid4
+import weakref
 
 import anyio
 from loguru import logger
@@ -23,7 +24,7 @@ from sqlalchemy import or_, select, update
 
 from logs import log_context
 from model.database import get_session_factory
-from model.tables import File, InvocationLog
+from model.tables import File, FileContent, InvocationLog
 from service.invocation_log_service import (
     finalize_file_log,
     safe_update_log,
@@ -46,18 +47,27 @@ from service.mineru_client import (
     fetch_async_result_once,
     poll_task_status_once,
 )
+from service.parse_service import notify_remote_slot_released
 from service.pipeline_gate import pipeline_slot
 from service.pipeline_service import (
     _build_page_mapping_with_metrics,
+    persist_remote_parsing_result,
     resume_pipeline_from_tableing,
 )
-from service.stage_status import mark_file_failed_shielded, shield_async
+from service.stage_status import (
+    StaleRunError,
+    assert_run_active,
+    mark_file_failed_shielded,
+    mark_file_failed_with_retry,
+    shield_async,
+)
 from utils.callback import notify_callback
-from utils.concurrency import limiter_context
+from utils.concurrency import get_limiter, limiter_context
 from utils.config import get_config
 from utils.errors import format_exception
 
 _POLL_CONCURRENCY = 8
+_FETCH_CONCURRENCY = 4
 _POLL_BATCH_LIMIT = 50
 _MAX_UNKNOWN_STATES = 3
 _AUTH_BACKOFF_SECONDS = 30.0
@@ -67,6 +77,19 @@ _unknown_state_counts: dict[tuple[str, str], int] = {}
 _auth_backoff_until: dict[tuple[str, str], float] = {}
 _deferred_contexts: dict[tuple[str, Optional[int]], dict[str, Any]] = {}
 _active_resume_tasks: set[asyncio.Task[Any]] = set()
+_fetch_semaphores: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_fetch_semaphore() -> asyncio.Semaphore:
+    """按事件循环隔离结果拉取与 page_mapping 构建并发度，防并发完成时的内存峰值。"""
+    loop = asyncio.get_running_loop()
+    sem = _fetch_semaphores.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(_FETCH_CONCURRENCY)
+        _fetch_semaphores[loop] = sem
+    return sem
 
 
 def _normalize_context_key(file_id: str, run_version: Optional[int]) -> tuple[str, Optional[int]]:
@@ -432,7 +455,13 @@ async def _resume_after_remote_completion(
     session_factory: Any,
     poll_client: Any = None,
 ) -> None:
-    """抢到 `fetching` 租约后：抢管线槽位 → 流式拉取结果 → 落库清副状态 → 推进下游至完成。"""
+    """抢到 `fetching` 租约后双向解耦：
+
+    1. 在有界并发（上限 4）下先拉取结果并落库清空 `parsing_substage`（立刻释放远端名额
+       并丢弃大体积 `middle_json`），不等待 `global_pipeline`；
+    2. 满载需排队时卸载 `content`/`page_mapping` 内存；
+    3. 申请 `pipeline_slot` 推进下游 `tableing -> complete`。
+    """
     ctx = await resolve_deferred_context(session_factory, file_id, run_version)
     callback_url = ctx.get("callback_url")
     callback_mode = ctx.get("callback_mode")
@@ -443,6 +472,8 @@ async def _resume_after_remote_completion(
     current_task = asyncio.current_task()
     hb_task: Optional[asyncio.Task[Any]] = None
     ambient = {"file_id": file_id, **({"file_name": effective_name} if effective_name else {})}
+    resume_stage = "parsing"
+    delegated_to_downstream = False
 
     async def _keep_fetching_state(_fid: str) -> None:
         return None
@@ -459,19 +490,18 @@ async def _resume_after_remote_completion(
                     ),
                     name=f"lease-hb-fetch-{file_id}",
                 )
-            async with pipeline_slot(
+            async with track_file_call(
+                log_id,
                 file_id,
-                file_name=effective_name,
-                mark_queued=_keep_fetching_state,
+                None,
+                run_version=run_version,
+                preserve_started_at=True,
             ):
-                async with session_factory() as session:
-                    async with track_file_call(
-                        log_id,
-                        file_id,
-                        session,
-                        run_version=run_version,
-                        preserve_started_at=True,
-                    ):
+                try:
+                    # ── 阶段 1：在 pipeline_slot 外有界拉取结果并落库释放远端名额 ──
+                    content: Optional[str] = None
+                    page_mapping: Optional[list] = None
+                    async with _get_fetch_semaphore():
                         cfg = get_config().mineru
                         try:
                             result = await fetch_async_result_once(
@@ -497,6 +527,7 @@ async def _resume_after_remote_completion(
                                 mineru_task_fingerprint=None,
                                 parsing_substage=None,
                             )
+                            notify_remote_slot_released()
                             await notify_callback(
                                 callback_url,
                                 file_id,
@@ -520,6 +551,7 @@ async def _resume_after_remote_completion(
                                 run_version=run_version,
                                 parsing_substage=None,
                             )
+                            notify_remote_slot_released()
                             await notify_callback(
                                 callback_url,
                                 file_id,
@@ -542,6 +574,7 @@ async def _resume_after_remote_completion(
                                 run_version=run_version,
                                 parsing_substage=None,
                             )
+                            notify_remote_slot_released()
                             await notify_callback(
                                 callback_url,
                                 file_id,
@@ -563,30 +596,153 @@ async def _resume_after_remote_completion(
                             content,
                             middle_for_mapping,
                         )
-                        resume_kwargs: dict[str, Any] = {
-                            "callback_url": callback_url,
-                            "callback_mode": callback_mode,
-                            "run_version": run_version,
-                            "frozen_config_snapshot": frozen_config_snapshot,
-                        }
-                        if model_config is not None:
-                            resume_kwargs["model_config"] = model_config
-                        await resume_pipeline_from_tableing(
-                            file_id,
-                            content,
-                            middle_json_str,
-                            page_mapping,
-                            session,
-                            **resume_kwargs,
+                        del result, raw_obj, middle_for_mapping
+
+                        try:
+                            async with session_factory() as parse_session:
+                                await persist_remote_parsing_result(
+                                    file_id,
+                                    content,
+                                    middle_json_str,
+                                    page_mapping,
+                                    parse_session,
+                                    callback_url=callback_url,
+                                    run_version=run_version,
+                                    frozen_config_snapshot=frozen_config_snapshot,
+                                )
+                        except StaleRunError as exc:
+                            logger.warning(
+                                "执行版本已失效，静默退出异步解析结果落库: "
+                                "file_id={}, task_id={}, error={}",
+                                file_id,
+                                task_id,
+                                exc,
+                            )
+                            return
+                        except Exception as exc:
+                            logger.error(
+                                "MinerU 异步解析结果落库失败: file_id={}, task_id={}, error={}",
+                                file_id,
+                                task_id,
+                                format_exception(exc),
+                            )
+                            await mark_file_failed_with_retry(
+                                None,
+                                file_id,
+                                "parsing_failed",
+                                exc,
+                                run_version=run_version,
+                                parsing_substage=None,
+                            )
+                            notify_remote_slot_released()
+                            await notify_callback(
+                                callback_url,
+                                file_id,
+                                "parsing_failed",
+                                event="stage_failed",
+                                data={"stage": "parsing", "error": format_exception(exc)},
+                            )
+                            return
+                        finally:
+                            middle_json_str = ""
+
+                        resume_stage = "tableing"
+
+                    # ── 阶段 2：申请 pipeline_slot 推进下游（满载排队时卸载内存） ──
+                    pipeline_limit = get_config().concurrency.global_pipeline
+                    if get_limiter("global_pipeline", pipeline_limit).available() <= 0:
+                        content = None
+                        page_mapping = None
+
+                    async with pipeline_slot(
+                        file_id,
+                        file_name=effective_name,
+                        mark_queued=_keep_fetching_state,
+                    ):
+                        async with session_factory() as session:
+                            if content is None:
+                                try:
+                                    await assert_run_active(session, file_id, run_version)
+                                except StaleRunError as exc:
+                                    logger.warning(
+                                        "执行版本已失效，静默退出异步下游续接: "
+                                        "file_id={}, task_id={}, error={}",
+                                        file_id,
+                                        task_id,
+                                        exc,
+                                    )
+                                    return
+                                fc_row = (
+                                    await session.execute(
+                                        select(
+                                            FileContent.file_content,
+                                            FileContent.page_mapping,
+                                        ).where(FileContent.file_id == file_id)
+                                    )
+                                ).first()
+                                if fc_row is None:
+                                    missing_err = RuntimeError(
+                                        f"解析内容缺失，无法续接下游阶段: file_id={file_id}"
+                                    )
+                                    await mark_file_failed_with_retry(
+                                        None,
+                                        file_id,
+                                        "tableing_failed",
+                                        missing_err,
+                                        run_version=run_version,
+                                    )
+                                    await notify_callback(
+                                        callback_url,
+                                        file_id,
+                                        "tableing_failed",
+                                        event="stage_failed",
+                                        data={
+                                            "stage": "tableing",
+                                            "error": format_exception(missing_err),
+                                        },
+                                    )
+                                    raise missing_err
+                                content = fc_row[0] or ""
+                                page_mapping = (
+                                    fc_row[1] if isinstance(fc_row[1], list) else []
+                                )
+
+                            resume_kwargs: dict[str, Any] = {
+                                "callback_url": callback_url,
+                                "callback_mode": callback_mode,
+                                "run_version": run_version,
+                                "frozen_config_snapshot": frozen_config_snapshot,
+                                "parsing_already_saved": True,
+                            }
+                            if model_config is not None:
+                                resume_kwargs["model_config"] = model_config
+                            delegated_to_downstream = True
+                            await resume_pipeline_from_tableing(
+                                file_id,
+                                content,
+                                "",
+                                page_mapping,
+                                session,
+                                **resume_kwargs,
+                            )
+                except asyncio.CancelledError as exc:
+                    if not delegated_to_downstream:
+                        extra_cancel = (
+                            {"parsing_substage": None}
+                            if resume_stage == "parsing"
+                            else {}
                         )
-    except asyncio.CancelledError as exc:
-        await mark_file_failed_shielded(
-            file_id,
-            "parsing_failed",
-            exc,
-            run_version=run_version,
-            parsing_substage=None,
-        )
+                        await mark_file_failed_shielded(
+                            file_id,
+                            f"{resume_stage}_failed",
+                            exc,
+                            run_version=run_version,
+                            **extra_cancel,
+                        )
+                        if resume_stage == "parsing":
+                            notify_remote_slot_released()
+                    raise
+    except asyncio.CancelledError:
         raise
     except Exception as exc:
         logger.exception(
@@ -687,6 +843,7 @@ async def poll_remote_parsing_once(
                 mineru_task_fingerprint=None,
                 parsing_substage=None,
             )
+            notify_remote_slot_released()
             ctx = await resolve_deferred_context(sf, file_id, run_version)
             await _finalize_poller_failure_log(
                 ctx.get("log_id"), file_id, err, run_version=run_version
@@ -775,6 +932,7 @@ async def poll_remote_parsing_once(
                     run_version=run_version,
                     parsing_substage=None,
                 )
+                notify_remote_slot_released()
                 ctx = await resolve_deferred_context(sf, file_id, run_version)
                 await _finalize_poller_failure_log(
                     ctx.get("log_id"), file_id, err, run_version=run_version
@@ -805,6 +963,7 @@ async def poll_remote_parsing_once(
                 mineru_task_fingerprint=None,
                 parsing_substage=None,
             )
+            notify_remote_slot_released()
             ctx = await resolve_deferred_context(sf, file_id, run_version)
             await _finalize_poller_failure_log(
                 ctx.get("log_id"), file_id, err, run_version=run_version

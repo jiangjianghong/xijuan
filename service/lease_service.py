@@ -253,7 +253,7 @@ async def _is_handed_off_to_poller(
         return False
     if is_poller_lease_owner(row_owner) and row_substage == "remote_polling":
         return True
-    if isinstance(row_owner, str) and ":fetch:" in row_owner and row_substage == "fetching":
+    if isinstance(row_owner, str) and ":fetch:" in row_owner:
         return True
     return False
 
@@ -378,6 +378,44 @@ async def reap_expired_leases(session: AsyncSession) -> dict[str, int]:
     # 2) 处理中 *ing 过期/无租约行 -> 对应 *_failed
     # 注意：parsing 阶段且处于 remote_polling（且保留 mineru_task_id）的异步任务由
     # mineru_poller 统一接管判断终态与超时，避免巡检器误收割。
+    # 若 parsing 阶段已完成结果落库（parsing_substage IS NULL 且 retry_from_stage='tableing'），
+    # 精准回收为 tableing_failed，避免硬崩溃恢复后重试重跑 MinerU。
+    # 先做无锁快照 SELECT 定位过期候选主键，避免对活跃 parsing 行加二级索引 X 锁引发 InnoDB 1213 死锁。
+    saved_parsing_ids = (
+        await session.execute(
+            select(File.file_id).where(
+                File.progress == "parsing",
+                File.parsing_substage.is_(None),
+                File.retry_from_stage == "tableing",
+                reclaimable,
+            )
+        )
+    ).scalars().all()
+    if saved_parsing_ids:
+        saved_parsing_result = await session.execute(
+            update(File)
+            .where(
+                File.file_id.in_(saved_parsing_ids),
+                File.progress == "parsing",
+                File.parsing_substage.is_(None),
+                File.retry_from_stage == "tableing",
+                reclaimable,
+            )
+            .values(
+                progress="tableing_failed",
+                error="租约过期或服务重启恢复：parsing(content_saved) -> tableing_failed",
+                lease_owner=None,
+                lease_expires_at=None,
+            )
+        )
+        saved_parsing_count = int(saved_parsing_result.rowcount or 0)
+        if saved_parsing_count > 0:
+            stats["ing_recovered"] += saved_parsing_count
+            logger.info(
+                "回收已落库解析结果的过期/无租约 parsing 状态为 tableing_failed: {} 条记录",
+                saved_parsing_count,
+            )
+
     for ing_status, failed_status in _ING_TO_FAILED.items():
         conditions = [File.progress == ing_status, reclaimable]
         if ing_status == "parsing":

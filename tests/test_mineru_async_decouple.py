@@ -1220,3 +1220,408 @@ async def test_graceful_shutdown_downgrades_owned_polling_lease_for_immediate_re
     assert stats_after["active"] == 1
     async with sf() as s:
         assert (await s.get(FileModel, file_id)).lease_owner == "mineru-poller:inst-A-new"
+
+
+# ── 双向解耦防死锁、热扩容与取消阶段精度回归测试 ────────────────────
+
+
+@pytest.mark.asyncio
+async def test_batch_uploads_exceeding_pipeline_and_remote_inflight_never_deadlock_or_starve_fast_tasks(
+    isolated_mysql_db, monkeypatch
+):
+    """精确复现 global_pipeline(4) > max_remote_inflight(2) 且并发 12 文件：无死锁、不饿死快任务。"""
+    sf, cfg, _ = isolated_mysql_db
+    cfg.concurrency.global_pipeline = 4
+    cfg.mineru.queue_width = 2
+    cfg.mineru.max_remote_inflight = None
+    cfg.mineru.submit_concurrency = 2
+
+    monkeypatch.setattr(file_router, "get_session_factory", lambda: sf)
+
+    submitted_tasks: dict[str, str] = {}
+    ready_tasks: set[str] = set()
+    submit_counter = 0
+
+    async def fake_post(url, files=None, data=None, timeout=None):
+        nonlocal submit_counter
+        submit_counter += 1
+        task_id = f"dl-task-{submit_counter}"
+        submitted_tasks[task_id] = "active"
+        return _MockResponse(200, {"task_id": task_id})
+
+    _install_mineru_client(monkeypatch, fake_post)
+
+    async def fake_type_cfg(file_id, session):
+        default_parser = "pymupdf" if file_id.startswith("fast-") else "mineru"
+        return SimpleNamespace(
+            type_id="default",
+            enable_embedding=False,
+            max_parse_pages=None,
+            default_parser=default_parser,
+        )
+
+    monkeypatch.setattr(parse_service, "get_file_type_runtime_config", fake_type_cfg)
+    monkeypatch.setattr(pipeline_service, "get_file_type_runtime_config", fake_type_cfg)
+    monkeypatch.setattr(
+        parse_service,
+        "parse_pdf_fast_for_pipeline",
+        lambda src, max_parse_pages=None: ("# fast ok", "{}", {"decision": "ok"}),
+    )
+    monkeypatch.setattr(pipeline_service, "parse_tables", AsyncMock(return_value=[]))
+    monkeypatch.setattr(pipeline_service, "save_tables", AsyncMock())
+    monkeypatch.setattr(pipeline_service, "chunk_content", AsyncMock(return_value=[]))
+    monkeypatch.setattr(pipeline_service, "save_chunks", AsyncMock())
+    monkeypatch.setattr(
+        pipeline_service,
+        "run_extraction",
+        AsyncMock(return_value={"total": 0, "succeeded": 0, "failed": 0, "results": []}),
+    )
+    monkeypatch.setattr(
+        pipeline_service,
+        "run_analysis",
+        AsyncMock(return_value={"total": 0, "succeeded": 0, "failed": 0, "results": []}),
+    )
+    monkeypatch.setattr(
+        mineru_poller,
+        "fetch_async_result_once",
+        AsyncMock(return_value={"md_content": "# mineru ok", "middle_json": "{}", "middle_json_obj": None}),
+    )
+
+    total_mineru = 12
+    async with sf() as s:
+        s.add_all(
+            [
+                FileModel(
+                    file_id=f"dl-{i:02d}",
+                    type_id="default",
+                    file_name=f"doc-{i:02d}.pdf",
+                    parser="mineru",
+                    progress="queued",
+                    run_version=1,
+                    retry_from_stage="parsing",
+                )
+                for i in range(1, total_mineru + 1)
+            ]
+        )
+        s.add(
+            FileModel(
+                file_id="fast-probe",
+                type_id="default",
+                file_name="fast.pdf",
+                parser="pymupdf",
+                progress="queued",
+                run_version=1,
+                retry_from_stage="parsing",
+            )
+        )
+        await s.commit()
+
+    async def _run_mineru_entry(fid: str, fname: str):
+        return await file_router._execute_pipeline_entry(
+            fid,
+            fname,
+            "parsing",
+            None,
+            1,
+            lambda session: pipeline_service.run_pipeline(
+                fid,
+                fname,
+                b"%PDF-dl",
+                session,
+                parser="mineru",
+                run_version=1,
+                defer_remote_polling=True,
+            ),
+            type_id="default",
+            is_retry=False,
+            enable_heartbeat=False,
+            reraise=True,
+        )
+
+    mineru_tasks = [
+        asyncio.create_task(_run_mineru_entry(f"dl-{i:02d}", f"doc-{i:02d}.pdf"))
+        for i in range(1, total_mineru + 1)
+    ]
+
+    # 等待首批 2 个提交进入 remote_polling，其余 10 个正在等待远端名额
+    for _ in range(50):
+        async with sf() as s:
+            polling_cnt = len(
+                (
+                    await s.execute(
+                        select(FileModel.file_id).where(
+                            FileModel.file_id.like("dl-%"),
+                            FileModel.parsing_substage == "remote_polling",
+                        )
+                    )
+                ).all()
+            )
+        if polling_cnt == 2:
+            break
+        await asyncio.sleep(0.05)
+
+    assert submit_counter == 2
+    assert get_limiter("global_pipeline", 4).snapshot()["active"] == 0
+
+    # 其余 10 个 MinerU 任务等待远端名额期间，PyMuPDF 快文件必须立即拿到管线槽位并完成
+    await asyncio.wait_for(
+        file_router._execute_pipeline_entry(
+            "fast-probe",
+            "fast.pdf",
+            "parsing",
+            None,
+            1,
+            lambda session: pipeline_service.run_pipeline(
+                "fast-probe",
+                "fast.pdf",
+                b"%PDF-fast",
+                session,
+                parser="pymupdf",
+                run_version=1,
+            ),
+            type_id="default",
+            is_retry=False,
+            enable_heartbeat=False,
+            reraise=True,
+        ),
+        timeout=3.0,
+    )
+    async with sf() as s:
+        assert (await s.get(FileModel, "fast-probe")).progress == "complete"
+
+    # 模拟 MinerU 远端全部解析完成并启动后台轮询循环，验证 12 个文件全部收敛到 complete
+    async def fake_poll_get(url, timeout=None):
+        tid = url.rsplit("/", 1)[-1]
+        if tid in ready_tasks:
+            return _MockResponse(200, {"status": "completed"})
+        return _MockResponse(200, {"status": "processing"})
+
+    poll_client = _FakePollClient(fake_poll_get)
+    stop_poller = asyncio.Event()
+
+    async def _poller_driver():
+        while not stop_poller.is_set():
+            ready_tasks.update(submitted_tasks.keys())
+            await mineru_poller.poll_remote_parsing_once(
+                sf, poll_client=poll_client, spawn_resume=True
+            )
+            await asyncio.sleep(0.05)
+
+    poller_task = asyncio.create_task(_poller_driver())
+    try:
+        async def _wait_all_complete():
+            while True:
+                async with sf() as s:
+                    rows = (
+                        await s.execute(
+                            select(FileModel).where(FileModel.file_id.like("dl-%"))
+                        )
+                    ).scalars().all()
+                if rows and all(r.progress == "complete" for r in rows):
+                    return rows
+                await asyncio.sleep(0.05)
+
+        await asyncio.wait_for(asyncio.gather(*mineru_tasks), timeout=10.0)
+        final_rows = await asyncio.wait_for(_wait_all_complete(), timeout=10.0)
+        assert len(final_rows) == total_mineru
+        for row in final_rows:
+            assert row.progress == "complete"
+            assert row.parsing_substage is None
+            assert row.lease_owner is None
+            assert row.lease_expires_at is None
+        assert get_limiter("global_pipeline", 4).snapshot()["active"] == 0
+    finally:
+        stop_poller.set()
+        poller_task.cancel()
+        await asyncio.gather(poller_task, return_exceptions=True)
+        for t in mineru_tasks:
+            if not t.done():
+                t.cancel()
+        await asyncio.gather(*mineru_tasks, return_exceptions=True)
+        pending_resumes = list(mineru_poller._active_resume_tasks)
+        if pending_resumes:
+            await asyncio.gather(*pending_resumes, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_hot_increase_max_remote_inflight_wakes_waiting_submitter_immediately(
+    isolated_mysql_db, monkeypatch
+):
+    """等待远端名额期间热调大 max_remote_inflight，等待中任务保持 queued 且立即获准提交。"""
+    sf, cfg, _ = isolated_mysql_db
+    cfg.concurrency.global_pipeline = 2
+    cfg.mineru.queue_width = 1
+    cfg.mineru.max_remote_inflight = None
+
+    submit_order: list[str] = []
+
+    async def fake_post(url, files=None, data=None, timeout=None):
+        tid = f"hot-task-{len(submit_order) + 1}"
+        submit_order.append(tid)
+        return _MockResponse(200, {"task_id": tid})
+
+    _install_mineru_client(monkeypatch, fake_post)
+    monkeypatch.setattr(
+        parse_service,
+        "get_file_type_runtime_config",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                type_id="default", max_parse_pages=None, default_parser="mineru"
+            )
+        ),
+    )
+
+    async with sf() as s:
+        s.add_all(
+            [
+                FileModel(file_id="hot-1", type_id="default", file_name="h1.pdf", progress="queued", run_version=1),
+                FileModel(file_id="hot-2", type_id="default", file_name="h2.pdf", progress="queued", run_version=1),
+            ]
+        )
+        await s.commit()
+
+    async with pipeline_gate.pipeline_slot("hot-1", limit=2):
+        async with sf() as s1:
+            res1 = await parse_service.parse_file(
+                "h1.pdf", b"%PDF-1", "hot-1", s1, run_version=1, defer_remote_polling=True
+            )
+    assert isinstance(res1, DeferredRemoteParsing)
+    assert submit_order == ["hot-task-1"]
+
+    async def _submit_second():
+        async with pipeline_gate.pipeline_slot("hot-2", limit=2):
+            async with sf() as s2:
+                return await parse_service.parse_file(
+                    "h2.pdf", b"%PDF-2", "hot-2", s2, run_version=1, defer_remote_polling=True
+                )
+
+    t2 = asyncio.create_task(_submit_second())
+    await asyncio.sleep(0.25)
+    assert not t2.done()
+    assert get_limiter("global_pipeline", 2).snapshot()["active"] == 0
+    async with sf() as s:
+        row2 = await s.get(FileModel, "hot-2")
+        assert row2.progress == "queued"
+        assert row2.start_parsing_time is None
+
+    # 模拟系统设置热扩容 max_remote_inflight=2，第 2 个任务必须在 1s 内自动通过
+    cfg.mineru.max_remote_inflight = 2
+    res2 = await asyncio.wait_for(t2, timeout=1.0)
+    assert isinstance(res2, DeferredRemoteParsing)
+    assert res2.task_id == "hot-task-2"
+    assert submit_order == ["hot-task-1", "hot-task-2"]
+    async with sf() as s:
+        row2 = await s.get(FileModel, "hot-2")
+        assert row2.progress == "parsing"
+        assert row2.parsing_substage == "remote_polling"
+        assert row2.start_parsing_time is not None
+
+
+@pytest.mark.asyncio
+async def test_poller_cancel_while_waiting_pipeline_slot_after_persist_marks_tableing_failed_and_keeps_content(
+    isolated_mysql_db, monkeypatch
+):
+    """阶段 1 已落库、阶段 2 等 pipeline_slot 期间取消：精准标 tableing_failed 且保留 FileContent。"""
+    from model.tables import InvocationLog
+    from service import invocation_log_service
+
+    sf, cfg, _ = isolated_mysql_db
+    cfg.concurrency.global_pipeline = 1
+    monkeypatch.setattr(invocation_log_service, "get_session_factory", lambda: sf)
+
+    file_id = "cancel-after-persist-1"
+    log_id = "cancel-log-1"
+    claim_owner = "poller-test:fetch:cancel1"
+    fp = compute_mineru_task_fingerprint(cfg.mineru.base_url, cfg.mineru.backend, None)
+
+    async with sf() as s:
+        s.add(
+            FileModel(
+                file_id=file_id,
+                type_id="default",
+                file_name="cancel.pdf",
+                progress="parsing",
+                parsing_substage="fetching",
+                mineru_task_id="task-cancel-1",
+                mineru_task_fingerprint=fp,
+                run_version=1,
+                lease_owner=claim_owner,
+                lease_expires_at=datetime.now() + timedelta(seconds=60),
+            )
+        )
+        s.add(
+            InvocationLog(
+                log_id=log_id,
+                kind="file_parse",
+                status="running",
+                file_id=file_id,
+                file_name="cancel.pdf",
+                type_id="default",
+                parameters={"mode": "async", "type_id": "default", "run_version": 1},
+            )
+        )
+        await s.commit()
+
+    mineru_poller.register_deferred_context(
+        file_id, 1, log_id=log_id, type_id="default", file_name="cancel.pdf"
+    )
+    monkeypatch.setattr(
+        mineru_poller,
+        "fetch_async_result_once",
+        AsyncMock(return_value={"md_content": "# persisted md", "middle_json": "{}", "middle_json_obj": None}),
+    )
+    monkeypatch.setattr(mineru_poller, "_build_page_mapping_with_metrics", lambda *a, **kw: [])
+
+    clear_limiters()
+    limiter = get_limiter("global_pipeline", 1)
+    hold_token = await limiter.acquire({"file_id": "blocker"})
+    resume_task: asyncio.Task | None = None
+    try:
+        resume_task = asyncio.create_task(
+            mineru_poller._resume_after_remote_completion(
+                file_id=file_id,
+                file_name="cancel.pdf",
+                type_id="default",
+                task_id="task-cancel-1",
+                run_version=1,
+                frozen_config_snapshot=None,
+                claim_owner=claim_owner,
+                session_factory=sf,
+            )
+        )
+
+        # 等待阶段 1 落库完成并进入阶段 2 pipeline_slot 排队
+        for _ in range(50):
+            async with sf() as s:
+                row = await s.get(FileModel, file_id)
+                fc = await s.get(FileContent, file_id)
+            if fc is not None and row.parsing_substage is None and row.retry_from_stage == "tableing":
+                break
+            await asyncio.sleep(0.05)
+
+        assert fc is not None and fc.file_content == "# persisted md"
+        assert row.parsing_substage is None
+        assert row.retry_from_stage == "tableing"
+        assert limiter.snapshot()["queued"] == 1
+
+        resume_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await resume_task
+
+        async with sf() as s:
+            row = await s.get(FileModel, file_id)
+            assert row.progress == "tableing_failed"
+            assert row.lease_owner is None
+            assert row.lease_expires_at is None
+            fc_after = await s.get(FileContent, file_id)
+            assert fc_after is not None and fc_after.file_content == "# persisted md"
+            log_row = await s.get(InvocationLog, log_id)
+            assert log_row.status == "failed"
+            assert log_row.finished_at is not None
+    finally:
+        if hold_token is not None:
+            limiter.release(hold_token)
+        if resume_task is not None and not resume_task.done():
+            resume_task.cancel()
+            await asyncio.gather(resume_task, return_exceptions=True)
+        clear_limiters()

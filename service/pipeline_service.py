@@ -35,7 +35,7 @@ from service.mineru_client import (
     MineruTaskTerminalError,
     compute_mineru_task_fingerprint,
 )
-from service.parse_service import parse_file, save_file_content
+from service.parse_service import notify_remote_slot_released, parse_file, save_file_content
 from service.stage_status import (
     StaleRunError,
     assert_run_active,
@@ -668,13 +668,17 @@ async def _finalize_aborted_stream(
 ) -> None:
     """在原任务上下文内带 shield 与短超时收尾中断的流式管线，绝不 yield。"""
     del session  # 收尾写库使用独立短会话，避免阻塞在共享会话上
+    extra = {"parsing_substage": None} if stage == "parsing" else {}
     await mark_file_failed_shielded(
         file_id,
         f"{stage}_failed",
         exc,
         run_version=run_version,
         timeout=_STREAM_FINALIZE_TIMEOUT,
+        **extra,
     )
+    if stage == "parsing":
+        notify_remote_slot_released()
 
 
 @with_model_config
@@ -1227,6 +1231,50 @@ async def _run_downstream_from_tableing(
     return current_stage, analysis_summary
 
 
+async def persist_remote_parsing_result(
+    file_id: str,
+    content: str,
+    middle_json_str: str,
+    page_mapping: list,
+    session: AsyncSession,
+    *,
+    callback_url: str | None = None,
+    run_version: int | None = None,
+    frozen_config_snapshot: dict | None = None,
+) -> tuple[int | None, dict | None]:
+    """落库异步 MinerU 解析结果、清空 parsing_substage 释放远端名额并发送 parsing stage_done 回调。"""
+    effective_run_version, effective_snapshot = await _resolve_initial_run_state(
+        session, file_id, run_version, frozen_config_snapshot
+    )
+    await _update_file_for_run(
+        session,
+        file_id,
+        effective_run_version,
+        end_parsing_time=datetime.now(),
+        retry_from_stage="tableing",
+    )
+    await save_file_content(
+        file_id,
+        content,
+        session,
+        middle_json=middle_json_str,
+        page_mapping=page_mapping,
+        **_version_kwarg(effective_run_version),
+    )
+    await notify_callback(
+        callback_url,
+        file_id,
+        "parsing",
+        event="stage_done",
+        data={
+            "content": content,
+            "middle_json": middle_json_str,
+            "page_mapping": page_mapping,
+        },
+    )
+    return effective_run_version, effective_snapshot
+
+
 @with_model_config
 async def resume_pipeline_from_tableing(
     file_id: str,
@@ -1239,36 +1287,30 @@ async def resume_pipeline_from_tableing(
     callback_mode: str | None = None,
     run_version: int | None = None,
     frozen_config_snapshot: dict | None = None,
+    parsing_already_saved: bool = False,
 ) -> None:
     """后台 MinerU 轮询器拉取完解析结果后，从 tableing 推进至 complete。"""
-    stage_state: dict[str, str] = {"stage": "parsing"}
+    stage_state: dict[str, str] = {"stage": "tableing" if parsing_already_saved else "parsing"}
     completed = False
     analysis_summary: Dict[str, Any] | None = None
     effective_run_version = run_version
     effective_snapshot = frozen_config_snapshot
     try:
-        effective_run_version, effective_snapshot = await _resolve_initial_run_state(
-            session, file_id, run_version, frozen_config_snapshot
-        )
-        await _update_file_for_run(
-            session, file_id, effective_run_version,
-            end_parsing_time=datetime.now(),
-        )
-        await save_file_content(
-            file_id, content, session, middle_json=middle_json_str,
-            page_mapping=page_mapping, **_version_kwarg(effective_run_version),
-        )
-        await notify_callback(
-            callback_url,
-            file_id,
-            "parsing",
-            event="stage_done",
-            data={
-                "content": content,
-                "middle_json": middle_json_str,
-                "page_mapping": page_mapping,
-            },
-        )
+        if parsing_already_saved:
+            effective_run_version, effective_snapshot = await _resolve_initial_run_state(
+                session, file_id, run_version, frozen_config_snapshot
+            )
+        else:
+            effective_run_version, effective_snapshot = await persist_remote_parsing_result(
+                file_id,
+                content,
+                middle_json_str,
+                page_mapping,
+                session,
+                callback_url=callback_url,
+                run_version=run_version,
+                frozen_config_snapshot=frozen_config_snapshot,
+            )
         _, analysis_summary = await _run_downstream_from_tableing(
             file_id,
             content,
@@ -1296,6 +1338,8 @@ async def resume_pipeline_from_tableing(
                 run_version=effective_run_version,
                 **({"parsing_substage": None} if current_stage == "parsing" else {}),
             )
+            if current_stage == "parsing":
+                notify_remote_slot_released()
         raise
     except Exception as e:
         if completed:
@@ -1307,6 +1351,8 @@ async def resume_pipeline_from_tableing(
             run_version=effective_run_version,
             **_failure_update_kwargs(current_stage, e),
         )
+        if current_stage == "parsing":
+            notify_remote_slot_released()
         await notify_callback(
             callback_url,
             file_id,
@@ -1437,7 +1483,10 @@ async def run_pipeline(
             await mark_file_failed_shielded(
                 file_id, f"{current_stage}_failed", e,
                 run_version=effective_run_version,
+                **({"parsing_substage": None} if current_stage == "parsing" else {}),
             )
+            if current_stage == "parsing":
+                notify_remote_slot_released()
         raise
     except Exception as e:
         if completed:
@@ -1449,6 +1498,8 @@ async def run_pipeline(
             run_version=effective_run_version,
             **_failure_update_kwargs(current_stage, e),
         )
+        if current_stage == "parsing":
+            notify_remote_slot_released()
         await notify_callback(
             callback_url,
             file_id,
@@ -2225,7 +2276,10 @@ async def run_from_stage(
             await mark_file_failed_shielded(
                 file_id, f"{current_stage}_failed", e,
                 run_version=effective_run_version,
+                **({"parsing_substage": None} if current_stage == "parsing" else {}),
             )
+            if current_stage == "parsing":
+                notify_remote_slot_released()
         raise
     except Exception as e:
         if completed:
@@ -2239,6 +2293,8 @@ async def run_from_stage(
             run_version=effective_run_version,
             **_failure_update_kwargs(current_stage, e),
         )
+        if current_stage == "parsing":
+            notify_remote_slot_released()
         await notify_callback(
             callback_url,
             file_id,
